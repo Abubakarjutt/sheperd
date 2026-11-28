@@ -9,7 +9,45 @@ import { emptyStore, loadStore, recordKey, type StoreData, saveStore } from "./s
 
 export { deniedPaths, MAX_FILE_BYTES } from "./files.js";
 export { type Assets, DEFAULT_ASSETS, LANGUAGES, type LangId, langForPath } from "./languages.js";
+export {
+  type CodeMap,
+  codeMap,
+  formatMap,
+  MAP_BUDGET_TOKENS,
+  type MapDir,
+  type MapEntry,
+  type MapHubFile,
+  type MapHubSymbol,
+} from "./map.js";
+export { MAX_OUTLINE_ENTRIES, type OutlineEntry, type OutlineResult, outline } from "./outline.js";
 export { type Def, Extractor, type Import, type ParseOutcome, type Ref } from "./parse.js";
+export { type DefLoc, estimateTokens, type Source, type Why } from "./rank.js";
+export {
+  type Callee,
+  MAX_REFERENCES,
+  type ReferencesResult,
+  type RefGroup,
+  references,
+  type Via,
+} from "./references.js";
+export {
+  codeSearch,
+  MAX_SEARCH_RESULTS,
+  MAX_TEXT_LINE_CHARS,
+  MAX_TEXT_LINES,
+  type Match,
+  type SearchHit,
+  type SearchResult,
+  type TextSearch,
+} from "./search.js";
+export {
+  MAX_SPAN_CHARS,
+  MAX_SPAN_LINES,
+  MAX_SYMBOL_MATCHES,
+  type SymbolMatch,
+  type SymbolResult,
+  symbol,
+} from "./symbol.js";
 
 /** The first build answers after this, with `partial: true`, and goes on in the background. */
 export const REFRESH_BUDGET_MS = 20_000;
