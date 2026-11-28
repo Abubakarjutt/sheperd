@@ -33,7 +33,7 @@ pnpm -F @rewire/pipeline exec vitest run -t "name of the test"
 
 **Packages import each other through `dist/`.** Each package's `exports` points at `dist/index.js`, so after changing package A, rebuild A (`pnpm -F @rewire/A build`, or `pnpm -r build`) before testing a package that depends on it. `@rewire/cli` rebuilds itself in `pretest`.
 
-Running the CLI from source: `node packages/cli/dist/main.js run "<task>" --repo <path> [--models <file>] [--headless]`, and `... doctor`.
+Running the CLI from source: `node packages/cli/dist/main.js run "<task>" --repo <path> [--models <file>] [--headless]`, and `... doctor`, and `... index [--repo <path>] [--rebuild]`.
 
 The deterministic **faux provider** needs no models or network. Set `REWIRE_FAUX_SCRIPT=<json file>` and it scripts the model turns (`packages/cli/src/faux.ts`, `packages/providers/src/faux.ts`). Pipeline and CLI tests use it.
 
@@ -74,13 +74,19 @@ Package dependency direction, from bottom to top: `core`, then `web`, `policy` a
 - **`sandbox`** (TS) wraps **`crates/rewire-sandbox`** (Rust). All agent writes and command execution go through it: bubblewrap on Linux, `sandbox-exec` profiles on macOS.
   - The CLI's binary lookup order (`REWIRE_SANDBOX_BIN`, then the checkout's `target/`, then the sha256-pinned `sheperd-<os>-<arch>` package, then `PATH`) is security-relevant and documented in the README. Keep the two in sync.
 - **`index`**: the code index. Tree-sitter (WASM) parses TypeScript, TSX, JavaScript, Python, Go, Rust and Java into per-file records (definitions, call references, imports, doc comments), keyed by content hash and stored under `.rewire/index/`.
-  - Grammars are vendored in `packages/index/grammars/` and refused unless they match `SHA256SUMS` (`binary_missing`, like the sandbox pin). Queries are in `packages/index/queries/*.scm`.
+  - Grammars and the `web-tree-sitter.wasm` runtime are vendored in `packages/index/grammars/` and refused unless they match `SHA256SUMS` (`binary_missing`, like the sandbox pin). `Parser.init` gets the verified runtime bytes (`wasmBinary`). Queries are in `packages/index/queries/*.scm`. In the npm bundle, both directories ship under `assets/index/` (`assetsFor`, via `assetRoot`). A web-tree-sitter bump has to re-copy the runtime `.wasm`, and a test checks it.
   - It indexes `git ls-files --cached --others --exclude-standard`, minus symlinks, any path reached through a symlinked directory, binary files, files over 1 MB, and whatever the sandbox binary denies reading. That last decision comes from one `rewire-sandbox check-paths` run per refresh, under the `readDeny` of the `profileFor` profiles. There is no TypeScript matcher, and verdicts are never cached. Without the binary, the index refuses to index.
   - `refresh()` checks (mtime, size), then the content hash, and parses only new content. It answers `partial` after 20 s and keeps going in the background.
+  - Its `git ls-files` is hardened: no hooks, no fsmonitor, and no system or global config. `.rewire/index` is a run artifact, so it never counts toward `dirty_tree`. Design decision #40 covers the rationale and the residuals.
 - **`gates`**: hard blocks, never advisory. They are tests (including `requireAssertions`), types, lint, semgrep, gitleaks, dependency audit and frozen-test integrity. Language specifics come from **`pack-typescript`**, the only language pack in v0.1.
 - **`policy`**: tighten-only layering: built-in, then org, then the repo's `.rewire/policy.toml`, then the run. Protected paths (policy, CI, lint configs) are never writable by any agent stage.
   - `[web]` (`enabled`, `deny_domains`, `allow_domains`, snake_case) only tightens: `enabled` can only go false (`policy_loosening`), deny lists form a union, allow lists intersect.
 - **`tools`**: the implementer agent's tools (read, write, edit, find, grep, bash), routed through the sandbox and policy.
+  - `code.ts` `createCodeTools` provides `code_map`, `outline`, `symbol`, `references` and `code_search` over one `CodeIndex`.
+    - The chat, spec and implementer get all five; the test-writer gets `code_map` and `outline` only (`TEST_WRITER_CODE_TOOLS`); reviewers and verifiers get none.
+    - Results are `redact(sanitizeTerminal())` and capped at 48 KiB. Failures are tool results, never throws.
+    - Each answer reports tokens saved via `onSaved`, which feeds the chat and run `tokens_saved` events.
+    - The same access turns on the outline-first `read` (over 300 lines, known language, no offset or limit). Plain `read` output stays raw.
   - `web.ts` `createWebTools` gives `web_search` and `web_fetch` to the chat, spec and implementer only (never the test-writer, reviewers or verifiers; design decision #38). It is the one sink for web text: `stripControls`, `redact`, an `untrusted_web` fence, policy filtering of result URLs, and a `web_request` audit event per call. Policy also covers the search service's host, and the literal values of configured search keys are refused outgoing and redacted incoming. Its `summary` hook keeps raw arguments out of `tool_call` events, its `storedArguments` hook keeps a refused call's arguments out of the history, and its display-only `ToolResult.preview` lines feed the TUI (`● WebSearch("…")`, `● Fetch(host/path)`). With policy web off (`webOffReason`) there are no tools and the prompts are byte-identical. Faux mode gets no web access.
 - **`reviewers`**: security, spec-compliance and silent-failure reviewers, plus a verifier that tries to refute findings. Findings must cite evidence.
 - **`skills`**: discovers, validates, trusts, hashes and snapshots `SKILL.md` skills.
@@ -92,9 +98,12 @@ Package dependency direction, from bottom to top: `core`, then `web`, `policy` a
 - **`tui`**: the Ink app: transcript, run board, checkpoints and slash commands, rendered from the `RunEvent` stream. All displayed text goes through `sanitize`.
   - Streaming is opt-in via `onDelta`, and only the chat uses it; the pipeline never streams. Streamed text is sanitized and redacted over the whole buffer on every render, never per delta (design decision #33).
   - `/model` (alias `/models`) is a two-step role picker over the CLI's `RoutingControl` (`packages/cli/src/routing-control.ts`): session-only overrides, the family refusal rule, and a rebuild by resume when the chat model or verifier changes (design decision #36). `/skills` is a list with per-skill details; its review row opens the trust prompt (never during a run). Both share `list-picker.tsx` and keep the chat input off while open.
+  - Code tool calls are drawn once from `tool_call` and `tool_result` and their safe summaries: `● Map`, `● Outline(path)`, `● Symbol(name)`, `● References(name callers)`, `● Search("q")` (`TOOL_NAMES` in `transcript.tsx`). The chat's `tokens_saved` event becomes one dim line per turn, and `/context` shows the session's total.
   - `REWIRE_TUI_SELFCHECK=1` is an internal smoke-test switch.
   - Faux-provider caveat: chat and spec share one faux turn queue when they use the same model name, so a script must list the chat turns and spec turns in the order they are consumed.
-- **`cli`**: the `run`, `doctor` and `chat` commands (bare `rewire` on a TTY opens the TUI), plus wiring.
+- **`cli`**: the `run`, `doctor`, `chat` and `index` commands (bare `rewire` on a TTY opens the TUI), plus wiring.
+  - `rewire index [--repo] [--rebuild]` (`index-command.ts`) builds the repo's `.rewire/index` and prints counts only.
+  - `doctor`'s `index` line (`doctor-index.ts`) checks three things: the grammars and runtime verify and load, the located sandbox binary has `check-paths`, and the store's size and age. An old platform binary gives `✗ index`.
   - `doctor` prints a `web` line (`doctor-web.ts`): the search backend and the env var name it found, never a value, plus the policy state.
   - `run --no-web` adds `[web] enabled = false` as the run-layer policy; the bench passes it on every run.
   - Exit codes: 0 only when verified, 1 for usage or prerequisite errors, 2 when the run escalates, 130 on a forced quit.
