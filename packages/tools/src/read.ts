@@ -62,9 +62,11 @@ async function outlineFirst(
   ].join("\n");
   if (code.onSaved) {
     try {
+      // A plain read would have shown at most READ_LINE_CAP lines: that is what was saved.
+      const full = lines.slice(0, READ_LINE_CAP).join("\n").length;
       code.onSaved({
         tool: "read",
-        tokens: tokensSaved([{ path, chars: text.length }], content, code.estimator),
+        tokens: tokensSaved([{ path, chars: full }], content, code.estimator),
       });
     } catch {
       // an observer must not break the tool

@@ -13,7 +13,9 @@ import {
   type CodeAccess,
   createTools,
   OUTLINE_FIRST_HEAD_LINES,
+  SHARED_MAX,
   sharedCodeIndex,
+  TEST_WRITER_CODE_TOOLS,
   tokensSaved,
   worktreeCodeIndex,
 } from "../src/index.js";
@@ -318,5 +320,77 @@ describe("index registries", () => {
     await w.dispose();
     const ls = await t("bash").execute({ command: "ls -a .rewire 2>/dev/null || echo none" });
     expect(ls.content).not.toContain("index");
+  });
+});
+
+describe("fix round 1", () => {
+  test("`only` limits the code tools (the test-writer gets code_map and outline)", async () => {
+    const { root, index } = await setup();
+    const client = new SandboxClient(profileFor("test-writer", root, DEFAULT_POLICY, tmpdir()));
+    const tools = createTools(client, {
+      policy: DEFAULT_POLICY,
+      stage: "test-writer",
+      allow: ["read"],
+      code: { index, only: TEST_WRITER_CODE_TOOLS },
+    });
+    expect(tools.map((x) => x.spec.name)).toEqual(["read", "code_map", "outline"]);
+  });
+
+  test("code_map claims no tokens saved; it replaces no particular read", async () => {
+    // A large entry point: the map lists it, so it is among the map's sources.
+    const { t, saved } = await setup("implementer", { "src/index.ts": bigTs(200) });
+    const m = await t("code_map").execute({});
+    expect(m.content).toContain("src/index.ts");
+    expect(saved).toEqual([{ tool: "code_map", tokens: 0 }]);
+  });
+
+  test("an outline-first read of a file over 2,000 lines claims only what a plain read would have shown", async () => {
+    const huge = bigTs(600); // 6,600 lines
+    const { t, saved } = await setup("implementer", { "src/huge.ts": huge });
+    const r = await t("read").execute({ path: "src/huge.ts" });
+    expect(r.content).toMatch(/^\[outline-first read/);
+    const shown = huge.split("\n").slice(0, 2000).join("\n").length;
+    expect(saved[0]?.tokens).toBe(
+      Math.max(0, Math.ceil(shown / 4) - Math.ceil(r.content.length / 4)),
+    );
+  });
+
+  test("a stale index record (hash differs from what the sandbox read) falls back to the plain read", async () => {
+    const { root, index } = await setup();
+    const stale = new Proxy(index, {
+      get(target, prop, receiver) {
+        if (prop === "file") {
+          return (p: string) => {
+            const rec = target.file(p);
+            return rec ? { ...rec, hash: "0".repeat(64) } : rec;
+          };
+        }
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const client = new SandboxClient(profileFor("chat", root, DEFAULT_POLICY, tmpdir()));
+    const [read] = createTools(client, {
+      policy: DEFAULT_POLICY,
+      stage: "chat",
+      allow: ["read"],
+      code: { index: stale },
+    });
+    const r = await (read as AgentTool).execute({ path: "src/big.ts" });
+    expect(r.content).toBe(BIG.trimEnd());
+  });
+
+  test("the shared index map keeps only the most recently used few", () => {
+    const roots = Array.from({ length: SHARED_MAX + 1 }, () => {
+      const d = realpathSync(mkdtempSync(join(tmpdir(), "rewire-code-lru-")));
+      cleanups.push(() => rmSync(d, { recursive: true, force: true }));
+      return d;
+    });
+    const first = sharedCodeIndex(roots[0] as string, DEFAULT_POLICY);
+    for (const r of roots.slice(1)) sharedCodeIndex(r, DEFAULT_POLICY);
+    expect(sharedCodeIndex(roots[0] as string, DEFAULT_POLICY)).not.toBe(first);
+    const last = roots[SHARED_MAX] as string;
+    const kept = sharedCodeIndex(last, DEFAULT_POLICY);
+    expect(sharedCodeIndex(last, DEFAULT_POLICY)).toBe(kept);
   });
 });

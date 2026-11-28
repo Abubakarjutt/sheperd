@@ -4,7 +4,7 @@ import { lstat, open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Policy } from "@rewire/policy";
-import { profileFor, SandboxClient } from "@rewire/sandbox";
+import { GIT_HARDENING, gitEnv, pinnedGit, profileFor, SandboxClient } from "@rewire/sandbox";
 
 /** Files over this are never indexed. */
 export const MAX_FILE_BYTES = 1024 * 1024;
@@ -16,9 +16,21 @@ const LIST_TIMEOUT_MS = 30_000;
  */
 export function listRepoFiles(root: string): Promise<string[]> {
   return new Promise((resolve, reject) => {
+    let bin: string;
+    try {
+      bin = pinnedGit();
+    } catch (e) {
+      reject(e);
+      return;
+    }
     execFile(
-      "git",
+      bin,
       [
+        // The tree may be agent-written (the implementer's worktree): the orchestrator's git
+        // hardening, plus no untracked cache, and neither system nor global config.
+        ...GIT_HARDENING,
+        "-c",
+        "core.untrackedCache=false",
         "-c",
         "core.quotePath=false",
         "ls-files",
@@ -27,7 +39,13 @@ export function listRepoFiles(root: string): Promise<string[]> {
         "--others",
         "--exclude-standard",
       ],
-      { cwd: root, maxBuffer: 256 * 1024 * 1024, timeout: LIST_TIMEOUT_MS, encoding: "utf8" },
+      {
+        cwd: root,
+        maxBuffer: 256 * 1024 * 1024,
+        timeout: LIST_TIMEOUT_MS,
+        encoding: "utf8",
+        env: { ...gitEnv(), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      },
       (err, stdout) => {
         if (err) {
           reject(new Error(`git ls-files failed in ${root}: ${err.message}`));

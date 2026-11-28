@@ -32,7 +32,7 @@ import {
   SandboxClient,
   sandboxAvailable as sandboxIsAvailable,
 } from "@rewire/sandbox";
-import { CODE_NOTICE, CODE_TOOL_NAMES } from "@rewire/tools";
+import { CODE_NOTICE, CODE_TOOL_NAMES, TEST_WRITER_CODE_NOTICE } from "@rewire/tools";
 import { afterAll, describe, expect, test } from "vitest";
 import { type RoleRouting, type RunOutcome, runPipeline } from "../src/index.js";
 
@@ -312,11 +312,17 @@ describe.skipIf(!sandboxAvailable)(
       expect(outcome.escalation).toBeUndefined();
       expect(outcome.status).toBe("verified");
       const names = (r: ChatRequest | undefined) => (r?.tools ?? []).map((t) => t.name);
-      for (const p of [spec, tw, impl]) {
+      for (const p of [spec, impl]) {
         const first = p.requests[0];
         for (const n of CODE_TOOL_NAMES) expect(names(first)).toContain(n);
         expect(first?.system).toContain(CODE_NOTICE);
       }
+      // The test-writer sees declarations only.
+      expect(names(tw.requests[0]).filter((n) => CODE_TOOL_NAMES.includes(n as never))).toEqual([
+        "code_map",
+        "outline",
+      ]);
+      expect(tw.requests[0]?.system).toContain(TEST_WRITER_CODE_NOTICE);
       // The spec's compile call has no tools at all.
       expect(names(spec.requests[2])).toEqual([]);
       expect(rev.requests.length).toBeGreaterThan(0);

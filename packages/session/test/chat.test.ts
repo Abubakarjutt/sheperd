@@ -23,7 +23,7 @@ import {
   type Provider,
   text,
 } from "@rewire/providers";
-import { sandboxAvailable } from "@rewire/sandbox";
+import { assertCleanRepo, sandboxAvailable } from "@rewire/sandbox";
 import {
   createSkillSet,
   discoverSkills,
@@ -31,7 +31,13 @@ import {
   makeWritable,
   type SkillSet,
 } from "@rewire/skills";
-import { CODE_NOTICE, CODE_TOOL_NAMES, WEB_NOTICE, type WebAccess } from "@rewire/tools";
+import {
+  CODE_NOTICE,
+  CODE_TOOL_NAMES,
+  sharedCodeIndex,
+  WEB_NOTICE,
+  type WebAccess,
+} from "@rewire/tools";
 import { afterAll, describe, expect, test } from "vitest";
 import {
   type ChatEvent,
@@ -1163,6 +1169,33 @@ describe.skipIf(!sandboxAvailable())("ChatSession code navigation", () => {
     const tool = (p.requests[2]?.messages ?? []).filter((m) => m.role === "tool");
     expect(tool[0]?.content).toMatch(/^\[outline-first read: src\/scale\.ts has 440 lines/);
     expect(tool[1]?.content).toBe(bigModule(40).split("\n").slice(429, 440).join("\n"));
+  });
+
+  test("a chat that used the code tools leaves the repo clean for a run, even when .rewire/ is not ignored (C1)", async () => {
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), "rewire-chat-noignore-")));
+    dirs.push(repo);
+    mkdirSync(join(repo, "src"));
+    writeFileSync(join(repo, "src", "scale.ts"), bigModule(40));
+    git(repo, "init", "-q", "-b", "main");
+    git(repo, "config", "user.email", "t@example.com");
+    git(repo, "config", "user.name", "t");
+    git(repo, "config", "commit.gpgsign", "false");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "base");
+    await assertCleanRepo(repo);
+    const p = new FauxProvider([call("outline", { path: "src/scale.ts" }), text("ok")]);
+    const { session } = await setup(p, { repo });
+    await session.send("outline it");
+    await sharedCodeIndex(repo, DEFAULT_POLICY).close();
+    // non-vacuous: the index store is in the repo, untracked and not ignored
+    expect(existsSync(join(repo, ".rewire", "index"))).toBe(true);
+    expect(git(repo, "status", "--porcelain")).toContain(".rewire/");
+    await expect(assertCleanRepo(repo)).resolves.toMatchObject({ branch: "main" });
+    // the index never indexes its own store
+    const files = sharedCodeIndex(repo, DEFAULT_POLICY)
+      .files()
+      .map((f) => f.path);
+    expect(files).toEqual(["src/scale.ts"]);
   });
 
   test("the prompt mentions the code tools only when they are present", async () => {

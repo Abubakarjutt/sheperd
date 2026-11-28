@@ -45,7 +45,7 @@ export function pinnedGit(): string {
  * The host environment without any GIT_* variable (GIT_DIR, GIT_CONFIG_*, GIT_EXEC_PATH, ...),
  * plus GIT_INDEX_FILE when the caller asks for a scratch index.
  */
-function gitEnv(indexFile?: string): NodeJS.ProcessEnv {
+export function gitEnv(indexFile?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (!k.toUpperCase().startsWith("GIT_")) env[k] = v;
@@ -113,14 +113,15 @@ const git = (cwd: string, args: string[]): Promise<GitResult> => trustedGit(cwd,
 const gitOk = (cwd: string, args: string[]): Promise<string> => trustedGitOk(cwd, args);
 
 /**
- * Artifacts rewire itself writes into the target repo (runs, worktrees, cache, and the TUI's
- * chat sessions); never "uncommitted changes".
+ * Artifacts rewire itself writes into the target repo (runs, worktrees, cache, the TUI's chat
+ * sessions and the code index's store); never "uncommitted changes".
  */
 const RUN_ARTIFACTS = [
   ".rewire/runs",
   ".rewire/worktrees",
   ".rewire/cache",
   ".rewire/sessions",
+  ".rewire/index",
 ].map((p) => `:(exclude,top)${p}`);
 
 export async function assertCleanRepo(repo: string): Promise<{ head: string; branch: string }> {

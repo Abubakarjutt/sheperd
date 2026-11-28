@@ -18,7 +18,12 @@ import { detectTsPack, type TsPack } from "@rewire/pack-typescript";
 import { DEFAULT_POLICY } from "@rewire/policy";
 import { call, FauxProvider, type ScriptEntry, text } from "@rewire/providers";
 import { type CapabilityProfile, profileFor, SandboxClient } from "@rewire/sandbox";
-import { CODE_NOTICE, CODE_TOOL_NAMES, worktreeCodeIndex } from "@rewire/tools";
+import {
+  CODE_NOTICE,
+  CODE_TOOL_NAMES,
+  TEST_WRITER_CODE_NOTICE,
+  worktreeCodeIndex,
+} from "@rewire/tools";
 import { afterAll, expect, test } from "vitest";
 import {
   hashFiles,
@@ -718,7 +723,7 @@ test("a runner that ignores the assertion requirement fails the stage closed", a
   expect(provider.callCount).toBe(2); // not a retryable model problem
 });
 
-test("with code access the writer gets the code tools and notice and can outline the code under test", async () => {
+test("with code access the writer gets only code_map and outline (declarations, never bodies) and its own notice", async () => {
   const { promise, provider } = await run(
     [call("outline", { path: "src/math.ts" }), write("test/ac.test.ts", FAIL_BOTH), text("done")],
     {
@@ -736,9 +741,13 @@ test("with code access the writer gets the code tools and notice and can outline
     "edit",
     "grep",
     "find",
-    ...CODE_TOOL_NAMES,
+    "code_map",
+    "outline",
   ]);
-  expect(req?.system).toContain(CODE_NOTICE);
+  expect(req?.system).toContain(TEST_WRITER_CODE_NOTICE);
+  expect(req?.system).not.toContain(CODE_NOTICE);
+  expect(req?.system).not.toMatch(/`symbol`|`references`|`code_search`/);
+  expect(TEST_WRITER_CODE_NOTICE).toMatch(/never their bodies/);
   const outline = provider.requests[1]?.messages.find((m) => m.role === "tool")?.content ?? "";
   expect(outline).toContain("[1-3] export function add(a: number, b: number): number {");
 });
@@ -749,4 +758,6 @@ test("without code access the writer's tools and prompt have no code tools", asy
   const req = provider.requests[0];
   expect(req?.tools?.map((t) => t.name)).toEqual(["read", "write", "edit", "grep", "find"]);
   expect(req?.system).not.toContain(CODE_NOTICE);
+  expect(req?.system).not.toContain(TEST_WRITER_CODE_NOTICE);
+  for (const n of CODE_TOOL_NAMES) expect(req?.tools?.map((t) => t.name)).not.toContain(n);
 });

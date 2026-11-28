@@ -399,3 +399,24 @@ describe("budget", () => {
 function blob(root: string, rel: string): string {
   return execFileSync("git", ["hash-object", "-w", rel], { cwd: root, encoding: "utf8" }).trim();
 }
+
+describe("hardened git", () => {
+  it("a hostile repo config (core.fsmonitor, untracked cache) never runs a command", async () => {
+    const root = repo({ "src/a.ts": TS("alpha") });
+    const marker = join(tmp("rewire-marker-"), "ran");
+    const hook = join(root, ".git", "fsmon.sh");
+    writeFileSync(hook, `#!/bin/sh\necho ran >> '${marker}'\nexit 1\n`, { mode: 0o755 });
+    execFileSync("git", ["config", "core.fsmonitor", hook], { cwd: root });
+    execFileSync("git", ["config", "core.untrackedCache", "true"], { cwd: root });
+    // non-vacuous: plain git runs the hook
+    execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+      cwd: root,
+    });
+    expect(existsSync(marker)).toBe(true);
+    rmSync(marker);
+    const idx = openIndex(root, { policy: DEFAULT_POLICY, storeDir: join(tmp(), "store") });
+    await idx.refresh();
+    expect(idx.files().map((f) => f.path)).toEqual(["src/a.ts"]);
+    expect(existsSync(marker)).toBe(false);
+  });
+});

@@ -53,7 +53,10 @@ export {
   type CodeAccess,
   type CodeToolName,
   createCodeTools,
+  SHARED_MAX,
   sharedCodeIndex,
+  TEST_WRITER_CODE_NOTICE,
+  TEST_WRITER_CODE_TOOLS,
   tokensSaved,
   worktreeCodeIndex,
 } from "./code.js";

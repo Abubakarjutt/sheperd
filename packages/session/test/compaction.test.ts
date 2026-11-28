@@ -190,6 +190,7 @@ async function setup(
     web?: WebAccess;
     prefillMeter?: PrefillMeter;
     replyTimeoutMs?: number;
+    codeIndex?: false;
   } = {},
 ) {
   const repo = o.repo ?? makeRepo();
@@ -207,6 +208,7 @@ async function setup(
     ...(o.web ? { web: o.web } : {}),
     ...(o.prefillMeter ? { prefillMeter: o.prefillMeter } : {}),
     ...(o.replyTimeoutMs !== undefined ? { replyTimeoutMs: o.replyTimeoutMs } : {}),
+    ...(o.codeIndex === false ? { codeIndex: false as const } : {}),
   };
   const session =
     o.sessionId !== undefined
@@ -1091,22 +1093,22 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
       chat: [text("a"), text("b"), text("c")],
       compact: Array.from({ length: 8 }, () => ops()),
     });
-    const { deps: d } = deps({ limit: 13_000 });
-    const { session, events } = await setup(p, d);
+    const { deps: d } = deps({ limit: 12_000 });
+    // Without the code tools: the numbers are tuned to the base system prompt and tool specs.
+    const { session, events } = await setup(p, d, { codeIndex: false });
     await session.send(`one ${"q".repeat(6000)}`);
     await session.send(`two ${"r".repeat(6000)}`);
-    // ~10,000 tokens: half the limit would leave no room for it. (The limit leaves room for the
-    // system prompt and tool specs, code navigation tools included.)
+    // ~10,000 tokens: half the limit would leave no room for it.
     const big = "s".repeat(40_000);
     const pending = d.estimator.estimate("", [{ role: "user", content: big }]);
     await session.send(big);
     const done = events.find((e) => e.type === "compaction" && e.phase === "done");
     if (done?.type !== "compaction" || done.phase !== "done") throw new Error("no done");
-    expect(done.after).toBeLessThanOrEqual(13_000 - pending);
+    expect(done.after).toBeLessThanOrEqual(12_000 - pending);
     // The request that carried the big message fits the limit.
     const req = p.chats.at(-1) as ChatRequest;
     expect(d.estimator.estimate(req.system, req.messages, req.tools)).toBeLessThanOrEqual(
-      13_000 + 10,
+      12_000 + 10,
     );
   });
 
