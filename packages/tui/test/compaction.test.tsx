@@ -29,6 +29,7 @@ import {
   compactionEntries,
   contextLines,
   INDEPENDENCE_NOTICE,
+  savedContextLine,
 } from "../src/compaction-view.js";
 import {
   type CtxStatus,
@@ -680,6 +681,34 @@ describe("/context", () => {
     await enter(w, "/context");
     await waitText(w, "Session record");
     expect(fake.compactCalls).toHaveLength(0);
+  });
+
+  it("lists the tokens code navigation saved this session", () => {
+    // None saved: no line (the card is as before); the note without compaction still says so.
+    expect(contextLines(info()).some((l) => l.text.startsWith("code navigation:"))).toBe(false);
+    expect(
+      contextLines(info({ saved: { tokens: 0, calls: 0 } })).some((l) =>
+        l.text.startsWith("code navigation:"),
+      ),
+    ).toBe(false);
+    expect(savedContextLine(undefined)).toEqual({
+      text: "code navigation: no tokens saved this session",
+      tone: "dim",
+    });
+    const some = contextLines(info({ saved: { tokens: 12_345, calls: 3 } })).map((l) => l.text);
+    expect(some).toContain("code navigation: ≈12.3k tokens saved this session (3 calls)");
+  });
+
+  it("sums this session's tokens_saved events into /context", async () => {
+    const em = emitter();
+    const fake = fakeSession();
+    const v = mount({ session: fake.session, subscribe: em.subscribe });
+    setSize(v.stdout, 100, 60);
+    await tick();
+    em.emit({ type: "tokens_saved", tokens: 1_000, calls: 1 });
+    em.emit({ type: "tokens_saved", tokens: 2_500, calls: 2 });
+    await enter(v, "/context");
+    await waitText(v, "code navigation: ≈3.5k tokens saved this session (3 calls)");
   });
 
   it("the last result comes from this session's events", async () => {

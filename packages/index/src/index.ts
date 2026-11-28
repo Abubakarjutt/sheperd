@@ -8,7 +8,15 @@ import { type ScanProgress, scan } from "./refresh.js";
 import { emptyStore, loadStore, recordKey, type StoreData, saveStore } from "./store.js";
 
 export { deniedPaths, MAX_FILE_BYTES } from "./files.js";
-export { type Assets, DEFAULT_ASSETS, LANGUAGES, type LangId, langForPath } from "./languages.js";
+export {
+  type Assets,
+  assetsFor,
+  DEFAULT_ASSETS,
+  LANGUAGES,
+  type LangId,
+  langForPath,
+  RUNTIME_WASM,
+} from "./languages.js";
 export {
   type CodeMap,
   codeMap,

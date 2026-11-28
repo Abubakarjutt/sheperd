@@ -7,6 +7,7 @@ import {
   type DocStyle,
   LANGUAGES,
   type LangId,
+  RUNTIME_WASM,
   readGrammar,
 } from "./languages.js";
 
@@ -67,9 +68,11 @@ export class Extractor {
   /** Loads every grammar, each verified against `SHA256SUMS` (refused with `binary_missing`). */
   static async create(opts: { assets?: Assets } = {}): Promise<Extractor> {
     const assets = opts.assets ?? DEFAULT_ASSETS;
-    // Verify every pin before any grammar code is loaded.
+    // Verify every pin (the runtime's too, on every create) before any wasm is loaded.
+    const wasmBinary = readGrammar(assets, RUNTIME_WASM);
     const bytes = new Map(LANGUAGES.map((l) => [l.id, readGrammar(assets, l.grammar)] as const));
-    runtime ??= Parser.init().catch((e: unknown) => {
+    // The verified runtime bytes, so web-tree-sitter never locates or reads a .wasm itself.
+    runtime ??= Parser.init({ wasmBinary }).catch((e: unknown) => {
       runtime = undefined; // a failed init is retried, not cached
       throw e;
     });

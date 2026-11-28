@@ -12,6 +12,7 @@ import { useScroll } from "./diff-view.js";
 import { fit } from "./fit.js";
 import { cleanForMarkdown, Markdown } from "./markdown.js";
 import { Safe } from "./safe.js";
+import { formatTokens } from "./spinner.js";
 import { kTokens, REASON_INITIAL } from "./status-line.js";
 import { Card, cardInner } from "./styled.js";
 import { theme } from "./theme.js";
@@ -103,7 +104,22 @@ export type ContextInfo = {
   status: ContextStatus;
   view: CompactionView;
   last?: LastCompaction | undefined;
+  /** What the code tools saved this session (the sum of its `tokens_saved` events). */
+  saved?: SavedTokens | undefined;
 };
+
+/** Tokens the code navigation tools saved, and over how many calls. */
+export type SavedTokens = { tokens: number; calls: number };
+
+/** The `/context` line for the code tools' savings this session. */
+export function savedContextLine(saved: SavedTokens | undefined): Line {
+  if (saved === undefined || !(saved.tokens > 0)) {
+    return { text: "code navigation: no tokens saved this session", tone: "dim" };
+  }
+  return {
+    text: `code navigation: ≈${formatTokens(saved.tokens)} tokens saved this session (${plural(saved.calls, "call")})`,
+  };
+}
 
 const num = (n: number): string =>
   Number.isFinite(n) ? Math.round(n).toLocaleString("en-US") : String(n);
@@ -173,6 +189,8 @@ export function contextLines(info: ContextInfo): Line[] {
     lines.push({ text: "verifier: same model family as chat (not independent)", tone: "dim" });
   }
   lines.push({ text: `record: ${recordCounts(view.record)}` });
+  // Only once the code tools saved something: the card stays as short as before otherwise.
+  if (info.saved !== undefined && info.saved.tokens > 0) lines.push(savedContextLine(info.saved));
   if (last === undefined)
     lines.push({ text: "last compaction: none in this session", tone: "dim" });
   else if (last.ok) {

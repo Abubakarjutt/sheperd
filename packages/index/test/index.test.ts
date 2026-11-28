@@ -13,12 +13,14 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { DEFAULT_POLICY, type Policy } from "@rewire/policy";
 import { afterEach, describe, expect, it } from "vitest";
 import { readRepoFile } from "../src/files.js";
-import { DEFAULT_ASSETS, openIndex } from "../src/index.js";
+import { assetsFor, DEFAULT_ASSETS, openIndex, RUNTIME_WASM } from "../src/index.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -131,6 +133,46 @@ describe("what gets indexed", () => {
     expect(idx.files()).toEqual([]);
     // Refused again, not cached as loaded.
     await expect(idx.refresh()).rejects.toMatchObject({ code: "binary_missing" });
+  });
+
+  it("pins the Tree-sitter runtime wasm too, and loads only its verified bytes", async () => {
+    // The vendored runtime is the installed web-tree-sitter's own (a version bump re-copies it).
+    const installed = join(
+      dirname(createRequire(import.meta.url).resolve("web-tree-sitter")),
+      "web-tree-sitter.wasm",
+    );
+    expect(readFileSync(join(DEFAULT_ASSETS.grammarsDir, RUNTIME_WASM))).toEqual(
+      readFileSync(installed),
+    );
+    expect(readFileSync(join(DEFAULT_ASSETS.grammarsDir, "SHA256SUMS"), "utf8")).toMatch(
+      /^[0-9a-f]{64} {2}web-tree-sitter\.wasm$/m,
+    );
+    const g = join(tmp(), "grammars");
+    cpSync(DEFAULT_ASSETS.grammarsDir, g, { recursive: true });
+    const wasm = join(g, RUNTIME_WASM);
+    const bytes = readFileSync(wasm);
+    bytes[bytes.length - 1] ^= 0xff;
+    writeFileSync(wasm, bytes);
+    const idx = openIndex(repo({ "a.ts": TS("a") }), {
+      policy: DEFAULT_POLICY,
+      storeDir: join(tmp(), "s"),
+      assets: { grammarsDir: g, queriesDir: DEFAULT_ASSETS.queriesDir },
+    });
+    await expect(idx.refresh()).rejects.toMatchObject({
+      code: "binary_missing",
+      message: expect.stringContaining("web-tree-sitter.wasm"),
+    });
+    rmSync(wasm);
+    await expect(idx.refresh()).rejects.toMatchObject({ code: "binary_missing" });
+  });
+
+  it("finds its grammars and queries under assets/index in the sheperd bundle", () => {
+    const url = pathToFileURL(join("/opt/sheperd/dist", "main.js")).href;
+    expect(assetsFor(url, "0.1.0-beta.5")).toEqual({
+      grammarsDir: join("/opt/sheperd/assets/index/grammars"),
+      queriesDir: join("/opt/sheperd/assets/index/queries"),
+    });
+    expect(assetsFor(url, undefined).grammarsDir).toBe(join("/opt/sheperd/grammars"));
   });
 
   it("indexes a hostile file in bounded time", async () => {

@@ -400,6 +400,12 @@ const ALLOWED = {
     /^dist\/main\.js$/,
     /^dist\/THIRD_PARTY_LICENSES\.md$/,
     /^assets\/[a-z-]+\/(prompts\/[\w.-]+\.md|rules\/[\w.-]+\.yml)$/,
+    // The code index: pinned grammars and the Tree-sitter runtime (SHA256SUMS), their sources
+    // and licences, and the extraction queries.
+    /^assets\/index\/grammars\/(tree-sitter-[a-z]+|web-tree-sitter)\.wasm$/,
+    /^assets\/index\/grammars\/(SHA256SUMS|SOURCES\.json)$/,
+    /^assets\/index\/grammars\/licenses\/[\w.-]+\.LICENSE$/,
+    /^assets\/index\/queries\/[\w.-]+\.scm$/,
   ],
   platform: [/^LICENSE$/, /^THIRD_PARTY_LICENSES\.md$/, /^rewire-sandbox$/],
 };
@@ -417,7 +423,16 @@ function checkPack(dir) {
   }
   const must =
     kind === "sheperd"
-      ? ["dist/main.js", "LICENSE", "README.md", "assets/gates/rules/semgrep-default.yml"]
+      ? [
+          "dist/main.js",
+          "LICENSE",
+          "README.md",
+          "assets/gates/rules/semgrep-default.yml",
+          "assets/index/grammars/SHA256SUMS",
+          "assets/index/grammars/web-tree-sitter.wasm",
+          "assets/index/grammars/tree-sitter-typescript.wasm",
+          "assets/index/queries/typescript.scm",
+        ]
       : ["rewire-sandbox", "LICENSE", "THIRD_PARTY_LICENSES.md"];
   for (const p of must) if (!paths.includes(p)) problems.push(`missing ${p}`);
   for (const f of report.files) {

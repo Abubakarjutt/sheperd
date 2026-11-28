@@ -32,6 +32,7 @@ import {
   clearedLine,
   liveEntries,
   newLive,
+  savedLine,
   splitBlocks,
   takeFinished,
 } from "../src/live-turn.js";
@@ -940,6 +941,115 @@ class StreamingProvider implements Provider {
     };
   }
 }
+
+describe("code navigation lines", () => {
+  it('render as Map, Outline(path), Symbol(name), References(name), Search("q") with ⎿ previews', () => {
+    const v = render(
+      <>
+        <ToolLine summary="code_map " isError={false} preview={["packages/ (12 files)"]} />
+        <ToolLine summary="outline src/big.ts" isError={false} preview={["[1-40] class Big"]} />
+        <ToolLine summary="symbol run in src/big.ts" isError={false} />
+        <ToolLine summary="references run callers" isError={false} />
+        <ToolLine summary={'code_search "parse"'} isError={false} more={3} />
+      </>,
+    );
+    const f = plain(v.lastFrame());
+    v.unmount();
+    expect(f).toMatch(/● Map\n/);
+    expect(f).toContain("⎿  packages/ (12 files)");
+    expect(f).toContain("● Outline(src/big.ts)");
+    expect(f).toContain("⎿  [1-40] class Big");
+    expect(f).toContain("● Symbol(run in src/big.ts)");
+    expect(f).toContain("● References(run callers)");
+    expect(f).toContain('● Search("parse")');
+    expect(f).toContain("… +3 lines");
+    expect(f).not.toMatch(/Code_map|Code_search/);
+  });
+
+  it("their arguments and previews are sanitized and redacted", () => {
+    const key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+    const v = render(
+      <ToolLine
+        summary={`symbol a\x1b]52;c;ZXZpbA==\x07b ${key}`}
+        isError={false}
+        preview={[`[3-9] fn\x1b[2J x() // ${key}`]}
+      />,
+    );
+    const raw = v.lastFrame() ?? "";
+    v.unmount();
+    expectOnlySgr(raw);
+    const f = plain(raw);
+    expect(f).toContain("● Symbol(ab [redacted])");
+    expect(f).toContain("[3-9] fn x() // [redacted]");
+    expect(f).not.toContain("abcdefghij");
+    expect(f).not.toContain("52;c;");
+  });
+
+  it("tokens_saved over 0 is one dim line of the turn; 0 adds nothing", () => {
+    const s = newLive("Thinking", 0);
+    expect(applyEvent(s, { type: "tokens_saved", tokens: 0, calls: 2 })).toBe(s);
+    const t = applyEvent(s, { type: "tokens_saved", tokens: 12_345, calls: 2 });
+    expect(t.items).toEqual([{ kind: "line", text: savedLine(12_345, 2) }]);
+    expect(savedLine(12_345, 2)).toBe("⎿ ≈12.3k tokens saved by code navigation (2 calls)");
+    expect(savedLine(800, 1)).toBe("⎿ ≈800 tokens saved by code navigation (1 call)");
+    expect(takeFinished(t).entries).toEqual([
+      { kind: "line", tone: "dim", text: savedLine(12_345, 2) },
+    ]);
+  });
+
+  it("a code tool call renders once, then the turn's tokens-saved line, in the app", async () => {
+    const m = track(
+      mount(async (_t, _s, emit) => {
+        emit({
+          type: "tool_call",
+          callId: "o",
+          tool: "outline",
+          summary: "outline src/big.ts",
+          isError: false,
+        });
+        emit({
+          type: "tool_result",
+          callId: "o",
+          tool: "outline",
+          preview: ["[1-1320] class Big"],
+          more: 40,
+          isError: false,
+        });
+        emit({
+          type: "tool_call",
+          callId: "s",
+          tool: "symbol",
+          summary: "symbol Big.run in src/big.ts",
+          isError: false,
+        });
+        emit({
+          type: "tool_result",
+          callId: "s",
+          tool: "symbol",
+          preview: ["method Big.run in src/big.ts, lines 10-20"],
+          more: 11,
+          isError: false,
+        });
+        emit({ type: "tokens_saved", tokens: 9_876, calls: 2 });
+        return { text: "It runs." };
+      }),
+    );
+    await send(m.v, "how does run work?");
+    const f = await waitText(m.v, "It runs.");
+    await waitFor(m.v, (x) => !x.includes("esc to interrupt)"), "the turn to end");
+    const done = plain(m.v.lastFrame());
+    expect(f).toBeTruthy();
+    for (const s of [
+      "● Outline(src/big.ts)",
+      "⎿  [1-1320] class Big",
+      "● Symbol(Big.run in src/big.ts)",
+      "⎿ ≈9.9k tokens saved by code navigation (2 calls)",
+    ]) {
+      expect(done.split(s)).toHaveLength(2);
+    }
+    expect(done.indexOf("● Symbol(")).toBeLessThan(done.indexOf("tokens saved"));
+  });
+});
 
 describe.skipIf(!sandboxAvailable())("live turn with a real ChatSession", () => {
   it("Esc stops the provider stream and persists nothing; the next send is stored", async () => {

@@ -1,7 +1,7 @@
 import type { ChatEvent } from "@rewire/session";
 import { Box, useInput } from "ink";
 import { cleanForMarkdown, lex, Markdown } from "./markdown.js";
-import { COMPACTING_VERB, Spinner } from "./spinner.js";
+import { COMPACTING_VERB, formatTokens, Spinner } from "./spinner.js";
 import { kTokens } from "./status-line.js";
 import { EntryLine, ToolLine, type TranscriptEntry } from "./transcript.js";
 import { useColumns } from "./use-columns.js";
@@ -26,7 +26,7 @@ export type LiveItem =
       more?: number;
     }
   | { kind: "skill"; name: string }
-  /** A dim line of the session's own (`context_cleared`). */
+  /** A dim line of the session's own (`context_cleared`, `tokens_saved`). */
   | { kind: "line"; text: string };
 
 /**
@@ -105,6 +105,11 @@ export function applyEvent(s: LiveState, e: ChatEvent): LiveState {
       items[i] = { ...it, preview: e.preview, more: e.more, isError: it.isError || e.isError };
       return { ...s, items };
     }
+    case "tokens_saved": {
+      const n = Number.isFinite(e.tokens) && e.tokens > 0 ? e.tokens : 0;
+      if (n === 0) return s;
+      return { ...s, items: [...s.items, { kind: "line", text: savedLine(n, e.calls) }] };
+    }
     case "skill_loaded":
       return { ...s, items: [...s.items, { kind: "skill", name: e.name }] };
     case "context_cleared":
@@ -138,6 +143,12 @@ export function clearedLine(e: Extract<ChatEvent, { type: "context_cleared" }>):
       ? `to fit the context (${kTokens(e.limit)} limit)`
       : `to fit this model's prompt-reading time (${kTokens(e.limit)} tokens)`;
   return `⎿ cleared ${n} ${why}`;
+}
+
+/** `⎿ ≈12.3k tokens saved by code navigation (2 calls)`: one dim line per turn that saved some. */
+export function savedLine(tokens: number, calls: number): string {
+  const c = Number.isFinite(calls) && calls > 0 ? Math.floor(calls) : 0;
+  return `⎿ ≈${formatTokens(tokens)} tokens saved by code navigation (${c} call${c === 1 ? "" : "s"})`;
 }
 
 function withoutCompacting(s: LiveState): LiveState {

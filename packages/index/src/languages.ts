@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { extname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { RewireError } from "@rewire/core";
+import { assetRoot, BUNDLE_VERSION, RewireError } from "@rewire/core";
 
 export type LangId = "typescript" | "tsx" | "javascript" | "python" | "go" | "rust" | "java";
 
@@ -90,15 +89,26 @@ export function langForPath(path: string): LangId | undefined {
   return BY_EXT.get(extname(path).toLowerCase())?.id;
 }
 
-const PKG_ROOT = fileURLToPath(new URL("..", import.meta.url));
+export type Assets = { grammarsDir: string; queriesDir: string };
+
+/**
+ * The package's `grammars/` and `queries/` for a module directly in its dist/ (`moduleUrl`):
+ * the package directory from source, `assets/index/` next to dist/ in the sheperd bundle
+ * (scripts/npm/build.mjs copies them there).
+ */
+export function assetsFor(moduleUrl: string, bundleVersion = BUNDLE_VERSION): Assets {
+  const root = assetRoot("index", moduleUrl, bundleVersion);
+  return { grammarsDir: join(root, "grammars"), queriesDir: join(root, "queries") };
+}
 
 /** Where the pinned grammars and the queries live (the package's `grammars/` and `queries/`). */
-export const DEFAULT_ASSETS = {
-  grammarsDir: join(PKG_ROOT, "grammars"),
-  queriesDir: join(PKG_ROOT, "queries"),
-};
+export const DEFAULT_ASSETS: Assets = assetsFor(import.meta.url);
 
-export type Assets = { grammarsDir: string; queriesDir: string };
+/**
+ * The Tree-sitter runtime (web-tree-sitter's own `.wasm`), vendored next to the grammars and
+ * pinned in the same `SHA256SUMS`: `Parser.init` gets its verified bytes, never a file it finds.
+ */
+export const RUNTIME_WASM = "web-tree-sitter.wasm";
 
 /** `SHA256SUMS` (`<hex>  <file>` per line) as a map. */
 export function readSums(grammarsDir: string): Map<string, string> {

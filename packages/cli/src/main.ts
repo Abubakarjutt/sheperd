@@ -2,6 +2,7 @@
 import { parseArgs } from "node:util";
 import { CALIBRATE_USAGE, calibrateCommand } from "./calibrate.js";
 import { runDoctor } from "./doctor.js";
+import { INDEX_USAGE, indexCommand } from "./index-command.js";
 import { isInteractive, tuiRequiresTty } from "./interactive.js";
 import { effectivePlatform, isSupported, PLATFORM_MESSAGE } from "./platform.js";
 import { formatError, runCommand } from "./run.js";
@@ -14,6 +15,7 @@ const USAGE = `usage:
   rewire run <task> [--repo <path>] [--models <file>] [--headless] [--no-web]
   rewire run --task-file <path> [--repo <path>] [--models <file>] [--headless] [--no-web]
   rewire doctor [--models <file>] [--repo <path>]
+  rewire index [--repo <path>] [--rebuild]
   rewire calibrate <provider:model> [--max <tokens>] [--yes] [--models <file>] [--fresh]
 `;
 
@@ -36,6 +38,7 @@ async function main(argv: string[]): Promise<number> {
   }
   if (command === "chat") return await chat(rest);
   if (command === "calibrate") return await calibrate(rest);
+  if (command === "index") return await index(rest);
   if (command !== "run" && command !== "doctor") {
     process.stderr.write(`unknown command: ${JSON.stringify(command.slice(0, 40))}\n${USAGE}`);
     return 1;
@@ -147,6 +150,43 @@ async function calibrate(args: string[]): Promise<number> {
   } catch (e) {
     if (e instanceof Error && (e as NodeJS.ErrnoException).code?.startsWith("ERR_PARSE_ARGS")) {
       process.stderr.write(`${oneLine(e.message, 300)}\n${CALIBRATE_USAGE}`);
+      return 1;
+    }
+    process.stderr.write(`${formatError(e)}\n`);
+    return 1;
+  }
+}
+
+/** `rewire index`: Ctrl-C stops the build (exit 130, nothing saved). */
+async function index(args: string[]): Promise<number> {
+  try {
+    const { values, positionals } = parseArgs({
+      args,
+      allowPositionals: true,
+      options: {
+        repo: { type: "string" },
+        rebuild: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+    if (values.help === true) {
+      process.stdout.write(INDEX_USAGE);
+      return 0;
+    }
+    if (positionals.length > 0) {
+      process.stderr.write(`usage: rewire index takes no arguments\n${INDEX_USAGE}`);
+      return 1;
+    }
+    const ac = new AbortController();
+    process.once("SIGINT", () => ac.abort());
+    return await indexCommand(
+      { repo: values.repo, rebuild: values.rebuild === true },
+      { stdout: process.stdout, cwd: process.cwd() },
+      ac.signal,
+    );
+  } catch (e) {
+    if (e instanceof Error && (e as NodeJS.ErrnoException).code?.startsWith("ERR_PARSE_ARGS")) {
+      process.stderr.write(`${oneLine(e.message, 300)}\n${INDEX_USAGE}`);
       return 1;
     }
     process.stderr.write(`${formatError(e)}\n`);

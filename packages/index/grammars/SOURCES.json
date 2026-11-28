@@ -1,6 +1,12 @@
 {
-  "note": "Grammar .wasm files copied unmodified from the official tree-sitter npm packages below (npm pack, tarball integrity as published). Update: bump a version, re-copy, regenerate SHA256SUMS (shasum -a 256 *.wasm).",
-  "runtime": { "package": "web-tree-sitter", "version": "0.27.2", "license": "MIT" },
+  "note": "Grammar .wasm files and the web-tree-sitter runtime .wasm, copied unmodified from the official tree-sitter npm packages below (npm pack, tarball integrity as published). Update: bump a version, re-copy, regenerate SHA256SUMS (shasum -a 256 *.wasm). The runtime .wasm must be the installed web-tree-sitter's own (a test checks it).",
+  "runtime": {
+    "file": "web-tree-sitter.wasm",
+    "package": "web-tree-sitter",
+    "version": "0.27.2",
+    "license": "MIT",
+    "integrity": "sha512-ZRo86GKI4aOSBAqOrPmCtriExI3xIzu1sNw/V6v3b4QGxrEmO19FGwbMNdyhw3MJLAZIw0xAV0oSpqX361eAyQ=="
+  },
   "grammars": [
     {
       "file": "tree-sitter-typescript.wasm",

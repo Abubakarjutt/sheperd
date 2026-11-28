@@ -60,6 +60,9 @@ importers:
       '@rewire/gates':
         specifier: workspace:*
         version: link:../gates
+      '@rewire/index':
+        specifier: workspace:*
+        version: link:../index
       '@rewire/pipeline':
         specifier: workspace:*
         version: link:../pipeline

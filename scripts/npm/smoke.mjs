@@ -6,6 +6,9 @@
 //   - `rewire doctor` resolves rewire-sandbox from the installed sheperd-<os>-<arch> package, in
 //     both installs (other doctor checks, e.g. a missing semgrep or no models, are not asserted);
 //   - a platform binary whose bytes differ from the ones the bundle recorded is refused;
+//   - the code index works from the bundle: doctor's `index` line verifies the shipped grammars
+//     and Tree-sitter runtime against SHA256SUMS and runs `check-paths` through the pinned
+//     platform binary, and `rewire index` parses a TypeScript file from the shipped assets;
 //   - the interactive entry points without a TTY: bare `rewire` prints the usage and exits 1,
 //     `rewire chat </dev/null` exits 1 with tui_requires_tty, and REWIRE_TUI_SELFCHECK=1 makes
 //     `rewire chat` load the bundled TUI (Ink, React, yoga-layout) and exit 0;
@@ -14,7 +17,8 @@
 //     react-devtools-core (stubbed at build time).
 // With --faux-run it also drives one headless `rewire run` with the faux provider against a copy
 // of the sum-lib fixture and requires a verified result. That loads every prompt and the semgrep
-// rules from the installed package, so it proves the bundled assets resolve. It needs git, rg,
+// rules from the installed package, so it proves the bundled assets resolve; its implementer also
+// calls `outline` on the file it wrote, which must answer from the index (not an error). It needs git, rg,
 // semgrep and gitleaks on PATH and a node_modules with vitest and typescript (--modules).
 //
 //   node scripts/npm/smoke.mjs [--tarballs dir] [--work dir] [--faux-run] [--modules dir]
@@ -189,6 +193,13 @@ function doctorFinds(exe, paths, label) {
     );
   }
   pass(`${label}: rewire doctor resolves the sandbox from ${platformPkg}`);
+  // The same binary decides what the code index may read: an old one without check-paths, or
+  // a grammar that does not match its pin, is `✗ index`.
+  const index = lines.find((l) => l.startsWith("✓ index ") || l.startsWith("✗ index "));
+  if (!index?.startsWith("✓ index ") || !index.includes("grammars verified, check-paths ok")) {
+    fail(`${label}: doctor's index line is not ok: ${index ?? "(none)"}`);
+  }
+  pass(`${label}: grammars and runtime verified, check-paths runs through ${platformPkg}`);
   return found;
 }
 const localBinary = doctorFinds(
@@ -196,6 +207,30 @@ const localBinary = doctorFinds(
   [join(app, "node_modules", platformPkg, "rewire-sandbox")],
   "project install",
 );
+
+// `rewire index` from the bundle: the shipped runtime, grammars and queries parse a TS file.
+{
+  const repo = mkdtempSync(join(work, "index-"));
+  mkdirSync(join(repo, "src"));
+  writeFileSync(
+    join(repo, "src", "shapes.ts"),
+    "export interface Shape { area(): number }\nexport class Square implements Shape {\n  constructor(private s: number) {}\n  area() { return this.s * this.s; }\n}\nexport function total(xs: Shape[]) { return xs.reduce((n, x) => n + x.area(), 0); }\n",
+  );
+  writeFileSync(join(repo, ".env"), "TOKEN=not-indexed\n");
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
+  const r = run(["index", "--repo", repo]);
+  if (
+    r.status !== 0 ||
+    !/^indexed 1 file in /m.test(r.stdout) ||
+    !r.stdout.includes("languages: typescript 1") ||
+    !/^definitions: [5-9]\d*$/m.test(r.stdout)
+  ) {
+    fail(`rewire index from the bundle (exit ${r.status}):\n${r.stdout}${r.stderr}`);
+  }
+  pass(
+    `rewire index parses a TypeScript file from the bundled assets (${r.stdout.split("\n")[2]})`,
+  );
+}
 
 // The documented install. npm nests the optional platform package under sheperd, or (installed
 // from a tarball, offline) leaves it a hoisted sibling in the global node_modules.
@@ -269,6 +304,7 @@ if (values["faux-run"]) {
         write("tests/sum.test.ts", testSrc),
         { text: "done" },
         write("src/sum.ts", sum),
+        { toolCalls: [{ name: "outline", arguments: { path: "src/sum.ts" } }] },
         { text: "done" },
         ...Array.from({ length: 200 }, () => none),
       ],
@@ -291,6 +327,13 @@ if (values["faux-run"]) {
     const report = end?.reportPath ? readFileSync(end.reportPath, "utf8") : "(no report)";
     fail(`faux rewire run exited ${r.status} (${end?.status}):\n${r.stderr}\n${report}`);
   }
+  const outline = events.find((e) => e.type === "tool_call" && e.tool === "outline");
+  if (!outline || outline.isError) {
+    fail(
+      `the implementer's outline call did not answer from the bundled index: ${JSON.stringify(outline)}`,
+    );
+  }
+  if (!events.some((e) => e.type === "tokens_saved")) fail("no tokens_saved event in the faux run");
   if (git("show", `rewire/${end.runId}:src/sum.ts`) !== sum) {
     fail("the verified branch does not hold the implementer's src/sum.ts");
   }
