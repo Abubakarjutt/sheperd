@@ -34,8 +34,12 @@ import {
 import { profileFor, SandboxClient } from "@rewire/sandbox";
 import { type SkillSet, skillIndex, skillTool } from "@rewire/skills";
 import {
+  CODE_NOTICE,
+  type CodeAccess,
+  type CodeIndex,
   createTools,
   createWebTools,
+  sharedCodeIndex,
   WEB_NOTICE,
   type WebAccess,
   type WebRequest,
@@ -108,6 +112,12 @@ export type ChatEvent =
       isError: boolean;
     }
   | { type: "skill_loaded"; name: string }
+  /**
+   * What the code navigation tools (and outline-first reads) saved in one turn, emitted once at
+   * its end when they answered at least once: per answer, the estimated tokens of a full read
+   * of the files it answered from minus the answer's own (never negative), summed.
+   */
+  | { type: "tokens_saved"; tokens: number; calls: number }
   /**
    * One `web_search` or `web_fetch` call, success or failure, also from a turn that was aborted
    * meanwhile (the audit record:
@@ -427,6 +437,12 @@ export type ChatSessionOptions = {
    * for the compaction or its verifier). Absent, or web off in policy: no web tools.
    */
   web?: WebAccess;
+  /**
+   * The code index of the repo for the code navigation tools and the outline-first `read`
+   * (default: the process's shared index of `repo`, `sharedCodeIndex`); `false`: no code tools,
+   * and the prompt and tools are those of a chat without them.
+   */
+  codeIndex?: CodeIndex | false;
 };
 
 let promptCache: string | undefined;
@@ -560,6 +576,8 @@ export class ChatSession {
   private truncationShown = false;
   /** The system prompt, built on first use (see `system()`). */
   private systemText: string | undefined;
+  /** The code index in use (see `codeIndex()`). */
+  private index: CodeIndex | undefined;
   /**
    * The last model call this session sent, for the prompt-reading meter: its system prompt, tool
    * specs and messages (JSON each) and its reported input tokens. A server with a prefix cache
@@ -790,9 +808,18 @@ export class ChatSession {
   private system(): string {
     if (this.systemText === undefined) {
       const web = webToolsOn(this.opts.policy, this.opts.web) ? `\n\n${WEB_NOTICE}` : "";
-      this.systemText = `${chatPrompt()}${web}\n\n${skillIndex(this.opts.skills)}`;
+      const code = this.codeIndex() ? `\n\n${CODE_NOTICE}` : "";
+      this.systemText = `${chatPrompt()}${web}${code}\n\n${skillIndex(this.opts.skills)}`;
     }
     return this.systemText;
+  }
+
+  /** The repo's code index, or undefined when the code tools are off. */
+  private codeIndex(): CodeIndex | undefined {
+    const o = this.opts.codeIndex;
+    if (o === false) return undefined;
+    this.index ??= o ?? sharedCodeIndex(resolve(this.opts.repo), this.opts.policy);
+    return this.index;
   }
 
   /** The web tools (none without access or with web off), reporting through `onRequest`. */
@@ -1051,10 +1078,21 @@ export class ChatSession {
     client: SandboxClient,
     skill: AgentTool = this.skill,
     web: AgentTool[] = this.webTools(() => {}),
+    onSaved: CodeAccess["onSaved"] = () => {},
   ): AgentTool[] {
     const { policy } = this.opts;
+    const index = this.codeIndex();
+    const estimator = this.opts.compaction?.estimator;
+    const code: CodeAccess | undefined = index
+      ? { index, onSaved, ...(estimator ? { estimator } : {}) }
+      : undefined;
     return [
-      ...createTools(client, { policy, stage: STAGE, allow: ["read", "grep", "find", "bash"] }),
+      ...createTools(client, {
+        policy,
+        stage: STAGE,
+        allow: ["read", "grep", "find", "bash"],
+        ...(code ? { code } : {}),
+      }),
       skill,
       ...web,
       recallTool(
@@ -1441,7 +1479,14 @@ export class ChatSession {
     // Audit records, not UI state: a call of an aborted or abandoned turn is still reported,
     // because its request went out.
     const web = this.webTools((r) => this.emit({ type: "web_request", ...r }));
-    const tools = [...this.baseTools(client, skill, web), propose];
+    const saved = { tokens: 0, calls: 0 };
+    const tools = [
+      ...this.baseTools(client, skill, web, (x) => {
+        saved.tokens += x.tokens;
+        saved.calls++;
+      }),
+      propose,
+    ];
     this.specCache ??= tools.map((t) => t.spec);
     const system = this.system();
 
@@ -1624,6 +1669,9 @@ export class ChatSession {
       throw result.error ?? new RewireError("loop_provider_error", "the chat turn failed");
     }
     if (result.endedBy === "aborted" && proposal === undefined) throw aborted();
+    if (saved.calls > 0) {
+      emitLive({ type: "tokens_saved", tokens: saved.tokens, calls: saved.calls });
+    }
 
     const added = result.messages.slice(prior.length);
     const last = added[added.length - 1];

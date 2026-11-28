@@ -1,11 +1,13 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { RewireError, RunEvent } from "@rewire/core";
 import { DEFAULT_POLICY, mergeTightenOnly } from "@rewire/policy";
 import { call, FauxProvider, type ScriptEntry, text } from "@rewire/providers";
 import { type CapabilityProfile, profileFor, type SandboxClient } from "@rewire/sandbox";
-import { WEB_NOTICE } from "@rewire/tools";
+import { CODE_NOTICE, CODE_TOOL_NAMES, WEB_NOTICE, worktreeCodeIndex } from "@rewire/tools";
 import { defaultWebConfig } from "@rewire/web";
 import { describe, expect, test } from "vitest";
 import { runSpecStage, type SpecInput } from "../src/index.js";
@@ -454,5 +456,66 @@ describe("web access", () => {
     expect(shape(b)).toEqual(shape(a));
     expect(JSON.stringify(shape(b))).not.toContain("web_");
     expect(JSON.stringify(shape(b))).not.toContain("untrusted_web");
+  });
+});
+
+describe("code navigation", () => {
+  const runWith = (provider: FauxProvider, o: Partial<SpecInput>) =>
+    runSpecStage({
+      task: "add a thing",
+      worktree: "/tmp/none",
+      model,
+      provider,
+      ask: async () => null,
+      emit: () => {},
+      runId: "r1",
+      client,
+      policy: DEFAULT_POLICY,
+      ...o,
+    });
+
+  test("the exploration gets the code tools and notice; the compile call gets neither", async () => {
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), "rewire-spec-code-")));
+    try {
+      writeFileSync(
+        join(repo, "lib.ts"),
+        "/** Width of a box. */\nexport function width(): number {\n  return 3;\n}\n",
+      );
+      execFileSync("git", ["init", "-q"], { cwd: repo });
+      const w = await worktreeCodeIndex(repo, DEFAULT_POLICY);
+      const saved: number[] = [];
+      const provider = new FauxProvider([
+        call("outline", { path: "lib.ts" }),
+        text("explored"),
+        text(contractJson()),
+      ]);
+      try {
+        await runWith(provider, {
+          worktree: repo,
+          code: { index: w.index, onSaved: (x) => saved.push(x.tokens) },
+        });
+      } finally {
+        await w.dispose();
+      }
+      const explore = provider.requests[0];
+      const names = explore?.tools?.map((t) => t.name) ?? [];
+      expect(names).toEqual(["read", "grep", "find", ...CODE_TOOL_NAMES]);
+      expect(explore?.system).toContain(CODE_NOTICE);
+      const compile = provider.requests[2];
+      expect(compile?.tools ?? []).toEqual([]);
+      expect(compile?.system).not.toContain(CODE_NOTICE);
+      expect(compile?.messages[0]?.content).toContain("[2-4] export function width(): number {");
+      expect(saved).toHaveLength(1);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("without code access the exploration has no code tools and the prompt no notice", async () => {
+    const provider = new FauxProvider([text("explored"), text(contractJson())]);
+    await runWith(provider, {});
+    const explore = provider.requests[0];
+    expect(explore?.tools?.map((t) => t.name)).toEqual(["read", "grep", "find"]);
+    expect(explore?.system).not.toContain(CODE_NOTICE);
   });
 });

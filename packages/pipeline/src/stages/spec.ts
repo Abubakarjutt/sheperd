@@ -14,7 +14,7 @@ import type { Policy } from "@rewire/policy";
 import { type ChatMessage, type ModelRef, type Provider, structured } from "@rewire/providers";
 import { type CapabilityProfile, profileFor, SandboxClient } from "@rewire/sandbox";
 import type { SkillSet } from "@rewire/skills";
-import { createTools, type WebAccess } from "@rewire/tools";
+import { CODE_NOTICE, type CodeAccess, createTools, type WebAccess } from "@rewire/tools";
 import { PACKAGE_ROOT } from "../assets.js";
 import { authorSkills } from "../skills.js";
 import { authorWeb } from "../web.js";
@@ -41,6 +41,11 @@ export type SpecInput = {
   policy: Policy;
   /** Web access: `web_search` and `web_fetch` for the exploration agent, when policy allows. */
   web?: WebAccess;
+  /**
+   * The code navigation tools and the outline-first `read` for the exploration agent, over this
+   * index of the worktree (and the code notice in its prompt). Absent: the stage is as before.
+   */
+  code?: CodeAccess;
   /**
    * The user's notes from contract-checkpoint revisions, oldest first. Each is appended to the
    * task as `## Reviewer note (from the user)` inside an `untrusted_user_note` fence.
@@ -202,16 +207,22 @@ async function explore(
   const sk = authorSkills(input.skills, STAGE, input.runId, safeEmit);
   const web = authorWeb(input.web, policy, STAGE, input.runId, safeEmit);
   const tools = [
-    ...createTools(client, { policy, stage: STAGE, allow: ["read", "grep", "find"] }),
+    ...createTools(client, {
+      policy,
+      stage: STAGE,
+      allow: ["read", "grep", "find"],
+      ...(input.code ? { code: input.code } : {}),
+    }),
     ...sk.tools,
     ...web.tools,
   ];
   const system = specPrompt();
+  const exploring = input.code ? `${system}\n\n${CODE_NOTICE}` : system;
 
   const explored = await runAgent({
     provider: input.provider,
     model: input.model.model,
-    system: sk.system(web.system(system)),
+    system: sk.system(web.system(exploring)),
     prompt: input.task,
     tools,
     maxTurns: MAX_TURNS,

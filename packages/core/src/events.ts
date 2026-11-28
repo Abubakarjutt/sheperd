@@ -50,6 +50,18 @@ export const RunEvent = z.discriminatedUnion("type", [
     ok: z.boolean(),
     error: z.string().optional(),
   }),
+  /**
+   * What the code navigation tools saved this run (once, before `run_end`, when they answered at
+   * least once): per answer, the estimated tokens of a full read of the files it answered from
+   * minus the answer's own, never negative; `calls` answers; `stages` the tokens per stage.
+   */
+  z.object({
+    ...base,
+    type: z.literal("tokens_saved"),
+    tokens: z.number().int().nonnegative(),
+    calls: z.number().int().nonnegative(),
+    stages: z.record(z.string(), z.number().int().nonnegative()),
+  }),
   z.object({ ...base, type: z.literal("fix_round"), round: z.number(), score: z.number() }),
   z.object({
     ...base,

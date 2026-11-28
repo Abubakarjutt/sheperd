@@ -21,6 +21,7 @@
   },
   "dependencies": {
     "@rewire/core": "workspace:*",
+    "@rewire/index": "workspace:*",
     "@rewire/loop": "workspace:*",
     "@rewire/policy": "workspace:*",
     "@rewire/sandbox": "workspace:*",

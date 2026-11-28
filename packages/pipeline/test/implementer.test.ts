@@ -15,7 +15,7 @@ import { detectTsPack } from "@rewire/pack-typescript";
 import { DEFAULT_POLICY, mergeTightenOnly } from "@rewire/policy";
 import { call, FauxProvider, type ScriptEntry, text } from "@rewire/providers";
 import { SandboxClient } from "@rewire/sandbox";
-import { WEB_NOTICE } from "@rewire/tools";
+import { CODE_NOTICE, CODE_TOOL_NAMES, WEB_NOTICE, worktreeCodeIndex } from "@rewire/tools";
 import { defaultWebConfig } from "@rewire/web";
 import { afterAll, expect, test, vi } from "vitest";
 import { hashFiles, type ImplementerInput, runImplementerStage } from "../src/index.js";
@@ -101,6 +101,7 @@ async function run(
     contract?: Contract;
     policy?: typeof DEFAULT_POLICY;
     web?: ImplementerInput["web"];
+    code?: ImplementerInput["code"];
     clientFactory?: (p: never) => SandboxClient;
   } = {},
 ) {
@@ -120,6 +121,7 @@ async function run(
     policy: over.policy ?? DEFAULT_POLICY,
     ...(over.clientFactory ? { clientFactory: over.clientFactory } : {}),
     ...(over.web ? { web: over.web } : {}),
+    ...(over.code ? { code: over.code } : {}),
     ...(over.gates ? { gates: over.gates } : {}),
     ...(over.feedback ? { feedback: over.feedback } : {}),
     ...(over.maxTurns ? { maxTurns: over.maxTurns } : {}),
@@ -493,4 +495,57 @@ test("with web off in policy the implementer's prompt and tools are those of a r
   expect(rb?.system).toBe(ra?.system);
   expect(rb?.tools).toEqual(ra?.tools);
   expect(rb?.system).not.toContain("untrusted_web");
+});
+
+test("with code access the implementer gets the code tools and notice, and its edit is visible to the next symbol and outline", async () => {
+  const root = makeRepo();
+  const w = await worktreeCodeIndex(root, DEFAULT_POLICY);
+  const saved: number[] = [];
+  const { promise, provider } = await run(
+    [
+      call("symbol", { name: "add" }),
+      call("write", {
+        path: "src/math.ts",
+        content:
+          "export function add(a: number, b: number): number {\n  return b + a + 0;\n}\n\nexport function triple(a: number): number {\n  return a * 3;\n}\n",
+      }),
+      call("symbol", { name: "add" }),
+      call("outline", { path: "src/math.ts" }),
+      call("write", { path: "src/added.ts", content: "export function added(): void {}\n" }),
+      call("symbol", { name: "added" }),
+      text("all done"),
+    ],
+    {
+      root,
+      gates: [stub("tsc", [["pass"]])],
+      code: { index: w.index, onSaved: (x) => saved.push(x.tokens) },
+    },
+  );
+  try {
+    expect((await promise).endedBy).toBe("done");
+  } finally {
+    await w.dispose();
+  }
+  const req = provider.requests[0];
+  const names = req?.tools?.map((t) => t.name) ?? [];
+  for (const n of CODE_TOOL_NAMES) expect(names).toContain(n);
+  expect(req?.system).toContain(CODE_NOTICE);
+  const tool = (provider.requests.at(-1)?.messages ?? [])
+    .filter((m) => m.role === "tool")
+    .map((m) => m.content);
+  expect(tool[0]).toContain("return a + b;");
+  expect(tool[2]).toContain("return b + a + 0;");
+  expect(tool[2]).not.toContain("return a + b;");
+  expect(tool[3]).toContain("export function triple");
+  expect(tool[3]).not.toContain("double");
+  expect(tool[5]).toContain("function added in src/added.ts");
+  expect(saved).toHaveLength(4);
+});
+
+test("without code access the implementer's tools and prompt have no code tools", async () => {
+  const { promise, provider } = await run([text("all done")], { gates: [stub("tsc", [["pass"]])] });
+  await promise;
+  const req = provider.requests[0];
+  for (const n of CODE_TOOL_NAMES) expect(req?.tools?.map((t) => t.name)).not.toContain(n);
+  expect(req?.system).not.toContain(CODE_NOTICE);
 });

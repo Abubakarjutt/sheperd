@@ -31,7 +31,7 @@ import {
   makeWritable,
   type SkillSet,
 } from "@rewire/skills";
-import { WEB_NOTICE, type WebAccess } from "@rewire/tools";
+import { CODE_NOTICE, CODE_TOOL_NAMES, WEB_NOTICE, type WebAccess } from "@rewire/tools";
 import { afterAll, describe, expect, test } from "vitest";
 import {
   ARCHIVE_MAX,
@@ -604,6 +604,33 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
     }
   });
 
+  test("the compaction and its verifier never get the code tools or the code notice", async () => {
+    const p = model({
+      chat: [text("ok")],
+      compact: [ops(userAdd("constraint", "ship on fridays only", "m0", "ship on fridays only"))],
+    });
+    const verifierModel = new FauxProvider([
+      {
+        text: JSON.stringify({ decisions: [{ index: 0, verdict: "reject", reason: "no" }] }),
+      },
+    ]);
+    const { deps: d } = deps({
+      verifier: createRiskyVerifier({ provider: verifierModel, model: "v" }),
+    });
+    const { session } = await setup(p, d);
+    await session.send("ship on fridays only");
+    // non-vacuous: the chat itself has them
+    const chatTools = (p.chats[0]?.tools ?? []).map((t) => t.name);
+    for (const n of CODE_TOOL_NAMES) expect(chatTools).toContain(n);
+    expect(p.chats[0]?.system).toContain(CODE_NOTICE);
+    expect(await session.compact()).toMatchObject({ ok: true, rejected: 1 });
+    expect(verifierModel.requests.length).toBe(1);
+    for (const r of [...p.compactions, ...verifierModel.requests]) {
+      expect(r.tools ?? []).toEqual([]);
+      expect(r.system).not.toContain(CODE_NOTICE);
+    }
+  });
+
   test("record.pending is persisted and restored on resume", async () => {
     const p = model({
       chat: [text("ok")],
@@ -1064,21 +1091,22 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
       chat: [text("a"), text("b"), text("c")],
       compact: Array.from({ length: 8 }, () => ops()),
     });
-    const { deps: d } = deps({ limit: 12_000 });
+    const { deps: d } = deps({ limit: 13_000 });
     const { session, events } = await setup(p, d);
     await session.send(`one ${"q".repeat(6000)}`);
     await session.send(`two ${"r".repeat(6000)}`);
-    // ~10,000 tokens: half the limit would leave no room for it.
+    // ~10,000 tokens: half the limit would leave no room for it. (The limit leaves room for the
+    // system prompt and tool specs, code navigation tools included.)
     const big = "s".repeat(40_000);
     const pending = d.estimator.estimate("", [{ role: "user", content: big }]);
     await session.send(big);
     const done = events.find((e) => e.type === "compaction" && e.phase === "done");
     if (done?.type !== "compaction" || done.phase !== "done") throw new Error("no done");
-    expect(done.after).toBeLessThanOrEqual(12_000 - pending);
+    expect(done.after).toBeLessThanOrEqual(13_000 - pending);
     // The request that carried the big message fits the limit.
     const req = p.chats.at(-1) as ChatRequest;
     expect(d.estimator.estimate(req.system, req.messages, req.tools)).toBeLessThanOrEqual(
-      12_000 + 10,
+      13_000 + 10,
     );
   });
 
