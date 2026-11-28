@@ -25,6 +25,8 @@ export type ScanContext = {
   maxBytes: number;
   parseTimeoutMs: number;
   progress: ScanProgress;
+  /** Called on every change to what the records say (for the index's generation). */
+  changed?: () => void;
 };
 
 const countLines = (s: string) =>
@@ -53,6 +55,7 @@ export async function scan(ctx: ScanContext): Promise<ScanProgress> {
     if (!keep.has(p)) {
       delete data.files[p];
       progress.removed++;
+      ctx.changed?.();
     }
   }
   ctx.verified();
@@ -85,11 +88,15 @@ export async function scan(ctx: ScanContext): Promise<ScanProgress> {
         if (data.files[rel]) {
           delete data.files[rel];
           progress.removed++;
+          ctx.changed?.();
         }
         continue;
       }
       const entry: Entry = { ...base, skip: read.reason };
-      if (!prev || prev.skip !== entry.skip || prev.hash !== undefined) progress.changed++;
+      if (!prev || prev.skip !== entry.skip || prev.hash !== undefined) {
+        progress.changed++;
+        ctx.changed?.();
+      }
       data.files[rel] = entry;
       continue;
     }
@@ -127,6 +134,7 @@ export async function scan(ctx: ScanContext): Promise<ScanProgress> {
     }
     if (!prev || prev.hash !== hash || prev.lang !== lang || prev.skip !== entry.skip) {
       progress.changed++;
+      ctx.changed?.();
     }
     data.files[rel] = entry;
   }

@@ -1,7 +1,7 @@
 import type { CodeIndex } from "./index.js";
 import type { LangId } from "./languages.js";
 import type { Def } from "./parse.js";
-import { depths, type Source } from "./rank.js";
+import { depths, echo, MAX_PATH_CHARS, type Source } from "./rank.js";
 
 /** `outline` lists at most this many definitions and says when it cut. */
 export const MAX_OUTLINE_ENTRIES = 400;
@@ -66,10 +66,13 @@ export function outlineEntries(defs: Def[], max = MAX_OUTLINE_ENTRIES): OutlineE
 
 /** Every definition in a file, nested, from its record (call after `refresh`). */
 export function outline(idx: CodeIndex, path: string): OutlineResult {
+  if (path.length > MAX_PATH_CHARS) {
+    return { ok: false, path: echo(path), reason: "not indexed" };
+  }
   const rec = idx.file(path);
   if (!rec) {
     const skip = idx.skipped().find((s) => s.path === path.replace(/^\.\//, ""));
-    const r: OutlineResult = { ok: false, path, reason: "not indexed" };
+    const r: OutlineResult = { ok: false, path: echo(path, MAX_PATH_CHARS), reason: "not indexed" };
     if (skip) r.detail = skip.reason;
     return r;
   }

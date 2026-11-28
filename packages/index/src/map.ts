@@ -120,56 +120,69 @@ export async function codeMap(
   o: { budgetTokens?: number; estimator?: Estimator } = {},
 ): Promise<CodeMap> {
   const budgetTokens = o.budgetTokens ?? MAP_BUDGET_TOKENS;
-  const view = new View(idx);
-  const all = [...view.files.values()];
-  const langs: Record<string, number> = {};
-  for (const f of all) countLangs(langs, f);
+  const view = View.for(idx);
+  // Derived once per index generation; only the budgeted selection is per call.
+  const { all, langs, top, second, entries, hubFiles, hubSymbols } = await view.derived(
+    "code_map",
+    async () => {
+      const all = [...view.files.values()];
+      const langs: Record<string, number> = {};
+      for (const f of all) countLangs(langs, f);
 
-  // Directories, to depth 2.
-  const dirMap = new Map<string, MapDir>();
-  for (const f of all) {
-    const parts = f.path.split("/").slice(0, -1);
-    for (let k = 1; k <= Math.min(2, parts.length); k++) {
-      const p = parts.slice(0, k).join("/");
-      const d = dirMap.get(p) ?? { path: p, files: 0, langs: {} };
-      dirMap.set(p, d);
-      d.files++;
-      countLangs(d.langs, f);
-    }
-  }
-  const bySize = (a: MapDir, b: MapDir) => b.files - a.files || a.path.localeCompare(b.path);
-  const top = [...dirMap.values()].filter((d) => !d.path.includes("/")).sort(bySize);
-  const second = [...dirMap.values()].filter((d) => d.path.includes("/")).sort(bySize);
-
-  const entries = await entryPoints(idx, view);
-  const usage = view.usage();
-  const hubFiles: MapHubFile[] = [...usage.importers]
-    .map(([path, s]) => ({ path, importedBy: s.size }))
-    .sort(
-      (a, b) =>
-        testish(a.path) - testish(b.path) ||
-        b.importedBy - a.importedBy ||
-        a.path.localeCompare(b.path),
-    )
-    .slice(0, 20);
-  const hubSymbols: MapHubSymbol[] = [];
-  for (const f of all) {
-    for (const d of f.defs) {
-      if (d.kind === "method" || d.kind === "constructor") continue;
-      const references = view.crossReferences(f.path, d);
-      if (references >= 2) {
-        hubSymbols.push({ name: d.name, kind: d.kind, path: f.path, start: d.start, references });
+      // Directories, to depth 2.
+      const dirMap = new Map<string, MapDir>();
+      for (const f of all) {
+        const parts = f.path.split("/").slice(0, -1);
+        for (let k = 1; k <= Math.min(2, parts.length); k++) {
+          const p = parts.slice(0, k).join("/");
+          const d = dirMap.get(p) ?? { path: p, files: 0, langs: {} };
+          dirMap.set(p, d);
+          d.files++;
+          countLangs(d.langs, f);
+        }
       }
-    }
-  }
-  hubSymbols.sort(
-    (a, b) =>
-      testish(a.path) - testish(b.path) ||
-      b.references - a.references ||
-      a.path.localeCompare(b.path) ||
-      a.start - b.start,
+      const bySize = (a: MapDir, b: MapDir) => b.files - a.files || a.path.localeCompare(b.path);
+      const top = [...dirMap.values()].filter((d) => !d.path.includes("/")).sort(bySize);
+      const second = [...dirMap.values()].filter((d) => d.path.includes("/")).sort(bySize);
+
+      const entries = await entryPoints(idx, view);
+      const usage = view.usage();
+      const hubFiles: MapHubFile[] = [...usage.importers]
+        .map(([path, s]) => ({ path, importedBy: s.size }))
+        .sort(
+          (a, b) =>
+            testish(a.path) - testish(b.path) ||
+            b.importedBy - a.importedBy ||
+            a.path.localeCompare(b.path),
+        )
+        .slice(0, 20);
+      const hubSymbols: MapHubSymbol[] = [];
+      for (const f of all) {
+        for (const d of f.defs) {
+          if (d.kind === "method" || d.kind === "constructor") continue;
+          const references = view.crossReferences(f.path, d);
+          if (references >= 2) {
+            hubSymbols.push({
+              name: d.name,
+              kind: d.kind,
+              path: f.path,
+              start: d.start,
+              references,
+            });
+          }
+        }
+      }
+      hubSymbols.sort(
+        (a, b) =>
+          testish(a.path) - testish(b.path) ||
+          b.references - a.references ||
+          a.path.localeCompare(b.path) ||
+          a.start - b.start,
+      );
+      hubSymbols.splice(20);
+      return { all, langs, top, second, entries, hubFiles, hubSymbols };
+    },
   );
-  hubSymbols.splice(20);
 
   // Candidates in priority order.
   type Item =

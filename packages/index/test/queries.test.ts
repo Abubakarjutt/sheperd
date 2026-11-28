@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_POLICY } from "@rewire/policy";
 import { type ExecResult, profileFor, SandboxClient } from "@rewire/sandbox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   type CodeIndex,
   codeMap,
@@ -422,14 +422,41 @@ describe("code_map", () => {
   });
 });
 
-describe("on rewire itself", () => {
-  it("indexes within 20 s and answers warm queries within 200 ms", async () => {
-    const idx = openIndex(REWIRE_ROOT, { policy: DEFAULT_POLICY, storeDir: join(tmp(), "s") });
+/** A ~600-file TypeScript tree: packages that import each other, ten functions per file. */
+function generatedTree(): Record<string, string> {
+  const files: Record<string, string> = {};
+  for (let p = 0; p < 20; p++) {
+    files[`packages/p${p}/package.json`] = JSON.stringify({
+      name: `@gen/p${p}`,
+      main: "dist/index.js",
+    });
+    files[`packages/p${p}/src/index.ts`] = `export * from "./m0.js";\n`;
+    for (let m = 0; m < 30; m++) {
+      const lines = [`import { fn${p}_${(m + 1) % 30}_0 } from "./m${(m + 1) % 30}.js";`];
+      if (p > 0) lines.push(`import { fn${p - 1}_0_0 } from "@gen/p${p - 1}";`);
+      for (let f = 0; f < 10; f++) {
+        lines.push(`/** Function ${f} of module ${m}. */`);
+        lines.push(`export function fn${p}_${m}_${f}(x: number): number {`);
+        lines.push(`  const y = fn${p}_${(m + 1) % 30}_0(x);`);
+        if (p > 0) lines.push(`  fn${p - 1}_0_0(y);`);
+        lines.push("  return y + 1;", "}");
+      }
+      files[`packages/p${p}/src/m${m}.ts`] = `${lines.join("\n")}\n`;
+    }
+  }
+  return files;
+}
+
+describe("performance", () => {
+  it("indexes a generated 600-file tree within 20 s and answers warm queries within 200 ms", async () => {
+    const root = repo(generatedTree());
+    const idx = openIndex(root, { policy: DEFAULT_POLICY, storeDir: join(tmp(), "s") });
     let t0 = performance.now();
     const r = await idx.refresh();
     expect(r.partial).toBe(false);
+    expect(r.indexed).toBe(640);
     expect(performance.now() - t0).toBeLessThan(20_000 * PERF_BUDGET_MS);
-
+    await codeMap(idx); // warm
     const timed = async <T>(f: () => T | Promise<T>): Promise<T> => {
       t0 = performance.now();
       await idx.refresh();
@@ -439,18 +466,142 @@ describe("on rewire itself", () => {
     };
     const m = await timed(() => codeMap(idx));
     expect(m.tokens).toBeLessThanOrEqual(1500);
+    expect(m.hubFiles.length).toBeGreaterThan(0);
+    const o = await timed(() => outline(idx, "packages/p3/src/m4.ts"));
+    expect(o.ok && o.entries).toHaveLength(10);
+    const s = await timed(() => symbol(idx, "fn3_4_5"));
+    expect(s.ok && s.text).toContain("export function fn3_4_5");
+    const c = await timed(() => references(idx, "fn2_0_0", { direction: "callers" }));
+    expect(c.ok && c.direction === "callers" && c.total).toBeGreaterThan(0);
+    const e = await timed(() => references(idx, "fn3_4_5", { direction: "callees" }));
+    expect(e.ok && e.direction === "callees" && e.callees.length).toBe(2);
+    const q = await timed(() => codeSearch(idx, "fn7_1"));
+    expect(q.hits[0]).toMatchObject({ kind: "symbol", match: "prefix" });
+    await idx.close();
+  });
+});
+
+describe("on rewire itself", () => {
+  it("maps the checkout within the budget, with its CLI entry and hubs", async () => {
+    const idx = openIndex(REWIRE_ROOT, { policy: DEFAULT_POLICY, storeDir: join(tmp(), "s") });
+    await idx.refresh();
+    const m = await codeMap(idx);
+    expect(m.tokens).toBeLessThanOrEqual(1500);
     expect(m.entries.map((e) => e.path)).toContain("packages/cli/src/main.ts");
     expect(m.hubFiles.length).toBeGreaterThan(0);
     expect(m.hubSymbols.length).toBeGreaterThan(0);
-    const o = await timed(() => outline(idx, "packages/index/src/index.ts"));
-    expect(o.ok && o.entries.some((e) => e.name === "openIndex")).toBe(true);
-    const s = await timed(() => symbol(idx, "openIndex"));
-    expect(s.ok && s.text).toContain("export function openIndex");
-    const c = await timed(() => references(idx, "fenceUntrusted", { direction: "callers" }));
-    expect(c.ok && c.direction === "callers" && c.total).toBeGreaterThan(0);
-    const q = await timed(() => codeSearch(idx, "runPipeline"));
-    expect(q.hits[0]).toMatchObject({ kind: "symbol", name: "runPipeline", match: "exact" });
     await idx.close();
+  });
+});
+
+describe("hostile sizes", () => {
+  // 60 files of 2,500 definitions all named `dup` (150k), plus callers.
+  let idx: CodeIndex;
+  let root: string;
+  let store: string;
+  beforeAll(async () => {
+    root = mkdtempSync(join(tmpdir(), "rewire-q-hostile-"));
+    store = mkdtempSync(join(tmpdir(), "rewire-q-hostile-store-"));
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    const dups = Array.from({ length: 2_500 }, () => "export function dup(): void {}").join("\n");
+    for (let i = 0; i < 60; i++) {
+      const calls = Array.from({ length: 20 }, () => "  dup();").join("\n");
+      writeFileSync(
+        join(root, `f${i}.ts`),
+        `export function caller${i}(): void {\n${calls}\n}\n${dups}\n`,
+      );
+    }
+    idx = openIndex(root, { policy: DEFAULT_POLICY, storeDir: store });
+    const r = await idx.refresh();
+    expect(r.partial).toBe(false);
+  }, 120_000);
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(store, { recursive: true, force: true });
+  });
+
+  const bounded = (v: unknown) => expect(JSON.stringify(v).length).toBeLessThan(64 * 1024);
+
+  it("answers references over 150k same-named definitions quickly and bounded", async () => {
+    for (const direction of ["callers", "callees"] as const) {
+      await idx.refresh();
+      const t0 = performance.now();
+      const r = references(idx, "dup", { direction });
+      expect(performance.now() - t0).toBeLessThan(1_000 * PERF_BUDGET_MS);
+      bounded(r);
+      if (r.ok && r.direction === "callers") {
+        expect(r.targets.length).toBeLessThanOrEqual(20);
+        expect(r.totalTargets).toBe(150_000);
+        expect(r.ambiguous).toBe(true);
+        expect(r.shown).toBe(50);
+        expect(r.total).toBe(1_200);
+      } else if (r.ok && r.direction === "callees") {
+        expect(r.others.length).toBeLessThanOrEqual(20);
+        expect(r.totalOthers).toBe(149_999);
+      } else {
+        throw new Error("expected a result");
+      }
+    }
+  });
+
+  it("answers symbol, search, outline and map within the warm budget", async () => {
+    await codeMap(idx); // warm the cached ranking
+    for (const f of [
+      () => symbol(idx, "dup"),
+      () => codeSearch(idx, "dup"),
+      () => codeSearch(idx, "caller1"),
+      () => outline(idx, "f1.ts"),
+      () => codeMap(idx),
+    ]) {
+      const t0 = performance.now();
+      await idx.refresh();
+      const r = await f();
+      expect(performance.now() - t0).toBeLessThan(200 * PERF_BUDGET_MS);
+      bounded(r);
+    }
+  });
+});
+
+describe("oversized arguments", () => {
+  it("refuses a query or name over 200 characters without echoing it", async () => {
+    const idx = await indexed(FIXTURE);
+    const huge = "x".repeat(1_000_000);
+    const small = (v: unknown) => expect(JSON.stringify(v).length).toBeLessThan(1_000);
+    const s = await codeSearch(idx, huge);
+    expect(s).toMatchObject({ ok: false, reason: "query too long" });
+    small(s);
+    const y = await symbol(idx, huge);
+    expect(y).toMatchObject({ ok: false, reason: "query too long" });
+    small(y);
+    const r = references(idx, huge, { direction: "callers" });
+    expect(r).toMatchObject({ ok: false, reason: "query too long" });
+    small(r);
+    // A huge path is ignored as a hint, and never echoed past 200 characters.
+    const noEcho = (v: unknown) => expect(JSON.stringify(v)).not.toContain("x".repeat(201));
+    noEcho(references(idx, "parse", { direction: "callers", path: huge }));
+    noEcho(await symbol(idx, "parse", { path: huge }));
+    small(outline(idx, huge));
+    expect((await codeSearch(idx, "x".repeat(200))).ok).toBe(true);
+  });
+});
+
+describe("text hit freshness", () => {
+  it("drops text hits in files edited since the refresh", async () => {
+    const idx = await indexed(FIXTURE);
+    const fake = {
+      async exec(): Promise<ExecResult> {
+        return {
+          exitCode: 0,
+          stdout: "./README.md\u00002:retry budget explained here\n",
+          stderr: "",
+          timedOut: false,
+        };
+      },
+    };
+    const text = { client: fake, rg: "rg" };
+    expect((await codeSearch(idx, "retry budget", { text })).hits).toHaveLength(1);
+    writeFileSync(join(idx.root, "README.md"), "# changed\n");
+    expect((await codeSearch(idx, "retry budget", { text })).hits).toHaveLength(0);
   });
 });
 
@@ -465,6 +616,17 @@ describe("import resolution", () => {
       "packages/app/src/use.ts":
         'import { fence } from "@acme/core";\nexport function use(): void {\n  fence();\n}\n',
       "other/fence.ts": "export function fence(): void {}\n",
+      "apps/web/package.json": "{}",
+      "apps/web/src/lib/fmt.ts": "export function fmt(): string {\n  return '';\n}\n",
+      "lib/fmt.ts": "export function fmt(): string {\n  return 'root';\n}\n",
+      "apps/web/src/app/page.ts":
+        'import { fmt } from "@/lib/fmt";\nexport function page(): string {\n  return fmt();\n}\n',
+    });
+    // In a nested app, `@/` is that app's root (or its src/), not the repo's.
+    const nested = await symbol(idx, "fmt", { path: "apps/web/src/app/page.ts" });
+    expect(nested.ok && nested.match).toMatchObject({
+      path: "apps/web/src/lib/fmt.ts",
+      why: "imported",
     });
     expect(await symbol(idx, "add", { path: "app/page.ts" })).toMatchObject({
       ok: true,

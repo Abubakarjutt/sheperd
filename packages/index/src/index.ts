@@ -117,6 +117,11 @@ export interface CodeIndex {
   fullReadTokens(path: string): number | undefined;
   /** Parses run by this index (unchanged files are never re-parsed). */
   readonly parses: number;
+  /**
+   * Changes whenever what `file()`/`files()` return may have changed (a record added, changed
+   * or dropped, the store loaded, a failed pass). Equal generations mean equal answers.
+   */
+  readonly generation: number;
   /** Wait for any background pass and persist. */
   close(): Promise<void>;
 }
@@ -139,6 +144,7 @@ class Index implements CodeIndex {
   private running: Promise<ScanProgress> | undefined;
   private queued: Promise<ScanProgress> | undefined;
   private progress: ScanProgress = { changed: 0, removed: 0 };
+  private mutations = 0;
 
   constructor(
     repo: string,
@@ -149,6 +155,10 @@ class Index implements CodeIndex {
     this.assets = o.assets ?? DEFAULT_ASSETS;
     this.digest = assetsDigest(this.assets);
     this.data = emptyStore(this.digest);
+  }
+
+  get generation(): number {
+    return this.mutations;
   }
 
   get parses(): number {
@@ -171,6 +181,7 @@ class Index implements CodeIndex {
   private load(): Promise<void> {
     this.loaded ??= loadStore(this.storeDir, this.digest, this.root).then((d) => {
       this.data = d;
+      this.mutations++;
     });
     return this.loaded;
   }
@@ -198,7 +209,11 @@ class Index implements CodeIndex {
             extractor: () => this.getExtractor(),
             denied: (abs) => deniedPaths(root, this.o.policy, abs, this.o.sandboxBin),
             verified: () => {
+              if (!this.verified) this.mutations++;
               this.verified = true;
+            },
+            changed: () => {
+              this.mutations++;
             },
             maxBytes: this.o.maxBytes ?? MAX_FILE_BYTES,
             parseTimeoutMs: this.o.parseTimeoutMs ?? PARSE_TIMEOUT_MS,
@@ -211,6 +226,7 @@ class Index implements CodeIndex {
             // Refuse rather than serve what can no longer be checked (no sandbox binary, a
             // tampered grammar, git failing): forget it all; the next pass starts from disk.
             this.verified = false;
+            this.mutations++;
             this.data = emptyStore(this.digest);
             this.loaded = undefined;
           } else if (this.progress.changed > 0 || this.progress.removed > 0) {

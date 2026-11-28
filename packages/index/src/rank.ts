@@ -5,6 +5,16 @@ import { readRepoFile } from "./files.js";
 import type { CodeIndex, Estimator, FileRecord } from "./index.js";
 import type { Def, Import } from "./parse.js";
 
+/** A query, name or symbol longer than this is refused ("query too long"), never searched. */
+export const MAX_QUERY_CHARS = 200;
+/** A path argument longer than this is not indexed, by definition. */
+export const MAX_PATH_CHARS = 1_024;
+
+/** A caller's string as echoed in a result: never longer than `max`. */
+export function echo(s: string, max = MAX_QUERY_CHARS): string {
+  return s.length <= max ? s : `${s.slice(0, max)}…`;
+}
+
 /** A file a result answered from, with its size, so a caller can say what a full read costs. */
 export type Source = { path: string; chars: number };
 
@@ -78,6 +88,8 @@ const NOWHERE: Target = { files: new Set(), dirs: new Set(), trees: [] };
 
 type DefAt = { file: FileRecord; def: Def };
 
+const CACHE = new WeakMap<CodeIndex, { generation: number; view: View }>();
+
 /**
  * Derived lookups over one snapshot of the index: definitions by name, import resolution
  * (name-based, best effort: relative paths exactly, packages and module paths by suffix) and
@@ -89,11 +101,44 @@ export class View {
   private readonly byStem = new Map<string, string[]>();
   private readonly dirFiles = new Map<string, string[]>();
   private readonly pkgDirs = new Map<string, string[]>();
+  private readonly pkgRoots = new Set<string>();
   private readonly targetMemo = new Map<string, Target>();
   private readonly refCounts = new Map<string, Map<string, number>>();
   private usageMemo: Usage | undefined;
 
-  constructor(readonly index: CodeIndex) {
+  private refTotalMemo: Map<string, number> | undefined;
+  private readonly memo = new Map<string, unknown>();
+
+  /**
+   * The view for the index as it is now: reused while `idx.generation` is unchanged (nothing
+   * indexed changed since), rebuilt otherwise.
+   */
+  static for(idx: CodeIndex): View {
+    const hit = CACHE.get(idx);
+    if (hit && hit.generation === idx.generation) return hit.view;
+    const view = new View(idx);
+    CACHE.set(idx, { generation: idx.generation, view });
+    return view;
+  }
+
+  /** A value derived from this view, computed once (the map's hubs, for one). */
+  derived<T>(key: string, make: () => T): T {
+    if (!this.memo.has(key)) this.memo.set(key, make());
+    return this.memo.get(key) as T;
+  }
+
+  /** References named `name` in the whole repo. */
+  refTotal(name: string): number {
+    if (!this.refTotalMemo) {
+      const m = new Map<string, number>();
+      for (const f of this.files.values())
+        for (const r of f.refs) m.set(r.name, (m.get(r.name) ?? 0) + 1);
+      this.refTotalMemo = m;
+    }
+    return this.refTotalMemo.get(name) ?? 0;
+  }
+
+  private constructor(readonly index: CodeIndex) {
     for (const f of index.files()) {
       this.files.set(f.path, f);
       const stem = stripExt(f.path);
@@ -102,6 +147,7 @@ export class View {
       if (posix.basename(f.path) === "package.json") {
         const dir = posix.dirname(f.path);
         push(this.pkgDirs, posix.basename(dir), dir);
+        this.pkgRoots.add(dir);
       }
       for (const d of f.defs) push(this.defsByName, d.name, { file: f, def: d });
     }
@@ -161,11 +207,24 @@ export class View {
           addStems(this.byStem.get(base) ?? []);
           addStems(this.byStem.get(`${base}/index`) ?? []);
         } else if (/^[@~]\//.test(source)) {
-          // The usual `@/` / `~/` alias for the project's root (or its src/).
+          // The usual `@/` / `~/` alias (tsconfig `paths` are not read): the root of the
+          // nearest enclosing package (a directory with a package.json), or its src/, then the
+          // repo's. A pure lookup among indexed files.
           const rest = source.slice(2).replace(JS_EXT, "");
-          for (const base of [rest, `src/${rest}`]) {
-            addStems(this.byStem.get(base) ?? []);
-            addStems(this.byStem.get(`${base}/index`) ?? []);
+          const roots: string[] = [];
+          for (let d = dir; ; d = posix.dirname(d)) {
+            if (d === "." || this.pkgRoots.has(d)) roots.push(d);
+            if (d === "." || d === "/" || d === "") break;
+          }
+          for (const r of roots) {
+            for (const base of [
+              r === "." ? rest : `${r}/${rest}`,
+              r === "." ? `src/${rest}` : `${r}/src/${rest}`,
+            ]) {
+              addStems(this.byStem.get(base) ?? []);
+              addStems(this.byStem.get(`${base}/index`) ?? []);
+            }
+            if (files.size > 0) break;
           }
         } else if (!source.startsWith("node:")) {
           const parts = source.split("/");

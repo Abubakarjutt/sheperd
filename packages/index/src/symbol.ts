@@ -1,6 +1,16 @@
 import type { CodeIndex, FileRecord } from "./index.js";
 import { type OutlineEntry, outlineEntries } from "./outline.js";
-import { type DefLoc, defLoc, readIndexed, type Source, View, type Why } from "./rank.js";
+import {
+  type DefLoc,
+  defLoc,
+  echo,
+  MAX_PATH_CHARS,
+  MAX_QUERY_CHARS,
+  readIndexed,
+  type Source,
+  View,
+  type Why,
+} from "./rank.js";
 
 /** A span longer than this is not returned; its outline and line range are, instead. */
 export const MAX_SPAN_LINES = 200;
@@ -32,7 +42,12 @@ export type SymbolResult =
       totalMatches: number;
       sources: Source[];
     }
-  | { ok: false; name: string; reason: "no definition" | "changed since indexed" | "unreadable" };
+  | {
+      ok: false;
+      /** Echoed, at most 200 characters. */
+      name: string;
+      reason: "no definition" | "changed since indexed" | "unreadable" | "query too long";
+    };
 
 /**
  * The definition of `name` (or `Parent.name`), best match first: in `o.path`, then imported by
@@ -44,8 +59,11 @@ export async function symbol(
   name: string,
   o: { path?: string } = {},
 ): Promise<SymbolResult> {
-  const view = new View(idx);
-  const ranked = view.rankDefs(name, o.path);
+  if (name.length > MAX_QUERY_CHARS)
+    return { ok: false, name: echo(name), reason: "query too long" };
+  const view = View.for(idx);
+  const from = o.path !== undefined && o.path.length <= MAX_PATH_CHARS ? o.path : undefined;
+  const ranked = view.rankDefs(name, from);
   const best = ranked[0];
   if (!best) return { ok: false, name, reason: "no definition" };
   const toMatch = (r: (typeof ranked)[number]): SymbolMatch => ({

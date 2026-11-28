@@ -3,7 +3,15 @@ import type { ExecResult } from "@rewire/sandbox";
 import type { CodeIndex, FileRecord } from "./index.js";
 import type { LangId } from "./languages.js";
 import type { Def } from "./parse.js";
-import { enclosingDef, type Source, sourcesOf, View } from "./rank.js";
+import {
+  echo,
+  enclosingDef,
+  MAX_QUERY_CHARS,
+  readIndexed,
+  type Source,
+  sourcesOf,
+  View,
+} from "./rank.js";
 
 /** At most this many results; `total` says how many matched. */
 export const MAX_SEARCH_RESULTS = 30;
@@ -47,7 +55,16 @@ export type SearchHit =
       lines: { line: number; text: string }[];
     };
 
-export type SearchResult = {
+export type SearchResult =
+  | SearchHits
+  | {
+      ok: false;
+      /** Echoed, at most 200 characters. */
+      query: string;
+      reason: "query too long";
+    };
+
+export type SearchHits = {
   ok: true;
   query: string;
   hits: SearchHit[];
@@ -111,20 +128,12 @@ export async function codeSearch(
   o: { text?: TextSearch } = {},
 ): Promise<SearchResult> {
   const q = query.trim();
-  const view = new View(idx);
+  if (q.length > MAX_QUERY_CHARS) return { ok: false, query: echo(q), reason: "query too long" };
+  const view = View.for(idx);
   const scored: Scored[] = [];
   if (q !== "") {
     const ql = q.toLowerCase();
-    const pop = new Map<string, number>();
-    const popOf = (name: string) => {
-      let n = pop.get(name);
-      if (n === undefined) {
-        n = 0;
-        for (const f of view.files.values()) n += view.refsIn(f, name);
-        pop.set(name, n);
-      }
-      return n;
-    };
+    const popOf = (name: string) => view.refTotal(name);
     for (const f of view.files.values()) {
       scoreFile(f, ql, scored);
       for (const d of f.defs) scoreDef(f, d, q, ql, scored, popOf);
@@ -161,16 +170,16 @@ export async function codeSearch(
       textSearched = true;
       const r = await textHits(view, q, o.text);
       if (typeof r === "string") textError = r;
-      else ranked.push(...r);
+      else ranked.push(...(await fresh(idx, view, r, MAX_SEARCH_RESULTS - ranked.length)));
     }
   }
   const hits = ranked.slice(0, MAX_SEARCH_RESULTS).map((s) => s.hit);
   const files = hits
     .map((h) => view.files.get(hitPath(h)))
     .filter((f): f is FileRecord => f !== undefined);
-  const out: SearchResult = {
+  const out: SearchHits = {
     ok: true,
-    query,
+    query: q,
     hits,
     total: ranked.length,
     truncated: ranked.length > hits.length,
@@ -178,6 +187,36 @@ export async function codeSearch(
     sources: sourcesOf(files),
   };
   if (textError !== undefined) out.textError = textError;
+  return out;
+}
+
+/**
+ * Text hits in files still holding the indexed content: rg reads the working tree, which may
+ * have changed since the refresh (lines and enclosing symbols would be wrong). The hits that
+ * can be shown (`slots`) are checked, each file once, through the index's safe read; the rest
+ * are only counted.
+ */
+async function fresh(idx: CodeIndex, view: View, hits: Scored[], slots: number): Promise<Scored[]> {
+  const ok = new Map<string, boolean>();
+  const out: Scored[] = [];
+  let kept = 0;
+  for (const h of hits) {
+    if (kept >= slots) {
+      out.push(h);
+      continue;
+    }
+    const path = h.hit.path;
+    let good = ok.get(path);
+    if (good === undefined) {
+      const rec = view.files.get(path);
+      good = rec !== undefined && (await readIndexed(idx, rec)).ok;
+      ok.set(path, good);
+    }
+    if (good) {
+      out.push(h);
+      kept++;
+    }
+  }
   return out;
 }
 
