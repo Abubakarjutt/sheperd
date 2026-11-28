@@ -1,12 +1,13 @@
+import { realpathSync } from "node:fs";
 import { isAbsolute, join, normalize, relative, sep } from "node:path";
 import type { Policy } from "@rewire/policy";
-import { MAX_FILE_BYTES, readDenied } from "./files.js";
+import { deniedPaths, MAX_FILE_BYTES } from "./files.js";
 import { type Assets, assetsDigest, DEFAULT_ASSETS, type LangId } from "./languages.js";
 import { Extractor, PARSE_TIMEOUT_MS } from "./parse.js";
 import { type ScanProgress, scan } from "./refresh.js";
 import { emptyStore, loadStore, recordKey, type StoreData, saveStore } from "./store.js";
 
-export { MAX_FILE_BYTES, readDenied } from "./files.js";
+export { deniedPaths, MAX_FILE_BYTES } from "./files.js";
 export { type Assets, DEFAULT_ASSETS, LANGUAGES, type LangId, langForPath } from "./languages.js";
 export { type Def, Extractor, type Import, type ParseOutcome, type Ref } from "./parse.js";
 
@@ -55,6 +56,8 @@ export type IndexOptions = {
   /** Per-file parse budget (default 2 s); a file over it is skipped with a reason. */
   parseTimeoutMs?: number;
   maxBytes?: number;
+  /** The rewire-sandbox binary (default: the same lookup as every sandboxed stage). */
+  sandboxBin?: string;
 };
 
 export interface CodeIndex {
@@ -89,8 +92,10 @@ class Index implements CodeIndex {
   private readonly storeDir: string;
   private readonly assets: Assets;
   private readonly digest: string;
-  private readonly denied: (abs: string) => string | undefined;
   private data: StoreData;
+  /** Set once a pass has dropped every entry the binary did not allow; cleared on failure. */
+  private verified = false;
+  private realRoot: string | undefined;
   private loaded: Promise<void> | undefined;
   private extractor: Promise<Extractor> | undefined;
   private running: Promise<ScanProgress> | undefined;
@@ -105,12 +110,6 @@ class Index implements CodeIndex {
     this.storeDir = o.storeDir ?? join(this.root, ".rewire", "index");
     this.assets = o.assets ?? DEFAULT_ASSETS;
     this.digest = assetsDigest(this.assets);
-    const denied = readDenied(this.root, o.policy);
-    const cache = new Map<string, string | undefined>();
-    this.denied = (abs) => {
-      if (!cache.has(abs)) cache.set(abs, denied(abs));
-      return cache.get(abs);
-    };
     this.data = emptyStore(this.digest);
   }
 
@@ -132,7 +131,7 @@ class Index implements CodeIndex {
   }
 
   private load(): Promise<void> {
-    this.loaded ??= loadStore(this.storeDir, this.digest).then((d) => {
+    this.loaded ??= loadStore(this.storeDir, this.digest, this.root).then((d) => {
       this.data = d;
     });
     return this.loaded;
@@ -149,21 +148,35 @@ class Index implements CodeIndex {
         this.running = pass;
         this.progress = { changed: 0, removed: 0 };
         // Fail before any work when a grammar is tampered with.
-        await this.getExtractor();
-        await this.load();
+        let ok = false;
         try {
-          return await scan({
-            root: this.root,
+          await this.getExtractor();
+          await this.load();
+          const root = realpathSync(this.root);
+          this.realRoot = root;
+          const r = await scan({
+            root,
             data: this.data,
             extractor: () => this.getExtractor(),
-            denied: this.denied,
+            denied: (abs) => deniedPaths(root, this.o.policy, abs, this.o.sandboxBin),
+            verified: () => {
+              this.verified = true;
+            },
             maxBytes: this.o.maxBytes ?? MAX_FILE_BYTES,
             parseTimeoutMs: this.o.parseTimeoutMs ?? PARSE_TIMEOUT_MS,
             progress: this.progress,
           });
+          ok = true;
+          return r;
         } finally {
-          if (this.progress.changed > 0 || this.progress.removed > 0) {
-            await saveStore(this.storeDir, this.data).catch(() => undefined);
+          if (!ok) {
+            // Refuse rather than serve what can no longer be checked (no sandbox binary, a
+            // tampered grammar, git failing): forget it all; the next pass starts from disk.
+            this.verified = false;
+            this.data = emptyStore(this.digest);
+            this.loaded = undefined;
+          } else if (this.progress.changed > 0 || this.progress.removed > 0) {
+            await saveStore(this.storeDir, this.data, this.root).catch(() => undefined);
           }
         }
       })
@@ -202,7 +215,11 @@ class Index implements CodeIndex {
   }
 
   private rel(path: string): string | undefined {
-    const p = isAbsolute(path) ? relative(this.root, path) : normalize(path);
+    let p = normalize(path);
+    if (isAbsolute(path)) {
+      p = relative(this.root, path);
+      if ((p.startsWith("..") || isAbsolute(p)) && this.realRoot) p = relative(this.realRoot, path);
+    }
     if (p === "" || p === "." || p.startsWith(`..${sep}`) || p === ".." || isAbsolute(p)) {
       return undefined;
     }
@@ -212,10 +229,9 @@ class Index implements CodeIndex {
   file(path: string): FileRecord | undefined {
     const rel = this.rel(path);
     if (rel === undefined) return undefined;
+    if (!this.verified) return undefined;
     const e = this.data.files[rel];
     if (!e || e.skip !== undefined || e.hash === undefined) return undefined;
-    // Re-checked on every lookup: a policy can only have tightened since the record was made.
-    if (this.denied(join(this.root, rel)) !== undefined) return undefined;
     const body = this.data.records[recordKey(e.lang, e.hash)];
     if (!body) return undefined;
     return { path: rel, lang: e.lang, hash: e.hash, ...body };
@@ -231,6 +247,7 @@ class Index implements CodeIndex {
   }
 
   skipped(): { path: string; reason: string }[] {
+    if (!this.verified) return [];
     return Object.entries(this.data.files)
       .filter(([, e]) => e.skip !== undefined)
       .map(([path, e]) => ({ path, reason: e.skip as string }))

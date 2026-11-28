@@ -623,3 +623,138 @@ fn dotdot_inside_symlink_target_is_denied() {
     assert_eq!(denial(&a)["rule"], "tests/*/data/**");
     f.check("read", "t2/secret").code(DENY);
 }
+
+/// Run `check-paths` over `paths` and return one verdict per path.
+fn batch(f: &Fixture, op: &str, paths: &[PathBuf]) -> Vec<Value> {
+    let mut stdin = Vec::new();
+    for p in paths {
+        use std::os::unix::ffi::OsStrExt;
+        stdin.extend_from_slice(p.as_os_str().as_bytes());
+        stdin.push(0);
+    }
+    let out = f
+        .cmd("check-paths")
+        .arg("--op")
+        .arg(op)
+        .write_stdin(stdin)
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn check_paths_agrees_with_check_path_on_every_path() {
+    let f = Fixture::with(|p| {
+        p["readDeny"] = json!([
+            "**/.env*",
+            "**/secrets/**",
+            "**/*password*",
+            "{**/deep.ts,x}",
+            "nokey[!x]tail",
+            "[]a].txt",
+            "vault/**"
+        ]);
+    });
+    let r = &f.root;
+    for d in ["a\nb", "a\rb", "a\u{2028}b", "x/ſecrets", "vault", "nokey"] {
+        fs::create_dir_all(r.join(d)).unwrap();
+    }
+    for file in [
+        "src/a.ts",
+        ".env",
+        "a\nb/.env",
+        "a\rb/.env.local",
+        "a\u{2028}b/.env",
+        "x/ſecrets/k.ts",
+        "paßword.ts",
+        "vault/s.ts",
+        "nokey/tail",
+        "].txt",
+        "src/deep.ts",
+    ] {
+        fs::write(r.join(file), "x").unwrap();
+    }
+    std::os::unix::fs::symlink("../vault", r.join("src/v")).unwrap();
+    let paths: Vec<PathBuf> = [
+        "src/a.ts",
+        ".env",
+        "a\nb/.env",
+        "a\rb/.env.local",
+        "a\u{2028}b/.env",
+        "x/ſecrets/k.ts",
+        "paßword.ts",
+        "vault/s.ts",
+        "src/v/s.ts",
+        "nokey/tail",
+        "].txt",
+        "src/deep.ts",
+        "src/missing/x.ts",
+    ]
+    .iter()
+    .map(|p| r.join(p))
+    .collect();
+    let verdicts = batch(&f, "read", &paths);
+    assert_eq!(verdicts.len(), paths.len());
+    for (p, v) in paths.iter().zip(&verdicts) {
+        let code = f.check("read", p).get_output().status.code().unwrap();
+        let expect = match code {
+            0 => "allow",
+            DENY => "deny",
+            _ => "error",
+        };
+        assert!(
+            v.get(expect).is_some(),
+            "{p:?}: check-path {code}, batch {v}"
+        );
+    }
+    let allowed: Vec<&PathBuf> = paths
+        .iter()
+        .zip(&verdicts)
+        .filter(|(_, v)| v.get("allow").is_some())
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(
+        allowed,
+        vec![&r.join("src/a.ts"), &r.join("src/missing/x.ts")]
+    );
+    assert_eq!(verdicts[8]["deny"], "vault/**");
+}
+
+#[test]
+fn check_paths_empty_input_and_unresolvable_paths() {
+    let f = Fixture::new();
+    assert!(batch(&f, "read", &[]).is_empty());
+    let out = f
+        .cmd("check-paths")
+        .arg("--op")
+        .arg("read")
+        .write_stdin(b"\0src/a.ts".to_vec())
+        .assert()
+        .code(0)
+        .get_output()
+        .stdout
+        .clone();
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].get("error").is_some());
+    assert!(lines[1].get("allow").is_some());
+}
+
+#[test]
+fn check_paths_requires_a_profile() {
+    let mut c = Command::cargo_bin("rewire-sandbox").unwrap();
+    c.args(["check-paths", "--op", "read"])
+        .assert()
+        .code(INTERNAL);
+}

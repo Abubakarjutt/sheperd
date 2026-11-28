@@ -28,7 +28,14 @@ const EXIT_DENY: u8 = 3;
 const EXIT_INTERNAL: u8 = 120;
 /// Built-in rule: the target resolved differently just before the rename.
 const RULE_PATH_CHANGED: &str = "<path-changed>";
-const SUBCOMMANDS: [&str; 5] = ["check-path", "fs-read", "fs-write", "exec", "ns-reap"];
+const SUBCOMMANDS: [&str; 6] = [
+    "check-path",
+    "check-paths",
+    "fs-read",
+    "fs-write",
+    "exec",
+    "ns-reap",
+];
 
 #[derive(Parser)]
 #[command(
@@ -52,6 +59,18 @@ enum Command {
         op: OpArg,
         #[arg(allow_hyphen_values = true)]
         path: PathBuf,
+    },
+    /// `check-path` for many paths in one process: NUL-separated paths on
+    /// stdin, one JSON verdict line per path on stdout, in input order:
+    /// `{"allow":true}`, `{"deny":"<rule>","canonical":"<path>"}`, or
+    /// `{"error":"<why>"}` (a path that cannot be resolved; callers must
+    /// treat it as denied). Exit 0 once every path has a verdict.
+    #[command(disable_help_flag = true)]
+    CheckPaths {
+        #[arg(long)]
+        profile: PathBuf,
+        #[arg(long, value_enum)]
+        op: OpArg,
     },
     /// Print a file's content to stdout if reading it is allowed.
     #[command(disable_help_flag = true)]
@@ -197,6 +216,11 @@ fn run(cmd: Command) -> Result<Outcome> {
                 .with_context(|| format!("canonicalizing {}", path.display()))?;
             Ok(to_outcome(decision))
         }
+        Command::CheckPaths { profile, op } => {
+            let profile = Profile::load(&profile)?;
+            check_paths(&profile, op.into())?;
+            Ok(Outcome::Done)
+        }
         Command::FsRead { profile, path } => {
             let profile = Profile::load(&profile)?;
             let (decision, resolved) = decide(&profile, Op::Read, &path)?;
@@ -245,6 +269,37 @@ fn decide(profile: &Profile, op: Op, path: &Path) -> Result<(Decision, Resolved)
         .resolve(path)
         .with_context(|| format!("canonicalizing {}", path.display()))?;
     Ok((profile.decide_resolved(op, &resolved), resolved))
+}
+
+/// The batch form of `check-path`: the same `Profile::decide` per path.
+fn check_paths(profile: &Profile, op: Op) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut input = Vec::new();
+    io::stdin()
+        .read_to_end(&mut input)
+        .context("reading stdin")?;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut items: Vec<&[u8]> = input.split(|b| *b == 0).collect();
+    if items.last().is_some_and(|l| l.is_empty()) {
+        items.pop();
+    }
+    for raw in items {
+        let path = Path::new(std::ffi::OsStr::from_bytes(raw));
+        let verdict = if raw.is_empty() {
+            serde_json::json!({ "error": "empty path" })
+        } else {
+            match profile.decide(op, path) {
+                Ok(Decision::Allow) => serde_json::json!({ "allow": true }),
+                Ok(Decision::Deny { canonical, rule }) => {
+                    serde_json::json!({ "deny": rule, "canonical": canonical.to_string_lossy() })
+                }
+                Err(e) => serde_json::json!({ "error": e.to_string() }),
+            }
+        };
+        writeln!(out, "{verdict}").context("writing stdout")?;
+    }
+    out.flush().context("flushing stdout")?;
+    Ok(())
 }
 
 fn to_outcome(d: Decision) -> Outcome {

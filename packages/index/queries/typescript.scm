@@ -21,7 +21,7 @@
 (export_statement
   declaration: (lexical_declaration (variable_declarator name: (identifier) @name) @def.const))
 
-(call_expression function: (identifier) @ref)
+((call_expression function: (identifier) @ref) (#not-eq? @ref "require"))
 (call_expression function: (member_expression property: (property_identifier) @ref))
 (new_expression constructor: (identifier) @ref)
 (new_expression constructor: (member_expression property: (property_identifier) @ref))

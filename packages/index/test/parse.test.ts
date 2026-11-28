@@ -284,6 +284,18 @@ describe("robustness", () => {
     expect(out.defs[0]?.doc?.length).toBeLessThanOrEqual(1000);
   });
 
+  it("a docstring of 200k lines still yields a record", () => {
+    const src = `def f():\n    """${"\n    x".repeat(200_000)}\n    """\n    pass\n`;
+    const out = ex.parse("python", src, { timeoutMs: 10_000 });
+    expect(out.ok).toBe(true);
+    if (out.ok) expect(out.defs.map((d) => d.name)).toEqual(["f"]);
+  });
+
+  it("require() is an import, not a reference", () => {
+    const out = ex.parse("javascript", 'const a = require("a");\nfoo();\n');
+    expect(out.ok && out.refs.map((r) => r.name)).toEqual(["foo"]);
+  });
+
   it("counts parses", () => {
     const before = ex.parses;
     ex.parse("python", "def a(): pass");

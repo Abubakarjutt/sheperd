@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -16,6 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DEFAULT_POLICY, type Policy } from "@rewire/policy";
 import { afterEach, describe, expect, it } from "vitest";
+import { readRepoFile } from "../src/files.js";
 import { DEFAULT_ASSETS, openIndex } from "../src/index.js";
 
 const dirs: string[] = [];
@@ -148,6 +150,115 @@ describe("what gets indexed", () => {
   });
 });
 
+describe("the sandbox binary decides", () => {
+  it("denies what the binary denies: line terminators, Unicode folding, braces, classes", async () => {
+    const root = repo({
+      "a\nb/.env.ts": 'export const API_KEY = "sk-nl";\n',
+      "a\rb/.env.ts": 'export const API_KEY = "sk-cr";\n',
+      "a\u2028b/.env.ts": 'export const API_KEY = "sk-ls";\n',
+      "x/\u017fecrets/k.ts": 'export const S1 = "long-s";\n',
+      "pa\u00dfword.ts": 'export const S2 = "sharp-s";\n',
+      "a/b/deep.ts": 'export const S3 = "brace";\n',
+      "nokey/tail": "S4 negated\n",
+      "].txt": "S5 bracket\n",
+      "ok.ts": TS("fine"),
+    });
+    const policy: Policy = {
+      ...DEFAULT_POLICY,
+      credentialDenyGlobs: [
+        ...DEFAULT_POLICY.credentialDenyGlobs,
+        "**/secrets/**",
+        "**/*password*",
+        "{**/deep.ts,x}",
+        "nokey[!x]tail",
+        "[]a].txt",
+      ],
+    };
+    const idx = openIndex(root, { policy, storeDir: join(tmp(), "s") });
+    await idx.refresh();
+    expect(idx.files().map((f) => f.path)).toEqual(["ok.ts"]);
+    const all = JSON.stringify(idx.files());
+    for (const s of ["sk-", "long-s", "sharp-s", "brace", "S4", "S5"]) expect(all).not.toContain(s);
+  });
+
+  it("refuses to index without the binary, and serves nothing it had", async () => {
+    const root = repo({ "a.ts": TS("alpha") });
+    const store = join(tmp(), "s");
+    const ok = openIndex(root, { policy: DEFAULT_POLICY, storeDir: store });
+    await ok.refresh();
+    expect(ok.file("a.ts")).toBeDefined();
+    const saved = process.env.REWIRE_SANDBOX_BIN;
+    process.env.REWIRE_SANDBOX_BIN = join(tmp(), "no-such-rewire-sandbox");
+    try {
+      const idx = openIndex(root, { policy: DEFAULT_POLICY, storeDir: store });
+      await expect(idx.refresh()).rejects.toMatchObject({ code: "binary_missing" });
+      expect(idx.files()).toEqual([]);
+      expect(idx.file("a.ts")).toBeUndefined();
+      await expect(ok.refresh()).rejects.toMatchObject({ code: "binary_missing" });
+      expect(ok.file("a.ts")).toBeUndefined();
+    } finally {
+      if (saved === undefined) delete process.env.REWIRE_SANDBOX_BIN;
+      else process.env.REWIRE_SANDBOX_BIN = saved;
+    }
+  });
+});
+
+describe("symlinked paths", () => {
+  it("a directory swapped for a symlink into a denied dir between refreshes yields nothing", async () => {
+    const vault = tmp("rewire-vault-");
+    writeFileSync(join(vault, "sec.ts"), 'export const TOKEN_s3cr3t = "s3cr3t-value";\n');
+    const root = repo({ "d/sec.ts": "export const harmless = 1;\n", "ok.ts": TS("ok") }, [
+      "d/sec.ts",
+    ]);
+    const policy: Policy = {
+      ...DEFAULT_POLICY,
+      credentialDenyGlobs: [...DEFAULT_POLICY.credentialDenyGlobs, `${realpathSync(vault)}/**`],
+    };
+    const idx = openIndex(root, { policy, storeDir: join(tmp(), "s") });
+    await idx.refresh();
+    expect(idx.file("d/sec.ts")?.defs.map((d) => d.name)).toEqual(["harmless"]);
+    rmSync(join(root, "d"), { recursive: true });
+    symlinkSync(vault, join(root, "d"));
+    const r = await idx.refresh();
+    expect(r.removed).toBe(1);
+    expect(idx.file("d/sec.ts")).toBeUndefined();
+    expect(JSON.stringify(idx.files())).not.toContain("s3cr3t");
+  });
+
+  it("never indexes through a symlinked directory, even to an allowed place", async () => {
+    const root = repo({ "real/a.ts": TS("alpha") }, ["real/a.ts"]);
+    execFileSync("git", ["mv", "real", "moved"], { cwd: root });
+    symlinkSync("moved", join(root, "real"));
+    execFileSync(
+      "git",
+      ["update-index", "--add", "--cacheinfo", `100644,${blob(root, "moved/a.ts")},real/x.ts`],
+      {
+        cwd: root,
+      },
+    );
+    writeFileSync(join(root, "moved/x.ts"), TS("xray"));
+    const idx = openIndex(root, { policy: DEFAULT_POLICY, storeDir: join(tmp(), "s") });
+    await idx.refresh();
+    expect(idx.files().map((f) => f.path)).toEqual(["moved/a.ts", "moved/x.ts"]);
+  });
+
+  it("discards bytes when the path changed between open and verification", async () => {
+    const root = tmp();
+    const real = realpathSync(root);
+    put(real, "d/a.ts", TS("alpha"));
+    put(real, "other/a.ts", TS("other"));
+    const r = await readRepoFile(real, "d/a.ts", 1 << 20, {
+      afterRead: () => {
+        renameSync(join(real, "d"), join(real, "d-old"));
+        symlinkSync(join(real, "other"), join(real, "d"));
+      },
+    });
+    expect(r).toEqual({ ok: false, reason: "changed while reading" });
+    const swapped = await readRepoFile(real, "d/a.ts", 1 << 20);
+    expect(swapped).toEqual({ ok: false, reason: "symlinked path" });
+  });
+});
+
 describe("freshness", () => {
   it("picks up edit, add, delete and rename on the next refresh; unchanged files never re-parse", async () => {
     const root = repo({ "a.ts": TS("alpha"), "b.ts": TS("bravo"), "c.ts": TS("charl") });
@@ -205,6 +316,30 @@ describe("freshness", () => {
     expect(b.file("a.ts")?.defs.map((d) => d.name)).toEqual(["alpha"]);
   });
 
+  it("a store with records of the wrong shape is rebuilt", async () => {
+    const root = repo({ "a.ts": TS("alpha") });
+    const store = join(tmp(), "s");
+    const a = openIndex(root, { policy: DEFAULT_POLICY, storeDir: store });
+    await a.refresh();
+    const j = JSON.parse(readFileSync(join(store, "index.json"), "utf8"));
+    for (const k of Object.keys(j.records)) j.records[k].defs = null;
+    writeFileSync(join(store, "index.json"), JSON.stringify(j));
+    const b = openIndex(root, { policy: DEFAULT_POLICY, storeDir: store });
+    await b.refresh();
+    expect(b.parses).toBe(1);
+    expect(b.file("a.ts")?.defs.map((d) => d.name)).toEqual(["alpha"]);
+  });
+
+  it("never writes the store through a symlinked .rewire", async () => {
+    const root = repo({ "a.ts": TS("alpha") });
+    const elsewhere = tmp("rewire-elsewhere-");
+    symlinkSync(elsewhere, join(root, ".rewire"));
+    const idx = openIndex(root, { policy: DEFAULT_POLICY });
+    await idx.refresh();
+    expect(idx.file("a.ts")).toBeDefined();
+    expect(existsSync(join(elsewhere, "index"))).toBe(false);
+  });
+
   it("a file the policy denies later disappears from the index", async () => {
     const root = repo({ "a.ts": TS("alpha"), "keys/b.ts": TS("bravo") });
     const store = join(tmp(), "s");
@@ -260,3 +395,7 @@ describe("budget", () => {
     expect(idx.fullReadTokens("missing.ts")).toBeUndefined();
   });
 });
+
+function blob(root: string, rel: string): string {
+  return execFileSync("git", ["hash-object", "-w", rel], { cwd: root, encoding: "utf8" }).trim();
+}

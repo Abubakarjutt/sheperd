@@ -69,7 +69,10 @@ export class Extractor {
     const assets = opts.assets ?? DEFAULT_ASSETS;
     // Verify every pin before any grammar code is loaded.
     const bytes = new Map(LANGUAGES.map((l) => [l.id, readGrammar(assets, l.grammar)] as const));
-    runtime ??= Parser.init();
+    runtime ??= Parser.init().catch((e: unknown) => {
+      runtime = undefined; // a failed init is retried, not cached
+      throw e;
+    });
     await runtime;
     const langs = new Map<LangId, Loaded>();
     const sources = new Map<string, string>();
@@ -355,7 +358,8 @@ function docstring(node: Node): string | undefined {
   // inspect.cleandoc: the first line as is, the rest dedented by their common indentation.
   const [head = "", ...rest] = body.split("\n");
   const indents = rest.filter((l) => l.trim() !== "").map((l) => /^\s*/.exec(l)?.[0].length ?? 0);
-  const indent = indents.length > 0 ? Math.min(...indents) : 0;
+  let indent = indents.length > 0 ? Number.POSITIVE_INFINITY : 0;
+  for (const n of indents) if (n < indent) indent = n;
   return clean([head.trim(), ...rest.map((l) => l.slice(indent))]);
 }
 
