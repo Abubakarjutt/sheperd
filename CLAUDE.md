@@ -48,7 +48,7 @@ The system tools the gates need at runtime are git, ripgrep, semgrep and gitleak
 
 ## Architecture
 
-Package dependency direction, from bottom to top: `core`, then `web`, `policy` and `providers`, then `sandbox`, `pack-typescript`, `loop` and `skills`, then `gates` and `tools`, then `reviewers`, then `pipeline`, then `session`, then `tui`, then `cli`.
+Package dependency direction, from bottom to top: `core`, then `web`, `policy` and `providers`, then `sandbox`, `pack-typescript`, `loop` and `skills`, then `index`, then `gates` and `tools`, then `reviewers`, then `pipeline`, then `session`, then `tui`, then `cli`.
 
 - **`core`**: zod schemas (contract, criteria with `kind: change | preserve`, events), `RewireError(code, message, hint)`, run ids, secret redaction, and `fenceUntrusted()`.
   - Errors are identified by a stable snake_case `code` (e.g. `preserve_fails_now`, `ollama_request_dropped`). Tests and docs refer to codes, so treat them as API.
@@ -73,6 +73,10 @@ Package dependency direction, from bottom to top: `core`, then `web`, `policy` a
   - Streaming is opt-in via `onDelta`. Without it a provider sends the same non-streamed request as before; only the TUI chat passes it (design decision #33).
 - **`sandbox`** (TS) wraps **`crates/rewire-sandbox`** (Rust). All agent writes and command execution go through it: bubblewrap on Linux, `sandbox-exec` profiles on macOS.
   - The CLI's binary lookup order (`REWIRE_SANDBOX_BIN`, then the checkout's `target/`, then the sha256-pinned `sheperd-<os>-<arch>` package, then `PATH`) is security-relevant and documented in the README. Keep the two in sync.
+- **`index`**: the code index. Tree-sitter (WASM) parses TypeScript, TSX, JavaScript, Python, Go, Rust and Java into per-file records (definitions, call references, imports, doc comments), keyed by content hash and stored under `.rewire/index/`.
+  - Grammars are vendored in `packages/index/grammars/` and refused unless they match `SHA256SUMS` (`binary_missing`, like the sandbox pin). Queries are in `packages/index/queries/*.scm`.
+  - It indexes `git ls-files --cached --others --exclude-standard`, minus what the sandbox profiles' `readDeny` denies (`profileFor` plus `readDenyMatcher` from `sandbox`, never a copy of the rules), symlinks, binary files and files over 1 MB.
+  - `refresh()` checks (mtime, size), then the content hash, and parses only new content. It answers `partial` after 20 s and keeps going in the background.
 - **`gates`**: hard blocks, never advisory. They are tests (including `requireAssertions`), types, lint, semgrep, gitleaks, dependency audit and frozen-test integrity. Language specifics come from **`pack-typescript`**, the only language pack in v0.1.
 - **`policy`**: tighten-only layering: built-in, then org, then the repo's `.rewire/policy.toml`, then the run. Protected paths (policy, CI, lint configs) are never writable by any agent stage.
   - `[web]` (`enabled`, `deny_domains`, `allow_domains`, snake_case) only tightens: `enabled` can only go false (`policy_loosening`), deny lists form a union, allow lists intersect.
