@@ -12,6 +12,7 @@ import {
   sourcesOf,
   View,
 } from "./rank.js";
+import { rgDeniedOnly } from "./rg.js";
 
 /** At most this many results; `total` says how many matched. */
 export const MAX_SEARCH_RESULTS = 30;
@@ -348,7 +349,10 @@ async function textHits(view: View, q: string, t: TextSearch): Promise<Scored[] 
     return `text search failed: ${(e as Error).message}`;
   }
   if (r.exitCode === 1) return [];
-  if (r.exitCode !== 0) return `rg failed (exit code ${r.exitCode})`;
+  // Exit 2 with only refused paths (a whitelisted `.env.example` on macOS): the rest was searched.
+  if (r.exitCode !== 0 && !(r.exitCode === 2 && rgDeniedOnly(r.stderr) !== undefined)) {
+    return `rg failed (exit code ${r.exitCode})`;
+  }
   const groups = new Map<string, Scored>();
   const order: string[] = [];
   for (const raw of r.stdout.split("\n")) {

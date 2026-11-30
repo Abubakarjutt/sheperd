@@ -2,10 +2,12 @@ import type { AgentTool } from "@rewire/loop";
 import type { SandboxClient } from "@rewire/sandbox";
 import {
   capOutput,
+  deniedNote,
   errorResult,
   fail,
   ok,
   relativePathProblem,
+  rgDeniedOnly,
   strArg,
   type ToolContext,
 } from "./util.js";
@@ -52,10 +54,13 @@ export function grepTool(
       try {
         const r = await client.exec(argv, { timeoutMs: RG_TIMEOUT_MS });
         if (r.exitCode === 1) return ok("no matches");
-        if (r.exitCode !== 0) {
+        const denied = r.exitCode === 2 ? rgDeniedOnly(r.stderr) : undefined;
+        if (r.exitCode !== 0 && denied === undefined) {
           return fail(`rg failed (exit code ${r.exitCode}): ${(r.stderr || r.stdout).trim()}`);
         }
-        return ok(capOutput(r.stdout.replace(/\n$/, "")));
+        const out = r.stdout.replace(/\n$/, "");
+        const body = out === "" ? "no matches" : capOutput(out);
+        return ok(denied === undefined ? body : `${body}\n${deniedNote(denied)}`);
       } catch (e) {
         return errorResult(e, ctx);
       }

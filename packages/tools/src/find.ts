@@ -3,10 +3,12 @@ import type { SandboxClient } from "@rewire/sandbox";
 import { missingRg } from "./grep.js";
 import {
   capOutput,
+  deniedNote,
   errorResult,
   fail,
   ok,
   relativePathProblem,
+  rgDeniedOnly,
   strArg,
   type ToolContext,
 } from "./util.js";
@@ -38,12 +40,14 @@ export function findTool(
         const r = await client.exec([rg, "--files", "--color", "never", "-g", glob], {
           timeoutMs: RG_TIMEOUT_MS,
         });
-        if (r.exitCode === 1 || (r.exitCode === 0 && r.stdout.trim() === ""))
-          return ok("no matches");
-        if (r.exitCode !== 0) {
+        if (r.exitCode === 1) return ok("no matches");
+        const denied = r.exitCode === 2 ? rgDeniedOnly(r.stderr) : undefined;
+        if (r.exitCode !== 0 && denied === undefined) {
           return fail(`rg failed (exit code ${r.exitCode}): ${(r.stderr || r.stdout).trim()}`);
         }
-        return ok(capOutput(r.stdout.replace(/\n$/, "")));
+        const out = r.stdout.replace(/\n$/, "");
+        const body = out.trim() === "" ? "no matches" : capOutput(out);
+        return ok(denied === undefined ? body : `${body}\n${deniedNote(denied)}`);
       } catch (e) {
         return errorResult(e, ctx);
       }

@@ -3,6 +3,8 @@ import { delimiter, isAbsolute, join, normalize } from "node:path";
 import { RewireError } from "@rewire/core";
 import type { ToolResult } from "@rewire/loop";
 
+export { rgDeniedOnly } from "@rewire/index";
+
 export const ok = (content: string): ToolResult => ({ content, isError: false });
 export const fail = (content: string): ToolResult => ({ content, isError: true });
 
@@ -46,6 +48,17 @@ export function capOutput(s: string, max = 30_000): string {
   if (s.length <= max) return s;
   const half = max / 2;
   return `${s.slice(0, half)}\n[… ${s.length - max} chars omitted …]\n${s.slice(-half)}`;
+}
+
+const DENIED_NAMES_SHOWN = 10;
+
+/** `(2 files not readable in the sandbox: .env, .env.example)`, at most 10 names. */
+export function deniedNote(paths: string[]): string {
+  const shown = paths.slice(0, DENIED_NAMES_SHOWN).join(", ");
+  const more =
+    paths.length > DENIED_NAMES_SHOWN ? `, +${paths.length - DENIED_NAMES_SHOWN} more` : "";
+  const n = paths.length === 1 ? "1 file" : `${paths.length} files`;
+  return `(${n} not readable in the sandbox: ${shown}${more})`;
 }
 
 /**
