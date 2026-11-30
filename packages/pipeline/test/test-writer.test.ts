@@ -40,7 +40,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 // workspace's node_modules symlinked (offline, same versions), exactly as the gates tests do.
 const FIXTURE = resolve(here, "../../gates/test/fixtures/ts-basic");
 const WORKSPACE_MODULES = resolve(here, "../../../node_modules");
-const model = { provider: "ollama", model: "faux" } as const;
+const model = { provider: "faux", model: "faux" } as const;
 
 const dirs: string[] = [];
 afterAll(() => {

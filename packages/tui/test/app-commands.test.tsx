@@ -244,6 +244,94 @@ describe("slash commands", () => {
   });
 });
 
+describe("/continue (#45)", () => {
+  it("resumes the last escalated run with the answer; without one it says how", async () => {
+    const { session } = fakeSession();
+    const first = fakeRun(() => undefined);
+    const second = fakeRun(() => undefined);
+    const runs = [first.run, second.run];
+    const start = vi.fn(() => runs.shift() as RunHandle);
+    const v = mount({ session, runController: { start } as unknown as RunController });
+    await enter(v.stdin, "/continue too early");
+    expect(v.lastFrame()).toContain("no escalated run in this session to continue");
+    await enter(v.stdin, "/run add sum");
+    first.finish({
+      runId: "20261201-000000-aaaaaa",
+      status: "escalated",
+      branch: "rewire/x",
+      worktree: "/w",
+      reportPath: "/r",
+      escalation: {
+        reason: "budget",
+        tried: [],
+        unresolved: [],
+        hypothesis: "",
+        question: "which?",
+      },
+    });
+    for (let i = 0; i < 50 && !(v.lastFrame() ?? "").includes("/continue <your answer>"); i++)
+      await tick(20);
+    expect(v.lastFrame()).toContain("/continue <your answer> resumes this run");
+    await enter(v.stdin, "/continue use plain addition");
+    expect(start).toHaveBeenLastCalledWith("add sum", {
+      checkpoints: new Set(["contract", "tests"]),
+      resume: { runId: "20261201-000000-aaaaaa", answer: "use plain addition" },
+    });
+  });
+});
+
+describe("/report (#47)", () => {
+  it("shows the failed run's report and files it only after y", async () => {
+    const { session } = fakeSession();
+    const run = fakeRun(() => undefined);
+    const start = vi.fn(() => run.run);
+    const read = vi.fn(async () => ({
+      title: "[run failure] x in implementer",
+      body: "## What failed",
+    }));
+    const file = vi.fn(async () => "https://github.com/o/r/issues/7");
+    const v = mount({
+      session,
+      runController: { start } as unknown as RunController,
+      reports: { issueRepo: "o/r", read, file },
+    });
+    await enter(v.stdin, "/report");
+    expect(v.lastFrame()).toContain("no failed run with a report in this session");
+    await enter(v.stdin, "/run add sum");
+    run.finish({
+      runId: "r9",
+      status: "escalated",
+      branch: "",
+      worktree: "",
+      reportPath: "/r",
+      failureReport: "/r/failure-report.md",
+      escalation: {
+        reason: "stage_error",
+        tried: [],
+        unresolved: [],
+        hypothesis: "",
+        question: "",
+      },
+    });
+    for (let i = 0; i < 50 && !(v.lastFrame() ?? "").includes("/report shows it"); i++)
+      await tick(20);
+    await enter(v.stdin, "/report");
+    for (let i = 0; i < 50 && !(v.lastFrame() ?? "").includes("[y/n]"); i++) await tick(20);
+    expect(read).toHaveBeenCalledWith("r9");
+    const frame = v.lastFrame() ?? "";
+    expect(frame).toContain("Title: [run failure] x in implementer");
+    expect(frame).toContain("File the report above as an issue on o/r with your gh login? [y/n]");
+    expect(file).not.toHaveBeenCalled();
+    for (let i = 0; i < 20 && file.mock.calls.length === 0; i++) {
+      v.stdin.write("y");
+      await tick(40);
+    }
+    expect(file).toHaveBeenCalledWith("[run failure] x in implementer", "## What failed");
+    for (let i = 0; i < 50 && !(v.lastFrame() ?? "").includes("filed: "); i++) await tick(20);
+    expect(v.lastFrame()).toContain("filed: https://github.com/o/r/issues/7");
+  });
+});
+
 describe("proposal card", () => {
   it("renders the card and y starts the run with the proposed task", async () => {
     const { session } = fakeSession({
@@ -259,13 +347,32 @@ describe("proposal card", () => {
     await enter(v.stdin, "please rename foo");
     const f = v.lastFrame() ?? "";
     expect(f).toContain("rename foo to bar");
-    expect(f).toContain("Run this as a gated task? [y/n]");
+    expect(f).toContain("Run the task above as a gated task? [y/n]");
     v.stdin.write("y");
     await tick(80);
     expect(start).toHaveBeenCalledWith("rename foo to bar", {
       checkpoints: new Set(["contract", "tests"]),
     });
-    expect(v.lastFrame()).not.toContain("Run this as a gated task?");
+    expect(v.lastFrame()).not.toContain("Run the task above as a gated task?");
+  });
+
+  it("a long task is printed once above the card; the live card stays one line", async () => {
+    const long = Array.from({ length: 80 }, (_, i) => `piece ${i}: do a thing`).join("\n");
+    const { session } = fakeSession({
+      send: async () => ({ text: "", proposal: { task: long }, endedBy: "proposal" }),
+    });
+    const { rc } = controller(fakeRun(() => undefined).run);
+    const v = mount({ session, runController: rc });
+    await enter(v.stdin, "go");
+    for (let i = 0; i < 100 && !(v.lastFrame() ?? "").includes("Run the task above"); i++)
+      await tick(20);
+    const lines = (v.lastFrame() ?? "").split("\n");
+    expect(lines.filter((l) => l.includes("piece 79: do a thing"))).toHaveLength(1);
+    const q = lines.findIndex((l) => l.includes("Run the task above as a gated task? [y/n]"));
+    expect(lines[q - 1]).toMatch(/^╭─+╮$/);
+    expect(lines[q + 1]).toMatch(/^╰─+╯$/);
+    // The task is above the card, not inside it.
+    expect(lines.findIndex((l) => l.includes("piece 79"))).toBeLessThan(q - 1);
   });
 
   it("n dismisses the card without starting a run", async () => {
@@ -277,15 +384,23 @@ describe("proposal card", () => {
     await enter(v.stdin, "go");
     // Wait for the card, then press n until it is gone (a key sent before the card's input
     // handler attaches is lost on a slow CI runner).
-    for (let i = 0; i < 100 && !(v.lastFrame() ?? "").includes("Run this as a gated task?"); i++)
+    for (
+      let i = 0;
+      i < 100 && !(v.lastFrame() ?? "").includes("Run the task above as a gated task?");
+      i++
+    )
       await tick(20);
-    expect(v.lastFrame()).toContain("Run this as a gated task?");
-    for (let i = 0; i < 20 && (v.lastFrame() ?? "").includes("Run this as a gated task?"); i++) {
+    expect(v.lastFrame()).toContain("Run the task above as a gated task?");
+    for (
+      let i = 0;
+      i < 20 && (v.lastFrame() ?? "").includes("Run the task above as a gated task?");
+      i++
+    ) {
       v.stdin.write("n");
       await tick(80);
     }
     expect(start).not.toHaveBeenCalled();
-    expect(v.lastFrame()).not.toContain("Run this as a gated task?");
+    expect(v.lastFrame()).not.toContain("Run the task above as a gated task?");
   });
 });
 

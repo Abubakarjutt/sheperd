@@ -6,6 +6,16 @@ const staged = { ...base, stage: z.string() };
 
 export const RunEvent = z.discriminatedUnion("type", [
   z.object({ ...base, type: z.literal("run_start"), task: z.string(), repo: z.string() }),
+  /**
+   * This run continues escalated run `from` (design decision #45): its contract and frozen tests,
+   * re-checked, with the user's answer to `reason`'s question. Right after `run_start`.
+   */
+  z.object({
+    ...base,
+    type: z.literal("run_resumed"),
+    from: z.string(),
+    reason: z.string(),
+  }),
   z.object({ ...staged, type: z.literal("stage_start") }),
   z.object({ ...staged, type: z.literal("stage_end"), ok: z.boolean() }),
   z.object({
@@ -14,6 +24,31 @@ export const RunEvent = z.discriminatedUnion("type", [
     tool: z.string(),
     isError: z.boolean(),
     summary: z.string(),
+  }),
+  /**
+   * An agent stage replaced its oldest tool outputs with stubs before a model call (design
+   * decision #42): `cleared` results this time, to fit `limit` tokens, set by the stage's
+   * formula limit (`limit`), the usable share of the model's window (`window`), or what the model
+   * can read within its reply timeout (`reading_time`, #46).
+   */
+  z.object({
+    ...staged,
+    type: z.literal("context_cleared"),
+    cleared: z.number().int().positive(),
+    limit: z.number().int().positive(),
+    reason: z.enum(["limit", "window", "reading_time"]),
+  }),
+  /**
+   * A model call of `role` failed in a way that may pass (a dropped request, a timeout, a rate
+   * limit, a 5xx) and is sent again after `delayMs` (design decision #43). `attempt` counts retries.
+   */
+  z.object({
+    ...base,
+    type: z.literal("model_retry"),
+    role: z.string(),
+    attempt: z.number().int().positive(),
+    code: z.string(),
+    delayMs: z.number().int().nonnegative(),
   }),
   z.object({ ...staged, type: z.literal("gate_result"), result: GateResult }),
   z.object({ ...staged, type: z.literal("finding"), finding: Finding }),

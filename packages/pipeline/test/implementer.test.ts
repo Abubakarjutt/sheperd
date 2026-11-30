@@ -13,7 +13,7 @@ import {
 import type { Gate } from "@rewire/gates";
 import { detectTsPack } from "@rewire/pack-typescript";
 import { DEFAULT_POLICY, mergeTightenOnly } from "@rewire/policy";
-import { call, FauxProvider, type ScriptEntry, text } from "@rewire/providers";
+import { call, FauxProvider, type ScriptEntry, TokenEstimator, text } from "@rewire/providers";
 import { SandboxClient } from "@rewire/sandbox";
 import { CODE_NOTICE, CODE_TOOL_NAMES, WEB_NOTICE, worktreeCodeIndex } from "@rewire/tools";
 import { defaultWebConfig } from "@rewire/web";
@@ -23,7 +23,7 @@ import { hashFiles, type ImplementerInput, runImplementerStage } from "../src/in
 const here = dirname(fileURLToPath(import.meta.url));
 const FIXTURE = resolve(here, "../../gates/test/fixtures/ts-basic");
 const WORKSPACE_MODULES = resolve(here, "../../../node_modules");
-const model = { provider: "ollama", model: "faux" } as const;
+const model = { provider: "faux", model: "faux" } as const;
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -432,6 +432,44 @@ test("ctx.signal reaches the gates: abort mid-gate", async () => {
   expect(seen).toBeDefined();
   expect(seen?.aborted).toBe(true);
   expect(r.endedBy).toBe("aborted");
+});
+
+test("a long implementer turn clears its oldest tool outputs to fit the model's window (#42)", async () => {
+  const root = makeRepo();
+  const big = Array.from({ length: 400 }, (_, i) => `line ${i} ${"z".repeat(40)}`).join("\n");
+  for (const n of [1, 2, 3, 4]) writeFileSync(join(root, `notes${n}.txt`), `${big}\n`);
+  const prev = process.env.REWIRE_FAUX_WINDOW;
+  process.env.REWIRE_FAUX_WINDOW = "16384";
+  try {
+    const events: RunEvent[] = [];
+    const reads = [1, 2, 3, 4].map((n) => call("read", { path: `notes${n}.txt` }));
+    const { promise, provider } = await run([...reads, text("done")], {
+      root,
+      events,
+      gates: [stub("tsc", [["pass"]])],
+    });
+    const r = await promise;
+    expect(r.endedBy).toBe("done");
+    const cleared = events.filter((e) => e.type === "context_cleared");
+    expect(cleared.length).toBeGreaterThan(0);
+    expect(cleared[0]).toMatchObject({ stage: "implementer" });
+    const last = provider.requests.at(-1)?.messages ?? [];
+    const stubs = last.filter(
+      (m) => m.role === "tool" && m.content.startsWith("[tool output cleared"),
+    );
+    expect(stubs.length).toBeGreaterThan(0);
+    expect(stubs[0]?.content).toContain("read notes1.txt");
+    // Every request fits the usable share of the window (estimated as the stage estimates it).
+    const est = new TokenEstimator();
+    for (const req of provider.requests) {
+      expect(est.estimate(req.system, req.messages, req.tools)).toBeLessThanOrEqual(
+        Math.floor(0.85 * 16384),
+      );
+    }
+  } finally {
+    if (prev === undefined) delete process.env.REWIRE_FAUX_WINDOW;
+    else process.env.REWIRE_FAUX_WINDOW = prev;
+  }
 });
 
 test("stage events are emitted and owned clients are disposed", async () => {

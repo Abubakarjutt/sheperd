@@ -96,7 +96,10 @@ export {
 export { Safe } from "./safe.js";
 export { sanitize } from "./sanitize.js";
 export {
+  hitRow,
   type SkillRow,
+  type SkillsChange,
+  type SkillsControlDep,
   SkillsPicker,
   type SkillsPickerProps,
   skillRows,

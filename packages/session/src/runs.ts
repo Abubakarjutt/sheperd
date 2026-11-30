@@ -125,7 +125,14 @@ export class RunController {
     return this.active;
   }
 
-  start(task: string, opts: { checkpoints: Set<CheckpointKind> }): RunHandle {
+  start(
+    task: string,
+    opts: {
+      checkpoints: Set<CheckpointKind>;
+      /** Continue this escalated run with the user's answer (#45). */
+      resume?: { runId: string; answer: string };
+    },
+  ): RunHandle {
     if (this.active) {
       throw new RewireError(
         "run_in_progress",
@@ -177,6 +184,7 @@ export class RunController {
       checkpoint: (checkpoint) =>
         wait<CheckpointDecision>({ kind: "checkpoint", checkpoint }, { action: "stop" }),
       checkpointKinds: kinds,
+      ...(opts.resume ? { resume: opts.resume } : {}),
       ...(this.opts.skills ? { skills: this.opts.skills } : {}),
       ...(this.opts.web ? { web: this.opts.web } : {}),
       ...(this.opts.faux ? { faux: true } : {}),

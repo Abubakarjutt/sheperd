@@ -1,8 +1,12 @@
 export type { WebAccess } from "@rewire/tools";
+export * from "./context-budget.js";
+export * from "./failure-report.js";
 export * from "./fix-loop.js";
 export * from "./frozen.js";
 export * from "./orchestrator.js";
 export * from "./report.js";
+export * from "./resume.js";
+export * from "./retry.js";
 export * from "./routing.js";
 export * from "./stages/implementer.js";
 export * from "./stages/spec.js";

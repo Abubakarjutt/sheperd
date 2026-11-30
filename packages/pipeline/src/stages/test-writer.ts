@@ -27,7 +27,7 @@ import {
   SKIP_TOKEN,
   TestRunError,
 } from "@rewire/gates";
-import { runAgent } from "@rewire/loop";
+import { type ContextBudget, runAgent } from "@rewire/loop";
 import type { TsPack } from "@rewire/pack-typescript";
 import type { Policy } from "@rewire/policy";
 import type { ModelRef, Provider } from "@rewire/providers";
@@ -40,6 +40,7 @@ import {
   TEST_WRITER_CODE_TOOLS,
 } from "@rewire/tools";
 import { PACKAGE_ROOT } from "../assets.js";
+import { stageContext } from "../context-budget.js";
 import { authorSkills } from "../skills.js";
 
 const STAGE = "test-writer";
@@ -66,6 +67,8 @@ const SNAPSHOT_RE =
   /\.(?:toMatchSnapshot|toMatchInlineSnapshot|toThrowErrorMatching(?:Inline)?Snapshot)\b/;
 
 export type TestWriterInput = {
+  /** The agent's context budget (#42); default `stageContext(model)`. A seam for tests. */
+  context?: ContextBudget;
   contract: Contract;
   worktree: string;
   baseRef: string;
@@ -314,6 +317,7 @@ async function execute(
       },
       runId: input.runId,
       stage: STAGE,
+      context: input.context ?? stageContext(input.model),
       ...(input.signal ? { signal: input.signal } : {}),
     });
     if (result.endedBy === "error") {

@@ -24,6 +24,12 @@ export type TranscriptEntry =
   | { kind: "skill"; name: string }
   | { kind: "error"; code: string; message: string }
   | { kind: "note"; text: string; error?: boolean }
+  /**
+   * A proposed run's task, exactly as it would run (I1), printed once into the transcript: the
+   * live card below it is one line, so it is never taller than the terminal (a live region taller
+   * than the screen cannot be redrawn and leaves broken copies of itself behind).
+   */
+  | { kind: "proposal"; task: string }
   /** A status line (compaction results, notices): `dim`, `warn` (yellow) or `dimWarn`. */
   | { kind: "line"; text: string; tone: "dim" | "warn" | "dimWarn" }
   /** The welcome box, first in every transcript region (startup, `/clear`, `/resume`). */
@@ -185,6 +191,12 @@ export function EntryLine({ entry }: { entry: TranscriptEntry }) {
       );
     case "note":
       return <Safe color={entry.error ? theme.error : theme.dim}>{entry.text}</Safe>;
+    case "proposal":
+      return (
+        <Box flexDirection="column" borderStyle="round" borderColor={theme.busy}>
+          <Safe>{entry.task}</Safe>
+        </Box>
+      );
     case "line":
       return (
         <Safe

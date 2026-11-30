@@ -53,7 +53,7 @@ import {
   takeFinished,
 } from "./live-turn.js";
 import { ModelPicker } from "./model-picker.js";
-import { ClarifyPanel, ProposalCard } from "./proposal.js";
+import { ClarifyPanel, ConfirmCard, ProposalCard } from "./proposal.js";
 import {
   type RoutingControlDep,
   type RoutingModel,
@@ -61,7 +61,7 @@ import {
   routingLines,
 } from "./routing.js";
 import { sanitize } from "./sanitize.js";
-import { SkillsPicker } from "./skills-picker.js";
+import { type SkillsChange, type SkillsControlDep, SkillsPicker } from "./skills-picker.js";
 import { COMPACTING_VERB, ESC_CANCEL, pickVerb } from "./spinner.js";
 import { type CtxStatus, StatusLine } from "./status-line.js";
 import { Transcript, type TranscriptEntry } from "./transcript.js";
@@ -124,6 +124,18 @@ export type AppProps = {
   skills?: SkillsInfo | (() => SkillsInfo | undefined);
   /** The `rewire doctor` output, for `/doctor` (injected: the CLI depends on this package). */
   doctor?: () => Promise<string>;
+  /**
+   * Failure reports (#47), for `/report`: read a run's report, and file one as a GitHub issue
+   * with the user's own login. Only ever called after the user answered y to the shown text.
+   */
+  /** `/skills` search, on/off per project and install (#48); see SkillsControlDep. */
+  skillsControl?: SkillsControlDep;
+  reports?: {
+    /** Where issues are filed (`owner/repo`), for the question. */
+    issueRepo: string;
+    read: (runId: string) => Promise<{ title: string; body: string }>;
+    file: (title: string, body: string) => Promise<string>;
+  };
   /** The model routing, for `/model` (without `routingControl`). */
   routing?: string | (() => string);
   /**
@@ -205,8 +217,28 @@ function checkpointsShort(set: ReadonlySet<CheckpointKind>): string {
   return on.length > 0 ? on.join(",") : "off";
 }
 
+/** Escalations that always come after the tests are frozen, so `/continue` is worth offering. */
+const RESUMABLE = new Set([
+  "no_progress",
+  "oscillation",
+  "budget",
+  "dispute",
+  "review_incomplete",
+  "implementer_truncated",
+]);
+
 export function App(props: AppProps) {
-  const { subscribe, runController, sessions, doctor, routing, onExit, bindInterrupt } = props;
+  const {
+    subscribe,
+    runController,
+    sessions,
+    doctor,
+    routing,
+    onExit,
+    bindInterrupt,
+    reports,
+    skillsControl,
+  } = props;
   const routingControl = props.routingControl;
   const skillsProp = props.skills;
   const skillsNow = useCallback(
@@ -415,6 +447,14 @@ export function App(props: AppProps) {
   }, [props.run, setRun]);
 
   const add = useCallback((...e: TranscriptEntry[]) => setEntries((cur) => [...cur, ...e]), []);
+  /** The task of the run in progress, and the last run that escalated (for `/continue`). */
+  const runTask = useRef<string | undefined>(undefined);
+  const lastEscalated = useRef<{ runId: string; task: string } | undefined>(undefined);
+  /** The last run with a failure report (#47), and a report shown and waiting for y/n. */
+  const lastReport = useRef<string | undefined>(undefined);
+  const [reportDraft, setReportDraft] = useState<{ title: string; body: string } | undefined>(
+    undefined,
+  );
   const note = useCallback(
     (text: string, error = false) => add({ kind: "note", text, ...(error ? { error } : {}) }),
     [add],
@@ -423,6 +463,28 @@ export function App(props: AppProps) {
   const onRunDone = useCallback(
     (outcome: RunDone) => {
       add({ kind: "note", text: outcomeMessage(outcome) });
+      // `/continue` resumes the last escalated run (#45); a verified one leaves nothing to resume.
+      const task = runTask.current;
+      lastEscalated.current =
+        outcome.status === "escalated" && outcome.runId !== "" && task !== undefined
+          ? { runId: outcome.runId, task }
+          : undefined;
+      if (outcome.failureReport) {
+        lastReport.current = outcome.runId;
+        add({
+          kind: "line",
+          tone: "dim",
+          text: "a failure report was written: /report shows it and files it as a GitHub issue if you confirm",
+        });
+      }
+      // Only fix-loop escalations come after the freeze; others may have nothing to resume.
+      if (lastEscalated.current && RESUMABLE.has(outcome.escalation?.reason ?? "")) {
+        add({
+          kind: "line",
+          tone: "dim",
+          text: "/continue <your answer> resumes this run from its frozen tests",
+        });
+      }
       setRun(undefined);
       setPending(undefined);
       setClarify(undefined);
@@ -513,8 +575,11 @@ export function App(props: AppProps) {
           const final: TranscriptEntry[] =
             !streamed && turn.text.trim() !== "" ? [{ kind: "assistant", text: turn.text }] : [];
           add(...rest, ...final);
-          if (turn.proposal) setProposal(turn.proposal.task);
-          else if (turn.endedBy === "turn_limit") {
+          if (turn.proposal) {
+            const task = turn.proposal.task;
+            add({ kind: "proposal", task });
+            setProposal(task);
+          } else if (turn.endedBy === "turn_limit") {
             note("(the turn stopped at its tool-call limit; send a message to continue)");
           }
         } catch (err) {
@@ -579,9 +644,13 @@ export function App(props: AppProps) {
   }, [note]);
 
   const startRun = useCallback(
-    (task: string) => {
+    (task: string, resume?: { runId: string; answer: string }) => {
       try {
-        const handle = runController.start(task, { checkpoints: new Set(checkpoints) });
+        const handle = runController.start(task, {
+          checkpoints: new Set(checkpoints),
+          ...(resume ? { resume } : {}),
+        });
+        runTask.current = task;
         setPending(undefined);
         setClarify(undefined);
         setStage(undefined);
@@ -731,6 +800,16 @@ export function App(props: AppProps) {
           if (!skills || skills.found.length === 0) return note("no skills found");
           return setSkillsOpen(true);
         }
+        case "continue": {
+          const last = lastEscalated.current;
+          if (!last) {
+            return note(
+              "no escalated run in this session to continue (rewire run --resume <run-id> --answer <text> resumes any)",
+              true,
+            );
+          }
+          return startRun(last.task, { runId: last.runId, answer: c.answer });
+        }
         case "checkpoints":
           if (c.set) setCheckpoints(c.set);
           return note(describeCheckpoints(c.set ?? checkpoints));
@@ -757,6 +836,25 @@ export function App(props: AppProps) {
           return compactNow(c.focus);
         case "context":
           return showContext();
+        case "report": {
+          const id = lastReport.current;
+          if (!reports) return note("failure reports are not available here", true);
+          if (id === undefined) {
+            return note(
+              "no failed run with a report in this session (rewire report <run-id>)",
+              true,
+            );
+          }
+          reports.read(id).then(
+            (r) => {
+              // The exact text that would be filed, printed once; the question below it.
+              add({ kind: "note", text: `Title: ${r.title}\n\n${r.body}` });
+              setReportDraft(r);
+            },
+            (err: unknown) => add(errorEntry(err)),
+          );
+          return;
+        }
         case "doctor":
           if (!doctor) return note("doctor is not available here", true);
           doctor().then(
@@ -786,6 +884,7 @@ export function App(props: AppProps) {
       sessions,
       swapSession,
       doctor,
+      reports,
       onExit,
       note,
       add,
@@ -844,6 +943,35 @@ export function App(props: AppProps) {
     [proposal, startRun, note],
   );
 
+  /** A skill turned on or off, or installed: the rebuilt session takes over (same conversation). */
+  const onSkillsChange = useCallback(
+    (c: SkillsChange) => {
+      if (!c.ok) return note(c.reason, true);
+      if (c.session === undefined) return note(c.note);
+      exclusive(async () => {
+        const old = installSession(c.session as ChatSession);
+        note(c.note);
+        await old.dispose();
+      });
+    },
+    [exclusive, installSession, note],
+  );
+
+  const onReport = useCallback(
+    (yes: boolean) => {
+      const draft = reportDraft;
+      setReportDraft(undefined);
+      if (!draft || !reports) return;
+      if (!yes) return note("not filed");
+      note("filing…");
+      reports.file(draft.title, draft.body).then(
+        (url) => note(`filed: ${url}`),
+        (err: unknown) => add(errorEntry(err)),
+      );
+    },
+    [reportDraft, reports, note, add],
+  );
+
   const onTrust = useCallback(
     (trusted: boolean) => {
       setTrustOpen(false);
@@ -881,6 +1009,7 @@ export function App(props: AppProps) {
   const skillsListOpen = listSkills !== undefined && !checkpointOpen && clarify === undefined;
   const inputOff =
     proposal !== undefined ||
+    reportDraft !== undefined ||
     trustOpen ||
     checkpointOpen ||
     contextOpen ||
@@ -908,7 +1037,13 @@ export function App(props: AppProps) {
           <ClarifyPanel questions={clarify.prompt.questions} index={clarify.answers.length} />
         ) : null}
       </Box>
-      {proposal !== undefined ? <ProposalCard task={proposal} onAnswer={onProposal} /> : null}
+      {proposal !== undefined ? <ProposalCard onAnswer={onProposal} /> : null}
+      {reportDraft !== undefined && reports ? (
+        <ConfirmCard
+          question={`File the report above as an issue on ${reports.issueRepo} with your gh login? [y/n]`}
+          onAnswer={onReport}
+        />
+      ) : null}
       {trustOpen && trustSkills ? (
         <TrustPrompt
           pending={trustSkills.pendingRepo}
@@ -942,6 +1077,8 @@ export function App(props: AppProps) {
           canReview={run === undefined && listSkills.pendingRepo.length > 0 && !trustedLater}
           onReview={openTrust}
           onClose={() => setSkillsOpen(false)}
+          {...(skillsControl ? { control: skillsControl, onChange: onSkillsChange } : {})}
+          readOnly={run !== undefined}
         />
       ) : null}
       {live ? (
@@ -951,6 +1088,7 @@ export function App(props: AppProps) {
           interruptible={
             run === undefined &&
             proposal === undefined &&
+            reportDraft === undefined &&
             !trustOpen &&
             !popup &&
             !contextOpen &&

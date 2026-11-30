@@ -1,3 +1,5 @@
+export * from "./activation.js";
+export * from "./catalog-data.js";
 export * from "./discover.js";
 export {
   hashSkillDir,
@@ -6,7 +8,9 @@ export {
   type SkillSnapshot,
   USER_SKILL_CAPS,
 } from "./hash.js";
+export * from "./install.js";
 export * from "./parse.js";
+export * from "./search.js";
 export {
   createSkillSet,
   disposeSkillSet,

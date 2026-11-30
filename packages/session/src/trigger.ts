@@ -1,13 +1,17 @@
 import { MIN_COMPACTION_LIMIT } from "@rewire/pipeline";
-import { type ContextWindow, DEFAULT_CONTEXT_WINDOW } from "@rewire/providers";
+import {
+  type ContextWindow,
+  DEFAULT_CONTEXT_WINDOW,
+  formulaLimit,
+  USABLE_WINDOW_SHARE,
+} from "@rewire/providers";
+
+export { formulaLimit };
 
 /** No compaction limit, computed or configured, is below this many tokens. */
 export const COMPACTION_FLOOR = MIN_COMPACTION_LIMIT;
-/** Share of the window usable before compacting: the rest is room for the reply and the estimate's error. */
-const WINDOW_SHARE = 0.85;
-/** The formula's knee: at and below 32K the window share decides; above it the limit grows as W^0.6. */
-const KNEE = 32768;
-const GROWTH = 0.6;
+/** Share of the window usable before compacting (`USABLE_WINDOW_SHARE`). */
+const WINDOW_SHARE = USABLE_WINDOW_SHARE;
 /** The latency candidate needs this many prompt-reading samples. */
 const MIN_PREFILL_SAMPLES = 2;
 /** Recent conversation kept verbatim may take at most this share of the limit. */
@@ -44,11 +48,6 @@ export type CompactionLimit = {
 const floor1k = (n: number): number => Math.floor(n / 1000) * 1000;
 const usable = (n: number | undefined): n is number =>
   n !== undefined && Number.isFinite(n) && n > 0;
-
-/** floor1k(min(0.85·W, 32768·(W/32768)^0.6)): the share of the window worth filling before compacting. */
-export function formulaLimit(window: number): number {
-  return floor1k(Math.min(WINDOW_SHARE * window, KNEE * (window / KNEE) ** GROWTH));
-}
 
 /**
  * The token count at which the chat session compacts: the smallest candidate (formula or

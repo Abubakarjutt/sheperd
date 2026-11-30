@@ -131,7 +131,7 @@ describe("/ command menu", () => {
     v.stdin.write("/");
     await waitText(v, "❯ /run");
     v.stdin.write(DOWN);
-    await waitText(v, "❯ /skills");
+    await waitText(v, "❯ /continue");
     v.stdin.write(UP);
     await waitText(v, "❯ /run");
     v.stdin.write(UP); // wraps to the last command

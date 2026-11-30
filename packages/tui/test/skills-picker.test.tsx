@@ -433,3 +433,107 @@ describe("/skills during a run's prompts", () => {
     v.unmount();
   });
 });
+
+describe("/skills search (#48)", () => {
+  function control(installed: Skill[]) {
+    const on = new Set<string>();
+    const changes: Array<[string, boolean]> = [];
+    const staged = {
+      name: "xlsx",
+      description: "spreadsheets",
+      license: "Apache License",
+      files: [{ path: "SKILL.md", bytes: 10 }],
+      bytes: 10,
+      sha256: "a".repeat(64),
+      origin: { kind: "github" as const, repo: "anthropics/skills", path: "skills/xlsx" },
+      commit: "b".repeat(40),
+      catalog: {
+        id: "anthropic/xlsx",
+        name: "xlsx",
+        publisher: "anthropic" as const,
+        repo: "anthropics/skills",
+        path: "skills/xlsx",
+        license: "Apache-2.0",
+        description: "spreadsheets",
+      },
+      dir: "/tmp/x",
+    };
+    const install = vi.fn(async () => ({
+      ok: true as const,
+      note: "installed xlsx and turned it on",
+    }));
+    const discard = vi.fn(async () => {});
+    const c = {
+      on: () => on,
+      search: (q: string) =>
+        [
+          ...installed.map((skill) => ({ kind: "here" as const, skill, on: on.has(skill.name) })),
+          { kind: "catalog" as const, entry: staged.catalog },
+        ].filter((h) =>
+          (h.kind === "here" ? h.skill.name : h.entry.id).includes(q.trim().toLowerCase()),
+        ),
+      toggle: async (name: string, value: boolean) => {
+        changes.push([name, value]);
+        if (value) on.add(name);
+        else on.delete(name);
+        return { ok: true as const, note: `${name} is ${value ? "on" : "off"}` };
+      },
+      stage: vi.fn(async () => staged),
+      install,
+      discard,
+    };
+    return { c, changes, install, discard };
+  }
+
+  it("typing filters; Enter turns a skill on and off for the project", async () => {
+    const a = await skill("tdd", "user");
+    const { c, changes } = control([a]);
+    const onChange = vi.fn();
+    const v = render(
+      <SkillsPicker
+        skills={{ found: [a], active: [], pendingRepo: [] }}
+        control={c}
+        onChange={onChange}
+        trustedLater={false}
+        canReview={false}
+        onReview={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    await waitText(v, "○ tdd");
+    expect(plain(v.lastFrame())).toContain("+ anthropic/xlsx");
+    v.stdin.write("td");
+    await waitText(v, "Search: td");
+    expect(plain(v.lastFrame())).not.toContain("anthropic/xlsx");
+    await pressFor(v, KEY.enter, "● tdd");
+    expect(changes).toEqual([["tdd", true]]);
+    expect(onChange).toHaveBeenCalledWith({ ok: true, note: "tdd is on" });
+    v.unmount();
+  });
+
+  it("a catalog skill shows its licence and installs only after y", async () => {
+    const { c, install, discard } = control([]);
+    const v = render(
+      <SkillsPicker
+        skills={{ found: [], active: [], pendingRepo: [] }}
+        control={c}
+        trustedLater={false}
+        canReview={false}
+        onReview={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    await waitText(v, "+ anthropic/xlsx");
+    await pressFor(v, KEY.enter, "Install and turn on? [y/n]");
+    const f = plain(v.lastFrame());
+    expect(f).toContain("licence: Apache License (Apache-2.0)");
+    expect(f).toContain("github.com/anthropics/skills/skills/xlsx @ bbbbbbbbbbbb");
+    expect(install).not.toHaveBeenCalled();
+    await pressFor(v, "n", "not installed");
+    expect(discard).toHaveBeenCalledTimes(1);
+    await pressFor(v, KEY.enter, "Install and turn on? [y/n]");
+    await pressFor(v, "y", "installed xlsx and turned it on");
+    expect(install).toHaveBeenCalledTimes(1);
+    v.unmount();
+  });
+});

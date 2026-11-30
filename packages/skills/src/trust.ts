@@ -251,14 +251,22 @@ export function repoSkillsHash(skills: Skill[]): string {
   return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
-/** User skills are always active; repo skills only when trusted. Shadowed repo skills are never either. */
+/**
+ * Which found skills load. With `on` (#48: the names the user turned on for this project) only
+ * those do: a user skill when its name is on, a repo skill when its name is on and the repo's
+ * skills are trusted; an untrusted repo skill that is on waits in `pendingRepo` (so the trust
+ * prompt only ever asks about a skill the user chose). Without `on` (the old rule): every user
+ * skill, and every repo skill once trusted. Shadowed repo skills are never active.
+ */
 export function resolveSkills(
   found: Skill[],
   trusted: boolean,
+  on?: ReadonlySet<string>,
 ): { active: Skill[]; pendingRepo: Skill[] } {
   const active: Skill[] = [];
   const pendingRepo: Skill[] = [];
   for (const s of found) {
+    if (on !== undefined && !on.has(s.name)) continue;
     if (s.source === "user") active.push(s);
     else if (s.shadowed) continue;
     else if (trusted) active.push(s);

@@ -215,21 +215,23 @@ works).
 
 ### Slash commands
 
-| Command                                    | What it does                                                     | During a run |
-| ------------------------------------------ | ---------------------------------------------------------------- | ------------ |
-| `/run <task>`                              | Start a gated run directly, without proposing first.             | no           |
-| `/skills`                                  | Browse skills and their files; review pending repo skills.       | browse only  |
-| `/checkpoints [contract] [tests] [commit]` | Show or set where runs pause. `/checkpoints off` pauses nowhere. | show only    |
-| `/model` (or `/models`)                    | Choose the model for each role (see "Choosing models").          | show only    |
-| `/resume [id]`                             | List stored sessions, or resume one.                             | no           |
-| `/compact [focus]`                         | Compact the chat context now (see "Context and compaction").     | no           |
-| `/context`                                 | Show the compaction limit, window and session record.            | yes          |
-| `/clear`                                   | Start a fresh session. The old one stays resumable.              | no           |
-| `/doctor`                                  | Check prerequisites.                                             | no           |
-| `/skip`                                    | Decline a run's clarification questions.                         | yes          |
-| `/help`                                    | List the commands.                                               | yes          |
-| `/exit`                                    | Quit.                                                            | no           |
-| `//text`                                   | Send `/text` as chat text (a literal leading slash).             | -            |
+| Command                                    | What it does                                                                  | During a run |
+| ------------------------------------------ | ----------------------------------------------------------------------------- | ------------ |
+| `/run <task>`                              | Start a gated run directly, without proposing first.                          | no           |
+| `/continue <answer>`                       | Resume the last escalated run with your answer (see "Resuming a run").        | no           |
+| `/report`                                  | Show the last failed run's report; file it as a GitHub issue if you answer y. | no           |
+| `/skills`                                  | Browse skills and their files; review pending repo skills.                    | browse only  |
+| `/checkpoints [contract] [tests] [commit]` | Show or set where runs pause. `/checkpoints off` pauses nowhere.              | show only    |
+| `/model` (or `/models`)                    | Choose the model for each role (see "Choosing models").                       | show only    |
+| `/resume [id]`                             | List stored sessions, or resume one.                                          | no           |
+| `/compact [focus]`                         | Compact the chat context now (see "Context and compaction").                  | no           |
+| `/context`                                 | Show the compaction limit, window and session record.                         | yes          |
+| `/clear`                                   | Start a fresh session. The old one stays resumable.                           | no           |
+| `/doctor`                                  | Check prerequisites.                                                          | no           |
+| `/skip`                                    | Decline a run's clarification questions.                                      | yes          |
+| `/help`                                    | List the commands.                                                            | yes          |
+| `/exit`                                    | Quit.                                                                         | no           |
+| `//text`                                   | Send `/text` as chat text (a literal leading slash).                          | -            |
 
 While a run is active, the input box answers clarifications (one answer per line, `/skip` to
 decline); checkpoints and proposals take single keys.
@@ -402,6 +404,22 @@ after the first turn and after a reload). Over it, it clears tool output from ea
 well as this one, oldest first, down to 60% of the limit. If the request still does not fit
 (one message alone can be too large), it is not sent: the turn ends with `context_overflow`.
 
+**In a run, too.** The spec, test-writer and implementer agents use the same budget for each
+model call of their stage. Over the window's formula limit (27K for a 32K window, 49K for
+64K), the stage's oldest tool outputs become the same stubs (without the `recall` hint), down to
+60% of the limit, keeping the two newest. Over 85% of the model's window even then, every output
+but the newest goes, and a request that still does not fit is not sent: the stage fails with
+`context_overflow`, and the run escalates instead of working from a prompt cut from the front.
+The window is read before the stage's first call and again after it, when a local server reports
+the context it loaded the model with. Each clearing writes a `context_cleared` event to
+`events.jsonl`, and the run board shows it on the stage's row. The reviewers and the verifier make
+single calls and are not budgeted.
+
+On an Ollama model a stage also learns how fast the model reads at least (input tokens over a
+whole call's time), and from then on keeps each prompt to what it can read in 80% of the reply
+timeout (never below 8K tokens), clearing older output first. This only clears more; it never
+refuses a request.
+
 ### `models.toml`
 
 ```toml
@@ -482,24 +500,49 @@ or more. Calibration never runs by itself.
 
 ## Skills
 
-Interactive mode can use Claude-style skills (`<name>/SKILL.md`).
+Interactive mode and runs can use Claude-style skills (`<name>/SKILL.md`). **Skills are off by
+default**: a skill loads only in the projects where you turned it on, so a session never starts
+with every skill you have in its context.
 
-- **User skills** load automatically from `~/.claude/skills` and `$XDG_CONFIG_HOME/rewire/skills`
-  (default `~/.config/rewire/skills`). A user skill wins over a repo skill with the same name.
-- **Repo skills** (`<repo>/.claude/skills`) load only after you approve them. The approval is
-  stored once per repo, pinned to a sha256 over all the skills' files, in
-  `$XDG_CONFIG_HOME/rewire/trusted-skills.json`. If any file changes, rewire asks again. The
-  prompt also lists repo skills shadowed by a user skill, because they are part of the hash.
-- Skills are read once per session. A skill you trust mid-session takes effect when the session
-  is rebuilt: after `/clear` or `/resume`, or a `/model` pick that changes the chat model or the
-  verifier.
-- `/skills` lists every skill found, with its source (`user` or `repo`) and state (`active`,
-  `pending trust`, `trusted; takes effect in a new session (/clear)` or `shadowed`), active ones
-  first. Enter shows a skill's description, path and the files in its directory now. A
-  symlinked skill directory is followed once and shown as `linked → <real path>`; links inside
-  it are listed, never followed. Esc goes back, then closes. When repo skills
-  are pending, a first row, "Review pending repo skills", opens the trust prompt. During a run
-  the list is read-only, that row is absent, and a checkpoint or clarification closes the list.
+- **Find and turn on.** `/skills` in the TUI is a search over the skills you have and a catalog of
+  the official Anthropic and OpenAI skills. Type to filter, Enter turns the selected skill on or
+  off for this project (the session is rebuilt on the new set; the conversation continues), Tab
+  shows its details, Esc clears the search, then closes. From the command line:
+
+  ```sh
+  rewire skills                        # the skills here, and which are on for this project
+  rewire skills search spreadsheet     # search the skills here and the catalog
+  rewire skills on tdd                 # turn one on for this project (off: rewire skills off tdd)
+  ```
+
+  What is on is recorded per project in your own `$XDG_CONFIG_HOME/rewire/projects.json`, keyed by
+  the repo's real path: nothing in a repository can turn a skill on, and teammates choose their own.
+- **Install.** Enter on a catalog skill in `/skills`, or `rewire skills install <source>`, fetches
+  it, shows its licence, origin, commit and files, and installs it only after you answer y:
+
+  ```sh
+  rewire skills install anthropic/xlsx            # a catalog id (or a name only one publisher has)
+  rewire skills install https://github.com/o/r/tree/main/skills/x
+  rewire skills install o/r/skills/x@v1.2 --on    # owner/repo/path[@ref]; --on turns it on here
+  rewire skills install ./my-skill                # a local directory
+  ```
+
+  A GitHub skill comes from a shallow sparse `git clone` over HTTPS with hooks and system config
+  off, pinned to the commit it resolved to. It gets the same checks as any user skill, and no
+  symlinks at all. Nothing from it runs. It is copied into `$XDG_CONFIG_HOME/rewire/skills/<name>`
+  with a `.rewire-install.json` recording its source, commit and sha256, and it is installed off.
+  The catalog (`packages/skills/src/catalog-data.ts`) is compiled in, never fetched; its licences
+  are as each skill's LICENSE file reads (48 Apache-2.0, 5 MIT, and 8 Figma skills under the Figma Developer Terms, whose terms link rewire shows before you install one; a skill with no licence is not listed).
+- **Where skills are found.** Your skills in `~/.claude/skills` and `$XDG_CONFIG_HOME/rewire/skills`
+  (default `~/.config/rewire/skills`), and the repo's `<repo>/.claude/skills`. A user skill wins
+  over a repo skill with the same name. All of them are off until you turn them on.
+- **Repo skills need trust too.** Turning on a repo skill also needs your approval of the repo's
+  skills, stored once per repo, pinned to a sha256 over all their files, in
+  `$XDG_CONFIG_HOME/rewire/trusted-skills.json`. If any file changes, rewire asks again. The prompt
+  appears only when a repo skill you turned on is waiting, and lists repo skills shadowed by a
+  user skill, because they are part of the hash.
+- Skills are read once per session; turning one on or off in `/skills` rebuilds the session. A
+  trust given mid-session takes effect after `/clear` or `/resume`.
 - A skill that is rejected (malformed, over a limit, or a repo skill with a symlink) is skipped
   and shown as a warning line when the session starts.
 - Skills are given to the chat, the spec stage, the test writer and the implementer. The
@@ -806,6 +849,42 @@ the build with exit 130, and nothing is saved.
    a re-plan, and escalation to you when it stops converging.
 7. **Result.** A verified run is committed to the branch `rewire/<runId>` with an evidence report.
 
+### Before you confirm
+
+A run proposed in the chat (`propose_run`) goes through the run's own preflight before you are
+asked: no uncommitted changes, the sandbox binary, every role's model, a TypeScript project. A run
+that could not start is not proposed; the chat tells you why instead, naming the files that block
+it (a run starts from your last commit, so it would not see uncommitted ones). The task is printed
+once above a one-line `Run the task above as a gated task? [y/n]`.
+
+### Staying on its feet
+
+A run is long and unattended, so passing model failures do not end it. A model call that fails
+in a way that may pass (a dropped Ollama request, a timeout while the model loads, a rate limit, a
+5xx, a model runner that ran out of memory) is sent again after 10 s, 30 s and 60 s, each time
+logged as a `model_retry` event; only then does the run escalate. A refusal, a bad configuration
+or a request that is too big is never retried, and nothing that judges the work (the red check,
+the gates, the review) is ever retried to get a pass. Each agent stage also keeps its context
+within the model's window and, on Ollama, within what the model reads before its reply timeout
+(see "Context and compaction").
+
+### Resuming a run
+
+When a run escalates after its tests were frozen (no progress, oscillation, the fix-round budget,
+a dispute, an incomplete review), answer its question and resume it instead of starting over:
+
+```sh
+rewire run --resume <run-id> --answer "use the existing parser; do not add a dependency"
+```
+
+or `/continue <answer>` in the TUI, right after the run escalated. The resumed run is a new run
+on a new branch that starts at the old run's frozen-tests commit. It re-checks every frozen test
+against the old manifest, skips the spec, the test writer and both approvals (you already gave
+them for this contract and these tests), and gives the implementer your answer in every round.
+The gates, the review, a fresh fix-round budget and every check before the commit are those of
+any run. A run that escalated before its tests were frozen, or that was verified, cannot be
+resumed (`run_not_resumable`).
+
 ## Usage
 
 ```sh
@@ -813,7 +892,10 @@ rewire                                     # interactive session (on a TTY)
 rewire chat [--repo <path>] [--models <file>]
 rewire run "add a --json flag to the export command" [--repo <path>] [--models <file>] [--headless] [--no-web]
 rewire run --task-file task.md [--repo <path>] [--models <file>] [--headless] [--no-web]
+rewire run --resume <run-id> --answer <text> [--repo <path>] [--models <file>] [--headless] [--no-web]
 rewire index [--repo <path>] [--rebuild]   # build or refresh the code index (see "Code navigation")
+rewire report <run-id> [--repo <path>]     # show a failed run's report; file it as an issue on your yes
+rewire skills [list|search|on|off|install] # find, install and turn on skills per project (see "Skills")
 ```
 
 `--repo` defaults to the current directory, which must be the root of a clean git repository
@@ -821,6 +903,22 @@ rewire index [--repo <path>] [--rebuild]   # build or refresh the code index (se
 `--headless` never asks questions (an ambiguous task escalates with reason
 `clarification_required`) and writes machine-readable events to stdout and the human summary to
 stderr. `--no-web` turns web access off for the run (see "Web access").
+
+### Failure reports
+
+When a run escalates because something failed (not because you stopped it, interrupted it or
+declined its question), rewire writes `failure-report.md` in the run directory: a GitHub issue
+draft with what failed, a root-cause section (the likely cause from the error codes, the run's
+own diagnosis, the redacted details, what it tried), a timeline (stage times, retries, context
+clearing) and versions. It never holds your task, the contract or file contents; the diagnosis
+and details are the run's own text, so read them before filing. Nothing is sent on its own:
+
+```sh
+rewire report <run-id>   # prints the exact issue; files it with your gh login after you answer y
+```
+
+In the TUI, `/report` does the same for the last failed run. Filing needs the GitHub CLI (`gh`)
+logged in; without a terminal, `rewire report` only prints.
 
 ### Exit codes
 
@@ -838,27 +936,31 @@ interactive session); `rewire --help` prints it and exits 0.
 
 Errors carry a stable code. The ones added with interactive mode and skills:
 
-| code                              | meaning                                                                                             |
-| --------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `tui_requires_tty`                | `rewire chat` needs a terminal. Exit 1.                                                             |
-| `tui_render_failed`               | The terminal UI failed to render.                                                                   |
-| `skill_invalid`                   | A skill is malformed or over a limit (name, description, size, symlink).                            |
-| `trust_store_unreadable`          | `trusted-skills.json` is unreadable: repo skills are not loaded; the session opens.                 |
-| `trust_store_locked`              | Another rewire process holds the trust store lock.                                                  |
-| `session_corrupt`                 | A stored session file is damaged.                                                                   |
-| `session_locked`                  | Another rewire process is writing this session; retry shortly.                                      |
-| `session_not_found`               | `/resume` named a session that is not stored.                                                       |
-| `session_disposed`                | The session was closed and can't take more turns.                                                   |
-| `session_store_unsafe`            | `.rewire/sessions/` is not a plain directory owned by you (for example a symlink).                  |
-| `run_in_progress`                 | A gated run is already active; only one runs at a time.                                             |
-| `stopped_by_user`                 | You chose stop at a checkpoint. The run escalates (exit 2).                                         |
-| `aborted`                         | You pressed Esc or Ctrl-C during a chat turn; the turn is not stored.                               |
-| `provider_stream_callback_failed` | A streaming reply's display callback threw; the chat call fails.                                    |
-| `compaction_invalid`              | A compaction's output or an edit to the record was invalid; the context is kept.                    |
-| `compaction_rejected`             | A compaction broke a rule or its independent check was unavailable; context kept.                   |
-| `calibration_failed`              | `rewire calibrate` could not finish (bad model, paid gate, truncation, errors).                     |
-| `context_window_unknown`          | The model ref has no known provider, so no context window can be found.                             |
-| `context_overflow`                | A chat request would not fit the model's loaded window even with old tool output cleared; not sent. |
+| code                              | meaning                                                                                                     |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `tui_requires_tty`                | `rewire chat` needs a terminal. Exit 1.                                                                     |
+| `tui_render_failed`               | The terminal UI failed to render.                                                                           |
+| `skill_invalid`                   | A skill is malformed or over a limit (name, description, size, symlink).                                    |
+| `trust_store_unreadable`          | `trusted-skills.json` is unreadable: repo skills are not loaded; the session opens.                         |
+| `trust_store_locked`              | Another rewire process holds the trust store lock.                                                          |
+| `session_corrupt`                 | A stored session file is damaged.                                                                           |
+| `session_locked`                  | Another rewire process is writing this session; retry shortly.                                              |
+| `session_not_found`               | `/resume` named a session that is not stored.                                                               |
+| `session_disposed`                | The session was closed and can't take more turns.                                                           |
+| `session_store_unsafe`            | `.rewire/sessions/` is not a plain directory owned by you (for example a symlink).                          |
+| `run_in_progress`                 | A gated run is already active; only one runs at a time.                                                     |
+| `stopped_by_user`                 | You chose stop at a checkpoint. The run escalates (exit 2).                                                 |
+| `aborted`                         | You pressed Esc or Ctrl-C during a chat turn; the turn is not stored.                                       |
+| `provider_stream_callback_failed` | A streaming reply's display callback threw; the chat call fails.                                            |
+| `compaction_invalid`              | A compaction's output or an edit to the record was invalid; the context is kept.                            |
+| `compaction_rejected`             | A compaction broke a rule or its independent check was unavailable; context kept.                           |
+| `calibration_failed`              | `rewire calibrate` could not finish (bad model, paid gate, truncation, errors).                             |
+| `context_window_unknown`          | The model ref has no known provider, so no context window can be found.                                     |
+| `context_overflow`                | A chat or agent-stage request would not fit the model's window even with old tool output cleared; not sent. |
+| `run_not_resumable`               | `--resume` named a run that cannot continue (verified, or escalated before its tests were frozen).          |
+| `report_not_found`                | `rewire report` named a run with no failure report.                                                         |
+| `report_not_filed`                | `gh issue create` failed or `gh` is not installed; nothing was filed.                                       |
+| `dirty_tree`                      | The repo has uncommitted or untracked changes; the message names them. A run starts from your last commit.  |
 
 ### Run directory
 

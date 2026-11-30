@@ -65,6 +65,35 @@ export type RunAgentOptions = {
   onText?: (delta: string) => void;
   /** Called after each successful model call with that call's usage. A throw is ignored. */
   onUsage?: (usage: Usage) => void;
+  /**
+   * Keep every request inside the model's context (design decision #42). Before each call the
+   * oldest tool results become stubs once the estimate passes the window's formula limit, and a
+   * request over 0.85 of the window even then is not sent (`context_overflow`). Each clearing
+   * batch emits `context_cleared`. Unset: requests are sent as built, exactly as before.
+   */
+  context?: ContextBudget;
+};
+
+export type ContextBudget = {
+  /**
+   * The model's context window now. Called before the first call and once more after it, since
+   * a local server reports the window it loaded the model with only once the model is loaded.
+   * A throw or a non-positive value keeps the previous window (at first, the default).
+   */
+  window: () => Promise<number>;
+  /** Estimated input tokens of a request; fed each call's real count when it has `observe`. */
+  estimator: {
+    estimate(system: string, messages: ChatMessage[], tools?: ToolSpec[]): number;
+    observe?(estimated: number, actualInputTokens: number): void;
+  };
+  /** Clearing starts over this many tokens; default `formulaLimit(window)`. */
+  limit?: (window: number) => number;
+  /**
+   * The server's reply timeout (Ollama), which bounds reading the prompt and writing the reply:
+   * once a call has shown how fast this model reads at least, a prompt it could not read in 0.8
+   * of this is cleared down further (`reading_time`; design decision #46). Unset: no such guard.
+   */
+  replyTimeoutMs?: number;
 };
 
 export type RunAgentResult = {

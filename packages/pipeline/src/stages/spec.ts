@@ -9,13 +9,14 @@ import {
   type RunEvent,
   redact,
 } from "@rewire/core";
-import { runAgent } from "@rewire/loop";
+import { type ContextBudget, runAgent } from "@rewire/loop";
 import type { Policy } from "@rewire/policy";
 import { type ChatMessage, type ModelRef, type Provider, structured } from "@rewire/providers";
 import { type CapabilityProfile, profileFor, SandboxClient } from "@rewire/sandbox";
 import type { SkillSet } from "@rewire/skills";
 import { CODE_NOTICE, type CodeAccess, createTools, type WebAccess } from "@rewire/tools";
 import { PACKAGE_ROOT } from "../assets.js";
+import { stageContext } from "../context-budget.js";
 import { authorSkills } from "../skills.js";
 import { authorWeb } from "../web.js";
 
@@ -26,6 +27,8 @@ const SUMMARY_ARG_CAP = 120;
 const TOOL_ARGS_CAP = 2048;
 
 export type SpecInput = {
+  /** The agent's context budget (#42); default `stageContext(model)`. A seam for tests. */
+  context?: ContextBudget;
   task: string;
   worktree: string;
   model: ModelRef;
@@ -234,6 +237,7 @@ async function explore(
     },
     runId: input.runId,
     stage: STAGE,
+    context: input.context ?? stageContext(input.model),
     ...(input.signal ? { signal: input.signal } : {}),
   });
   // Never compile a contract from a broken exploration. max_turns (and a length-truncated

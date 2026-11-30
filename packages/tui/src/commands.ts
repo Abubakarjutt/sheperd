@@ -3,6 +3,8 @@ import type { CheckpointKind } from "@rewire/core";
 /** A parsed slash command. `error` is a usage problem to show; `unknown` names the command. */
 export type Command =
   | { kind: "run"; task: string }
+  | { kind: "continue"; answer: string }
+  | { kind: "report" }
   | { kind: "skills" }
   | { kind: "checkpoints"; set?: Set<CheckpointKind> }
   | { kind: "model" }
@@ -45,6 +47,18 @@ export const COMMAND_HELP: readonly CommandHelp[] = [
     args: "<task>",
     argsRequired: true,
     description: "start a gated run directly",
+    inRun: false,
+  },
+  {
+    name: "continue",
+    args: "<answer>",
+    argsRequired: true,
+    description: "resume the last escalated run with your answer (same frozen tests)",
+    inRun: false,
+  },
+  {
+    name: "report",
+    description: "show the last failed run's report; file it as a GitHub issue if you confirm",
     inRun: false,
   },
   { name: "skills", description: "list skills; review pending repo skills", inRun: true },
@@ -149,6 +163,10 @@ export function parseCommand(line: string): Command | undefined {
       return rest === ""
         ? { kind: "error", message: "usage: /run <task>" }
         : { kind: "run", task: rest };
+    case "/continue":
+      return rest === ""
+        ? { kind: "error", message: "usage: /continue <your answer to the run's question>" }
+        : { kind: "continue", answer: rest };
     case "/checkpoints":
       return checkpoints(args);
     case "/resume":
@@ -157,6 +175,7 @@ export function parseCommand(line: string): Command | undefined {
       return rest === "" ? { kind: "compact" } : { kind: "compact", focus: rest };
     case "/models":
       return { kind: "model" };
+    case "/report":
     case "/context":
     case "/skills":
     case "/model":

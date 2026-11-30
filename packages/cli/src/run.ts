@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { appendFile, type FileHandle, open, stat } from "node:fs/promises";
+import { appendFile, type FileHandle, open, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -9,6 +9,7 @@ import {
   defaultCompactionConfig,
   defaultWebConfig,
   loadModelsFile,
+  loadResumable,
   type ModelsFile,
   ROLES,
   type RoleRouting,
@@ -42,6 +43,10 @@ export type RunOptions = {
   headless: boolean;
   /** `--no-web`: web access off for this run (a run-layer policy; nothing can turn it back on). */
   noWeb?: boolean | undefined;
+  /** `--resume <run-id>`: continue that escalated run (#45); needs `answer`, takes no task. */
+  resume?: string | undefined;
+  /** `--answer <text>`: the user's answer to the resumed run's escalation question. */
+  answer?: string | undefined;
 };
 
 export type RunIo = {
@@ -274,6 +279,32 @@ async function askInteractive(
   }
 }
 
+/**
+ * `--resume <run-id> --answer <text>` (#45): the old run's task and the pipeline's `resume`. The
+ * old run is checked here too, so a run that cannot be resumed is a usage error before any setup.
+ */
+async function resumeOption(
+  o: RunOptions,
+  repo: string,
+): Promise<{ task: string; resume: { runId: string; answer: string } } | undefined> {
+  if (o.resume === undefined) {
+    if (o.answer !== undefined) throw new RewireError("usage", "--answer needs --resume <run-id>");
+    return undefined;
+  }
+  if (o.task !== undefined || o.taskFile !== undefined) {
+    throw new RewireError("usage", "--resume continues the old run's task: give no task");
+  }
+  const answer = o.answer?.trim() ?? "";
+  if (answer === "") {
+    throw new RewireError(
+      "usage",
+      "--resume needs --answer <text>: your answer to the run's escalation question",
+    );
+  }
+  const old = await loadResumable(await realpath(repo), o.resume);
+  return { task: old.task, resume: { runId: old.runId, answer } };
+}
+
 /** Runs the pipeline; returns the process exit code. Throws RewireError for setup problems. */
 export async function runCommand(
   o: RunOptions,
@@ -281,8 +312,9 @@ export async function runCommand(
   signal: AbortSignal,
   onInterrupt: () => void = () => {},
 ): Promise<number> {
-  const task = await readTask(o, io.cwd);
   const repo = resolve(io.cwd, o.repo ?? ".");
+  const resume = await resumeOption(o, repo);
+  const task = resume ? resume.task : await readTask(o, io.cwd);
   const policy = await runPolicy(repo, o.noWeb === true);
 
   const fauxPath = io.env.REWIRE_FAUX_SCRIPT;
@@ -321,6 +353,7 @@ export async function runCommand(
     emit,
     signal,
     ...(faux ? { faux: true } : {}),
+    ...(resume ? { resume: resume.resume } : {}),
     ...webOption(webAccess(models, io.env, faux !== undefined)),
   });
 
@@ -337,6 +370,13 @@ export async function runCommand(
   const summary = [finalLine(outcome), ...escalationDetail(outcome)];
   const hint = escalationHint(outcome);
   if (hint) summary.push(hint);
+  // A failure report (#47) is only a local draft: say where it is and how to file it.
+  if (outcome.failureReport) {
+    summary.push(
+      `failure report: ${outcome.failureReport}`,
+      `rewire report ${outcome.runId} shows it and, after you confirm, files it as a GitHub issue`,
+    );
+  }
   // Headless keeps stdout for events only; the human summary goes to stderr.
   (o.headless ? io.stderr : io.stdout).write(`${summary.join("\n")}\n`);
   if (markFailure !== undefined) {

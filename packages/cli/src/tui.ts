@@ -1,6 +1,12 @@
 import { join, resolve } from "node:path";
 import { Writable } from "node:stream";
-import type { CompactionConfig, RoleRouting, WebAccess } from "@rewire/pipeline";
+import {
+  type CompactionConfig,
+  ISSUE_REPO,
+  preflight,
+  type RoleRouting,
+  type WebAccess,
+} from "@rewire/pipeline";
 import { loadPolicy, type Policy } from "@rewire/policy";
 import {
   type ContextWindowOptions,
@@ -18,12 +24,17 @@ import {
   SessionStore,
 } from "@rewire/session";
 import {
+  activeNames,
   createSkillSet,
+  discardStaged,
   discoverSkills,
   disposeSkillSet,
+  installStaged,
   isTrusted,
   loadTrust,
   repoSkillsHash,
+  setActive,
+  stageSkill,
   trustKey,
 } from "@rewire/skills";
 import { renderTrustPrompt, renderTui, routingLines } from "@rewire/tui";
@@ -31,6 +42,7 @@ import { runDoctor } from "./doctor.js";
 import { loadFauxScript } from "./faux.js";
 import { isInteractive, tuiRequiresTty } from "./interactive.js";
 import { effectivePlatform } from "./platform.js";
+import { ghIssueCreate, readFailureReport } from "./report-command.js";
 import { RoutingControl } from "./routing-control.js";
 import {
   createRoutedProviders,
@@ -41,6 +53,7 @@ import {
   webAccess,
   webOption,
 } from "./run.js";
+import { skillPaths } from "./skills-command.js";
 import { type StartDeps, startInteractive } from "./start-tui.js";
 import { xdgDirs } from "./xdg.js";
 
@@ -102,6 +115,8 @@ export type ChatSessionsOptions = {
    * it as `replyTimeoutMs`, which turns on the prefill guard.
    */
   ollamaTimeoutMs?: number;
+  /** The run preflight `propose_run` checks before asking (#44); see ChatSessionOptions. */
+  preflight?: () => Promise<void>;
 };
 
 /**
@@ -136,6 +151,7 @@ export function chatSessions(o: ChatSessionsOptions): StartDeps["newSession"] {
     });
     const opts = {
       repo: o.repo,
+      ...(o.preflight ? { preflight: o.preflight } : {}),
       model: chatModel,
       provider: o.providers(chatModel),
       policy: o.policy,
@@ -204,6 +220,7 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
   createRoutedProviders(routing, providers);
   const { home, xdgConfig, cacheDir } = xdgDirs(io.env);
   const trustFile = join(xdgConfig, "rewire", "trusted-skills.json");
+  const skillStore = skillPaths(io.env);
   const store = new SessionStore();
   // The chat model is the author model.
   const chatModel = routing.spec;
@@ -226,10 +243,32 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
         renderOptions,
       }),
     createSkillSet: (active) => createSkillSet(active, { home, xdgConfig, cacheDir }),
+    // Skills are off until turned on for this project (#48); /skills searches and installs.
+    skillActivation: {
+      names: () => activeNames(skillStore.store, repo),
+      set: (name, on) => setActive(skillStore.store, repo, name, on),
+      stage: (id) => stageSkill(id, { home, cacheDir: skillStore.cache }),
+      install: (staged) => installStaged(staged, skillStore.root),
+      discard: (staged) => discardStaged(staged),
+    },
     disposeSkillSet,
     newSession: chatSessions({
       repo,
       routing: () => control.current(),
+      // The run's preflight with the routing as it is when a run is proposed.
+      preflight: () =>
+        preflight({
+          repo,
+          routing: control.current(),
+          ...ollamaTimeoutOption(
+            [
+              ...models.available,
+              ...Object.values(models.overrides).filter((r) => r !== undefined),
+            ],
+            io.env,
+            models.providers,
+          ),
+        }),
       providers,
       policy,
       store,
@@ -260,6 +299,11 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
         ...web,
         ...(faux ? { faux: true } : {}),
       }),
+    reports: {
+      issueRepo: ISSUE_REPO,
+      read: (runId) => readFailureReport(repo, runId),
+      file: ghIssueCreate,
+    },
     render: (deps) => renderTui({ ...deps, renderOptions }),
     onSigint: io.onSigint,
     forceExit: (code) => {
