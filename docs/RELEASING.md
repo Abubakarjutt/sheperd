@@ -90,7 +90,7 @@ The workflow cannot do these for you; it refuses to publish until they are in pl
   The first published release was `0.1.0-beta.2`. (The tag `v0.1.0-beta.1` exists, but its run failed
   before publishing anything, so `0.1.0-beta.1` was never released.)
 - `main` is green in CI. The `ci` workflow's "npm package smoke test" step packs, installs and
-  smoke-tests the packages on Linux x64 and macOS arm64 on every push and PR.
+  smoke-tests the packages on Linux x64 and macOS arm64 on every PR and every push to `main`.
 - Optionally run the release pipeline without publishing: Actions, `release`, "Run workflow"
   with `dry-run` ticked (the default). It builds all four binaries on native runners, packs all
   five packages, smoke-tests them, and stops. It also runs, always as a dry run, on pull
