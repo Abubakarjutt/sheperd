@@ -15,7 +15,7 @@ import { join, resolve } from "node:path";
 import { FENCE_ID, newRunId, RewireError, redact } from "@rewire/core";
 import type { ChatMessage } from "@rewire/providers";
 import { z } from "zod";
-import { cutMessage, type Truncation } from "./compactor.js";
+import { cutMessage, retainable, type Truncation } from "./compactor.js";
 import { MessageId, SessionRecord } from "./record.js";
 
 /** `<repo>/.rewire/sessions`, relative to the repo root. */
@@ -69,14 +69,49 @@ export type AppendMessage = ChatMessage & { isError?: boolean };
  * Lines that are not chat messages: `{type:"compaction",...}` (`appendCompaction`). They are
  * skipped by `load` and never shift message numbering. Any other `type` is corruption.
  */
-const NON_MESSAGE_TYPES = new Set(["compaction"]);
+const NON_MESSAGE_TYPES = new Set(["compaction", "compaction_failed"]);
+
+/** Characters of a stored failure reason. */
+export const FAILURE_REASON_MAX = 300;
+
+/**
+ * A compaction that failed (`failed`, with its code) or that stopped automatic compaction for
+ * the window (`stuck`), stored so its cause is on disk: the code, a short cleaned reason and the
+ * sizes, never message text. Resume ignores it for the context; `/context` shows the latest.
+ */
+export type CompactionFailure = {
+  at: string;
+  phase: "failed" | "stuck";
+  code?: "compaction_invalid" | "compaction_rejected";
+  reason: string;
+  /** The estimated context when it happened, the compaction limit and the window (tokens). */
+  estimate: number;
+  limit: number;
+  window: number;
+};
+
+const Tokens = z.number().int().nonnegative().max(1_000_000_000);
+const FailureLine = z
+  .object({
+    type: z.literal("compaction_failed"),
+    at: z.string().min(1).max(64),
+    phase: z.enum(["failed", "stuck"]),
+    code: z.enum(["compaction_invalid", "compaction_rejected"]).optional(),
+    reason: z.string().max(FAILURE_REASON_MAX),
+    estimate: Tokens,
+    limit: Tokens,
+    window: Tokens,
+  })
+  .strict();
 
 /**
  * One compaction of a chat session, as `appendCompaction` stores it and `loadSession` returns it.
  * The latest one defines the model-visible context, which is always rebuilt from these fields
  * (never from stored text): the record rendered with `renderBudget` in a fence with `fenceId`,
- * the user messages from `retainedFrom` up to `since` (with `truncated` in place of that
- * message's content when set), then every message from `since` on.
+ * the messages kept from `retainedFrom` up to `since` (with `truncated` in place of that
+ * message's content when set), then every message from `since` on. With `conversation` the
+ * kept messages are the user messages and assistant text, as real messages; without it (older
+ * lines) the user messages only, in one message.
  */
 export type CompactionEntry = {
   /** When it was applied (ISO 8601). */
@@ -84,8 +119,13 @@ export type CompactionEntry = {
   record: SessionRecord;
   /** The first message not yet compacted (`m<n>`, n at most the message count: none yet). */
   since: string;
-  /** The oldest user message kept verbatim (before `since`), or null when none is kept. */
+  /**
+   * The oldest message kept verbatim (before `since`), or null when none is kept: a user
+   * message, or with `conversation` also an assistant message.
+   */
   retainedFrom: string | null;
+  /** The kept messages are the recent conversation (user and assistant text), not user only. */
+  conversation?: true;
   /**
    * Where `retainedFrom` was cut when it alone was over the retained budget: its first `head`
    * and last `tail` characters are kept. Only counts are stored; the cut is rebuilt from the
@@ -105,6 +145,7 @@ const CompactionLine = z
     record: SessionRecord,
     since: MessageId,
     retainedFrom: MessageId.nullable(),
+    conversation: z.literal(true).optional(),
     truncated: z
       .object({
         id: MessageId,
@@ -152,7 +193,8 @@ const idNumber = (id: string): number => Number(id.slice(1));
 
 /**
  * A compaction line checked against the messages before it: `since` at most their count,
- * `retainedFrom` one of them and a user message, `truncated` about `retainedFrom`. The reason it
+ * `retainedFrom` one of them and a user message (or, with `conversation`, an assistant message
+ * with text), `truncated` about `retainedFrom`. The reason it
  * is not valid otherwise.
  */
 function checkCompaction(
@@ -165,11 +207,9 @@ function checkCompaction(
   if (idNumber(e.since) > before.length) return { why: "compacts messages it does not follow" };
   if (e.retainedFrom !== null) {
     const kept = before[idNumber(e.retainedFrom)];
-    if (
-      kept === undefined ||
-      kept.role !== "user" ||
-      idNumber(e.retainedFrom) >= idNumber(e.since)
-    ) {
+    const role =
+      kept?.role === "user" || (e.conversation === true && kept !== undefined && retainable(kept));
+    if (kept === undefined || !role || idNumber(e.retainedFrom) >= idNumber(e.since)) {
       return { why: "keeps a message that is not a compacted user message" };
     }
   }
@@ -188,6 +228,7 @@ function checkCompaction(
     record: e.record,
     since: e.since,
     retainedFrom: e.retainedFrom,
+    ...(e.conversation === true ? { conversation: true as const } : {}),
     ...(cut !== undefined ? { truncated: cut } : {}),
     fenceId: e.fenceId,
     renderBudget: e.renderBudget,
@@ -195,8 +236,15 @@ function checkCompaction(
   return { entry };
 }
 
-/** What `loadSession` returns: every message, and every compaction in file order. */
-export type LoadedSession = { messages: StoredMessage[]; compactions: CompactionEntry[] };
+/**
+ * What `loadSession` returns: every message, every compaction in file order, and the latest
+ * stored compaction failure (a line that does not validate is ignored: it is a diagnostic).
+ */
+export type LoadedSession = {
+  messages: StoredMessage[];
+  compactions: CompactionEntry[];
+  lastFailure?: CompactionFailure;
+};
 
 /**
  * Every message of a session's raw text with its id, and its compaction lines, checked: a
@@ -205,6 +253,7 @@ export type LoadedSession = { messages: StoredMessage[]; compactions: Compaction
  */
 function parseSession(id: string, raw: string): LoadedSession {
   const compactions: CompactionEntry[] = [];
+  let lastFailure: CompactionFailure | undefined;
   if (raw === "") return { messages: [], compactions };
   if (!raw.endsWith("\n")) throw corrupt(id, "the last line is truncated");
   const out: StoredMessage[] = [];
@@ -217,6 +266,14 @@ function parseSession(id: string, raw: string): LoadedSession {
       if (parsed === undefined) throw corrupt(id, `line ${i + 1} is not a chat message`);
       if (parsed === "unknown_type") throw corrupt(id, `line ${i + 1} has an unknown line type`);
       if (parsed.kind !== "message") {
+        if (parsed.json.type === "compaction_failed") {
+          const f = FailureLine.safeParse(parsed.json);
+          if (f.success) {
+            const { type: _t, ...failure } = f.data;
+            lastFailure = failure;
+          }
+          return;
+        }
         const c = checkCompaction(parsed.json, out);
         if ("why" in c) throw corrupt(id, `line ${i + 1} ${c.why}`);
         compactions.push(c.entry);
@@ -232,7 +289,11 @@ function parseSession(id: string, raw: string): LoadedSession {
       }
       out.push({ id: expected, ...message });
     });
-  return { messages: out, compactions: compactions.map((c) => atTurnBoundary(c, out)) };
+  return {
+    messages: out,
+    compactions: compactions.map((c) => atTurnBoundary(c, out)),
+    ...(lastFailure !== undefined ? { lastFailure } : {}),
+  };
 }
 
 /**
@@ -559,6 +620,53 @@ export class SessionStore {
           count: messages.length,
         });
         return checked.entry;
+      } finally {
+        await fh.close();
+      }
+    } finally {
+      await releaseLock(lock, token);
+    }
+  }
+
+  /**
+   * Append one `compaction_failed` line under the same lock as `append`: the reason redacted,
+   * whitespace folded and cut to `FAILURE_REASON_MAX`, sizes rounded. Message numbering is
+   * unchanged. Returns the failure as stored.
+   */
+  async appendCompactionFailure(id: string, f: CompactionFailure): Promise<CompactionFailure> {
+    const path = await this.path(id);
+    const lock = `${path}.lock`;
+    const token = await acquireLock(lock);
+    try {
+      const fh = await openFile(path, O_RDWR | O_APPEND | O_NOFOLLOW | O_NONBLOCK);
+      try {
+        const st = await fh.stat();
+        if (!st.isFile()) throw unsafe(`${path} is not a regular file`);
+        const size = (n: number): number =>
+          Number.isFinite(n) ? Math.min(1_000_000_000, Math.max(0, Math.round(n))) : 0;
+        const stored: CompactionFailure = {
+          at: f.at,
+          phase: f.phase,
+          ...(f.code !== undefined ? { code: f.code } : {}),
+          reason: Array.from(redact(f.reason).replace(/\s+/g, " ").trim())
+            .slice(0, FAILURE_REASON_MAX)
+            .join(""),
+          estimate: size(f.estimate),
+          limit: size(f.limit),
+          window: size(f.window),
+        };
+        const line = `${JSON.stringify({ type: "compaction_failed", ...stored })}\n`;
+        FailureLine.parse(JSON.parse(line));
+        await fh.appendFile(line, "utf8");
+        const prev = this.counts.get(id);
+        // The cached count is still right only if it described the file before this line.
+        if (prev !== undefined && prev.size === st.size) {
+          this.counts.set(id, {
+            size: st.size + Buffer.byteLength(line, "utf8"),
+            count: prev.count,
+          });
+        } else this.counts.delete(id);
+        return stored;
       } finally {
         await fh.close();
       }

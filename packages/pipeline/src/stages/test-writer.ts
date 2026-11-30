@@ -33,7 +33,12 @@ import type { Policy } from "@rewire/policy";
 import type { ModelRef, Provider } from "@rewire/providers";
 import { type CapabilityProfile, profileFor, SandboxClient } from "@rewire/sandbox";
 import type { SkillSet } from "@rewire/skills";
-import { createTools } from "@rewire/tools";
+import {
+  type CodeAccess,
+  createTools,
+  TEST_WRITER_CODE_NOTICE,
+  TEST_WRITER_CODE_TOOLS,
+} from "@rewire/tools";
 import { PACKAGE_ROOT } from "../assets.js";
 import { authorSkills } from "../skills.js";
 
@@ -74,6 +79,12 @@ export type TestWriterInput = {
   skills?: SkillSet;
   /** Required: the stage never invents a policy (#20). */
   policy: Policy;
+  /**
+   * `code_map` and `outline` (declarations, never bodies) and the outline-first `read` for the
+   * writer agent, over this index of the worktree, and the writer's code notice in its prompt.
+   * Absent: the stage is as before.
+   */
+  code?: CodeAccess;
   /** Test seam: a caller-owned client for the agent (test-writer profile). Not disposed. */
   client?: SandboxClient;
   /** Test seam: builds the client for a profile (test-writer and verify). The stage disposes what it builds. */
@@ -273,7 +284,9 @@ async function execute(
   const basePrompt = buildPrompt(contract, symbols, existingTests);
   const kinds = new Map(contract.criteria.map((c) => [c.id, c.kind]));
   const sk = authorSkills(input.skills, STAGE, input.runId, safeEmit);
-  const system = sk.system(`${writerPrompt()}\n\n${UNTRUSTED_NOTICE}`);
+  const system = sk.system(
+    `${writerPrompt()}\n\n${UNTRUSTED_NOTICE}${input.code ? `\n\n${TEST_WRITER_CODE_NOTICE}` : ""}`,
+  );
 
   const attempt = async (prompt: string): Promise<Analysis> => {
     const tools = [
@@ -281,6 +294,8 @@ async function execute(
         policy,
         stage: STAGE,
         allow: ["read", "write", "edit", "grep", "find"],
+        // Declarations only (I1): never a span, call sites or text that shows a body.
+        ...(input.code ? { code: { ...input.code, only: TEST_WRITER_CODE_TOOLS } } : {}),
       }),
       ...sk.tools,
     ];

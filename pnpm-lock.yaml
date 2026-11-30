@@ -60,6 +60,9 @@ importers:
       '@rewire/gates':
         specifier: workspace:*
         version: link:../gates
+      '@rewire/index':
+        specifier: workspace:*
+        version: link:../index
       '@rewire/pipeline':
         specifier: workspace:*
         version: link:../pipeline
@@ -114,6 +117,21 @@ importers:
       zod:
         specifier: ^4.6.7
         version: 4.6.7
+
+  packages/index:
+    dependencies:
+      '@rewire/core':
+        specifier: workspace:*
+        version: link:../core
+      '@rewire/policy':
+        specifier: workspace:*
+        version: link:../policy
+      '@rewire/sandbox':
+        specifier: workspace:*
+        version: link:../sandbox
+      web-tree-sitter:
+        specifier: 0.27.2
+        version: 0.27.2
 
   packages/loop:
     dependencies:
@@ -295,6 +313,9 @@ importers:
       '@rewire/core':
         specifier: workspace:*
         version: link:../core
+      '@rewire/index':
+        specifier: workspace:*
+        version: link:../index
       '@rewire/loop':
         specifier: workspace:*
         version: link:../loop
@@ -1751,6 +1772,9 @@ packages:
     resolution: {integrity: sha512-d2JWLCivmZYTSIoge9MsgFCZrt571BikcWGYkjC1khllbTeDlGqZ2D8vD8E/lJa8WGWbb7Plm8/XJYV7IJHZZw==}
     engines: {node: '>= 8'}
 
+  web-tree-sitter@0.27.2:
+    resolution: {integrity: sha512-ZRo86GKI4aOSBAqOrPmCtriExI3xIzu1sNw/V6v3b4QGxrEmO19FGwbMNdyhw3MJLAZIw0xAV0oSpqX361eAyQ==}
+
   why-is-node-running@3.2.1:
     resolution: {integrity: sha512-Tb2FUhB4vUsGQlfSquQLYkApkuPAFQXGFzxWKHHumVz2dK+X1RUm/HnID4+TfIGYJ1kTcwOaCk/buYCEJr6YjQ==}
     engines: {node: '>=20.11'}
@@ -3071,6 +3095,8 @@ snapshots:
       - msw
 
   web-streams-polyfill@3.3.3: {}
+
+  web-tree-sitter@0.27.2: {}
 
   why-is-node-running@3.2.1: {}
 

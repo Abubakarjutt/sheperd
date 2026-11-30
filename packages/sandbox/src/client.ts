@@ -269,7 +269,7 @@ function run(
   bin: string,
   limits: { watchdogMs: number; maxOutputBytes: number; killGraceMs: number },
   args: string[],
-  stdin?: string,
+  stdin?: string | Buffer,
 ): Promise<Raw> {
   return new Promise((res, rej) => {
     const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
@@ -468,6 +468,51 @@ export class SandboxClient {
     if (r.code === 0) return { allowed: true };
     if (r.code === EXIT_DENY) return { allowed: false, ...parseDeny(r) };
     throw unavailable("check-path", r);
+  }
+
+  /**
+   * `checkPath` for many paths in one binary run (`check-paths`): the binary's own decision for
+   * each, in order. A path the binary cannot resolve is denied (rule `<unresolvable>`).
+   */
+  async checkPaths(op: "read" | "write", paths: string[]): Promise<CheckResult[]> {
+    if (paths.length === 0) return [];
+    if (paths.some((p) => p.includes("\0"))) {
+      throw new RewireError("sandbox_unavailable", "check-paths: a path contains a NUL byte");
+    }
+    const stdin = Buffer.from(paths.map((p) => `${p}\0`).join(""), "utf8");
+    const r = await run(
+      this.bin,
+      this.limits(),
+      ["check-paths", "--profile", this.profilePath, "--op", op],
+      stdin,
+    );
+    if (r.code !== 0) throw unavailable("check-paths", r);
+    const lines = r.stdout.split("\n");
+    if (lines.at(-1) === "") lines.pop();
+    if (lines.length !== paths.length) {
+      throw new RewireError(
+        "sandbox_unavailable",
+        `rewire-sandbox check-paths returned ${lines.length} verdicts for ${paths.length} paths`,
+      );
+    }
+    return lines.map((l, i): CheckResult => {
+      let v: { allow?: unknown; deny?: unknown; canonical?: unknown };
+      try {
+        v = JSON.parse(l) as typeof v;
+      } catch {
+        throw new RewireError(
+          "sandbox_unavailable",
+          `rewire-sandbox check-paths: bad verdict ${l}`,
+        );
+      }
+      if (v.allow === true) return { allowed: true };
+      const canonical = typeof v.canonical === "string" ? v.canonical : (paths[i] as string);
+      return {
+        allowed: false,
+        canonical,
+        rule: typeof v.deny === "string" ? v.deny : "<unresolvable>",
+      };
+    });
   }
 
   async read(path: string): Promise<string> {

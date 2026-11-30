@@ -104,3 +104,20 @@ describe("web_request event", () => {
     ).toBe(false);
   });
 });
+
+describe("tokens_saved event", () => {
+  const ev = { runId: "r1", ts: new Date().toISOString(), type: "tokens_saved" };
+  test("accepts a run's total with its per-stage split", () => {
+    const e = { ...ev, tokens: 1200, calls: 3, stages: { spec: 200, implementer: 1000 } };
+    const r = RunEvent.safeParse(e);
+    expect(r.success).toBe(true);
+    expect(r.data).toEqual(e);
+  });
+  test("rejects negative or fractional counts", () => {
+    expect(RunEvent.safeParse({ ...ev, tokens: -1, calls: 1, stages: {} }).success).toBe(false);
+    expect(RunEvent.safeParse({ ...ev, tokens: 1.5, calls: 1, stages: {} }).success).toBe(false);
+    expect(RunEvent.safeParse({ ...ev, tokens: 1, calls: 1, stages: { spec: -2 } }).success).toBe(
+      false,
+    );
+  });
+});

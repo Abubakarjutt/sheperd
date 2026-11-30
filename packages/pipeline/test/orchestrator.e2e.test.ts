@@ -32,6 +32,7 @@ import {
   SandboxClient,
   sandboxAvailable as sandboxIsAvailable,
 } from "@rewire/sandbox";
+import { CODE_NOTICE, CODE_TOOL_NAMES, TEST_WRITER_CODE_NOTICE } from "@rewire/tools";
 import { afterAll, describe, expect, test } from "vitest";
 import { type RoleRouting, type RunOutcome, runPipeline } from "../src/index.js";
 
@@ -275,6 +276,74 @@ describe.skipIf(!sandboxAvailable)(
       expect(events.at(-1)).toMatchObject({ type: "run_end", status: "verified" });
       // the user's repo is still clean for the next run
       expect(git(repo, "status", "--porcelain", "--", ".", ":(exclude).rewire")).toBe("");
+    });
+
+    test("code tools: the author stages have them, reviewers and the verifier never; an implementer edit is visible to its next symbol; tokens saved are logged", async () => {
+      const spec = new FauxProvider([
+        call("outline", { path: "src/index.ts" }),
+        text("explored"),
+        text(contractJson()),
+      ]);
+      const tw = new FauxProvider([
+        call("code_map", {}),
+        call("write", { path: TEST_FILE, content: TEST_SRC }),
+        text("done"),
+      ]);
+      const impl = responder((req) => {
+        const tools = req.messages.filter((m) => m.role === "tool").length;
+        if (tools === 0) return call("write", { path: "src/sum.ts", content: MARKED_SUM });
+        if (tools === 1) return call("symbol", { name: "sum", path: "src/sum.ts" });
+        return text("done");
+      });
+      const rev = markReviewer("a caller passes NaN");
+      const ver = responder((req) => {
+        const ids = [...firstUser(req).matchAll(/"id": "([0-9a-f]{16})"/g)].map((m) => m[1]);
+        return text(
+          JSON.stringify({
+            verdicts: [...new Set(ids)].map((findingId) => ({
+              findingId,
+              verdict: "refuted",
+              reasoning: "inputs are typed numbers",
+            })),
+          }),
+        );
+      });
+      const { outcome, events } = await run({ spec, tw, impl, rev, ver });
+      expect(outcome.escalation).toBeUndefined();
+      expect(outcome.status).toBe("verified");
+      const names = (r: ChatRequest | undefined) => (r?.tools ?? []).map((t) => t.name);
+      for (const p of [spec, impl]) {
+        const first = p.requests[0];
+        for (const n of CODE_TOOL_NAMES) expect(names(first)).toContain(n);
+        expect(first?.system).toContain(CODE_NOTICE);
+      }
+      // The test-writer sees declarations only.
+      expect(names(tw.requests[0]).filter((n) => CODE_TOOL_NAMES.includes(n as never))).toEqual([
+        "code_map",
+        "outline",
+      ]);
+      expect(tw.requests[0]?.system).toContain(TEST_WRITER_CODE_NOTICE);
+      // The spec's compile call has no tools at all.
+      expect(names(spec.requests[2])).toEqual([]);
+      expect(rev.requests.length).toBeGreaterThan(0);
+      expect(ver.requests.length).toBeGreaterThan(0);
+      for (const r of [...rev.requests, ...ver.requests]) {
+        for (const n of CODE_TOOL_NAMES) expect(names(r)).not.toContain(n);
+        expect(r.system).not.toContain(CODE_NOTICE);
+      }
+      const symbolResult = (impl.requests.at(-1)?.messages ?? []).filter(
+        (m) => m.role === "tool",
+      )[1];
+      expect(symbolResult?.content).toContain("function sum in src/sum.ts, lines 1-3");
+      expect(symbolResult?.content).toContain(MARK_EVIDENCE);
+      const saved = events.filter((e) => e.type === "tokens_saved");
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({ calls: 3 });
+      const stages = (saved[0] as { stages: Record<string, number> }).stages;
+      expect(Object.keys(stages).sort()).toEqual(["implementer", "spec", "test-writer"]);
+      expect(events.at(-1)?.type).toBe("run_end");
+      const logged = readFileSync(join(dirname(outcome.reportPath), "events.jsonl"), "utf8");
+      expect(logged).toContain('"type":"tokens_saved"');
     });
 
     test("bug fix with one change and two preserve criteria reaches verified", async () => {

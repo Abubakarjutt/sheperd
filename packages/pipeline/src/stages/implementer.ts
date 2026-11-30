@@ -26,7 +26,7 @@ import type { Policy } from "@rewire/policy";
 import type { ChatRequest, ChatResponse, ModelRef, Provider, StopReason } from "@rewire/providers";
 import { type CapabilityProfile, profileFor, SandboxClient } from "@rewire/sandbox";
 import type { SkillSet } from "@rewire/skills";
-import { createTools, type WebAccess } from "@rewire/tools";
+import { CODE_NOTICE, type CodeAccess, createTools, type WebAccess } from "@rewire/tools";
 import { PACKAGE_ROOT } from "../assets.js";
 import { authorSkills } from "../skills.js";
 import { authorWeb } from "../web.js";
@@ -60,6 +60,12 @@ export type ImplementerInput = {
   policy: Policy;
   /** Web access: `web_search` and `web_fetch` for the implementer agent, when policy allows. */
   web?: WebAccess;
+  /**
+   * The code navigation tools and the outline-first `read` for the implementer agent, over this
+   * index of the worktree (its edits are seen by the next query), and the code notice in its
+   * prompt. Absent: the stage is as before.
+   */
+  code?: CodeAccess;
   /** Test seam: a caller-owned client for the agent (implementer profile). Not disposed. */
   client?: SandboxClient;
   /** Test seam: builds the client for a profile (implementer and verify). The stage disposes what it builds. */
@@ -296,6 +302,7 @@ async function execute(
       policy,
       stage: STAGE,
       allow: ["read", "write", "edit", "bash", "grep", "find"],
+      ...(input.code ? { code: input.code } : {}),
     }),
     ...sk.tools,
     ...web.tools,
@@ -382,7 +389,11 @@ async function execute(
   const result = await runAgent({
     provider: stop.provider,
     model: input.model.model,
-    system: sk.system(web.system(`${implementerPrompt()}\n\n${untrustedNotice(web.on)}`)),
+    system: sk.system(
+      web.system(
+        `${implementerPrompt()}\n\n${untrustedNotice(web.on)}${input.code ? `\n\n${CODE_NOTICE}` : ""}`,
+      ),
+    ),
     prompt: buildPrompt(input),
     tools,
     hooks: { finishTurn },

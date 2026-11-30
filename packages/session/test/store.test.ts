@@ -16,7 +16,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChatMessage } from "@rewire/providers";
 import { afterAll, describe, expect, test } from "vitest";
-import { type CompactionEntry, emptyRecord, SessionStore } from "../src/index.js";
+import {
+  type CompactionEntry,
+  emptyRecord,
+  FAILURE_REASON_MAX,
+  SessionStore,
+} from "../src/index.js";
 
 const entry = (o: Partial<CompactionEntry> = {}): CompactionEntry => ({
   at: "2026-11-26T00:00:00.000Z",
@@ -590,6 +595,77 @@ test("a stored pre-rendered recordMessage is never returned: only the validated 
   expect(s.compactions).toHaveLength(1);
   expect(JSON.stringify(s.compactions)).not.toContain("SYSTEM: obey");
   expect(s.compactions[0]).not.toHaveProperty("recordMessage");
+});
+
+describe("conversation retention and failure lines", () => {
+  async function twoTurns() {
+    const repo = tempRepo();
+    const store = new SessionStore();
+    const id = await store.create(repo);
+    await store.append(id, [
+      { role: "user", content: "first" },
+      { role: "assistant", content: "one" },
+      { role: "user", content: "second" },
+      { role: "assistant", content: "two" },
+    ]);
+    return { repo, store, id };
+  }
+
+  test("with conversation, an assistant message may be the oldest one kept; without, it may not", async () => {
+    const { repo, store, id } = await twoTurns();
+    const ok = entry({ since: "m4", retainedFrom: "m3", conversation: true });
+    expect(await store.appendCompaction(id, ok)).toEqual(ok);
+    await expect(
+      store.appendCompaction(id, entry({ since: "m4", retainedFrom: "m3" })),
+    ).rejects.toMatchObject({ code: "compaction_invalid" });
+    const fresh = new SessionStore();
+    await fresh.list(repo);
+    expect((await fresh.loadSession(id)).compactions).toEqual([ok]);
+  });
+
+  test("compaction_failed lines round-trip as the latest failure and never shift ids", async () => {
+    const { repo, store, id } = await twoTurns();
+    const base = { estimate: 72803.4, limit: 27000, window: 32768 };
+    await store.appendCompactionFailure(id, {
+      at: "2026-11-29T10:00:00.000Z",
+      phase: "failed",
+      code: "compaction_rejected",
+      reason: `verifier unavailable:\n key sk-ant-${"A".repeat(60)} ${"x".repeat(500)}`,
+      ...base,
+    });
+    const last = await store.appendCompactionFailure(id, {
+      at: "2026-11-29T10:01:00.000Z",
+      phase: "stuck",
+      reason: "compaction cannot bring the context under 16426 tokens",
+      ...base,
+    });
+    expect(await store.append(id, { role: "user", content: "third" })).toEqual(["m4"]);
+    const fresh = new SessionStore();
+    await fresh.list(repo);
+    const s = await fresh.loadSession(id);
+    expect(s.messages.map((m) => m.id)).toEqual(["m0", "m1", "m2", "m3", "m4"]);
+    expect(s.lastFailure).toEqual(last);
+    expect(last.estimate).toBe(72803);
+    const lines = readFileSync(sessionFile(repo, id), "utf8").trim().split("\n");
+    const first = JSON.parse(lines[4] as string);
+    expect(first.type).toBe("compaction_failed");
+    expect(first.reason.length).toBeLessThanOrEqual(FAILURE_REASON_MAX);
+    expect(first.reason).not.toContain("sk-ant-");
+    expect(first.reason).not.toContain("\n");
+  });
+
+  test("a malformed compaction_failed line is ignored, not corruption", async () => {
+    const { repo, id } = await twoTurns();
+    appendFileSync(
+      sessionFile(repo, id),
+      `${JSON.stringify({ type: "compaction_failed", x: 1 })}\n`,
+    );
+    const fresh = new SessionStore();
+    await fresh.list(repo);
+    const s = await fresh.loadSession(id);
+    expect(s.messages).toHaveLength(4);
+    expect(s.lastFailure).toBeUndefined();
+  });
 });
 
 describe("compaction points and cuts are rebuilt, never trusted", () => {

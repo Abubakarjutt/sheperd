@@ -21,6 +21,8 @@ import {
   PENDING_MAX,
   type PendingCitation,
   QUOTE_MAX,
+  RECAP_MAX,
+  RECAP_WORDS_MAX,
   type RecordItem,
   SessionRecord,
   TEXT_MAX,
@@ -103,8 +105,17 @@ export const CompactionOp = z.discriminatedUnion("op", [
 ]);
 export type CompactionOp = z.infer<typeof CompactionOp>;
 
-/** The compactor's whole reply: operations only. There is no delete. */
-export const CompactionOps = z.object({ ops: z.array(CompactionOp).max(RAW_OPS_MAX) });
+/**
+ * The compactor's whole reply: operations, and the rewritten recap (absent: the previous recap
+ * stays). There is no delete.
+ */
+export const CompactionOps = z.object({
+  ops: z.array(CompactionOp).max(RAW_OPS_MAX),
+  recap: z
+    .string()
+    .max(RAW_MAX * 3)
+    .optional(),
+});
 export type CompactionOps = z.infer<typeof CompactionOps>;
 
 /** One operation's outcome, logged whether it was accepted or not. */
@@ -137,7 +148,35 @@ export type CitedMessage = {
    * (which cannot show a new change of mind).
    */
   scope: "window" | "recent" | "pending" | "older";
+  /**
+   * For a user message: the assistant reply it answers (the last assistant text before it), so
+   * a short answer such as `a`, `yes` or `2` can be judged against the question it picks from.
+   * Cleaned, and cut to its end, where the question usually is.
+   */
+  replyTo?: { id: string; content: string };
 };
+
+/** Characters of the end of the reply a cited user message answers. */
+export const REPLY_TO_CHARS = 1500;
+
+/**
+ * The assistant reply the user message at `k` answers: the last assistant text in the turn
+ * before it (never across another user message). Undefined when there is none.
+ */
+export function replyBefore(
+  messages: readonly StoredMessage[],
+  k: number,
+): StoredMessage | undefined {
+  for (let j = k - 1; j >= 0; j--) {
+    const m = messages[j] as StoredMessage;
+    if (m.role === "user") return undefined;
+    if (m.role === "assistant" && m.content.trim() !== "") return m;
+  }
+  return undefined;
+}
+
+const tailOf = (s: string, max: number): string =>
+  s.length <= max ? s : `[… ${s.length - max} earlier characters] ${s.slice(-max)}`;
 /**
  * The cross-check hook (`createRiskyVerifier`). Without it every risky op (`isRiskyOp`) is
  * rejected. `evidence` maps each cited message id to its role, cleaned content and window
@@ -176,11 +215,11 @@ export type CompactResult =
       record: SessionRecord;
       ops: AppliedOp[];
       /**
-       * The oldest message kept verbatim: it and everything after it stay as raw messages. Null
-       * when there is no user message to keep.
+       * The oldest message kept verbatim (`retain`): the user messages and assistant text from it
+       * on stay as raw messages. Null when there is nothing to keep.
        */
       retainedFrom: string | null;
-      /** Set when the newest user message alone was over budget: its cut content. */
+      /** Set when the newest kept message alone was over budget: its cut content. */
       truncated?: Truncation & { content: string };
     }
   | {
@@ -196,6 +235,26 @@ export type CompactResult =
 
 /** Sanitize, then redact (so a secret split by an escape code is rejoined first), then flatten. */
 export const cleanText = (s: string): string => flatten(redact(sanitizeTerminal(s)));
+
+/**
+ * The recap as stored: cleaned (sanitized, redacted, one line), cut to `RECAP_WORDS_MAX` words
+ * and `RECAP_MAX` characters with a marker. Undefined when nothing is left.
+ */
+export function cleanRecap(raw: string): string | undefined {
+  const words = cleanText(raw)
+    .split(" ")
+    .filter((w) => w !== "");
+  if (words.length === 0) return undefined;
+  const cutWords = words.length > RECAP_WORDS_MAX;
+  let text = words.slice(0, RECAP_WORDS_MAX).join(" ");
+  const marker = " [… recap cut]";
+  if (cutWords || text.length > RECAP_MAX) {
+    text = `${Array.from(text)
+      .slice(0, RECAP_MAX - marker.length)
+      .join("")}${marker}`;
+  }
+  return text;
+}
 
 // ---------------------------------------------------------------------------------------------
 // The prompt
@@ -224,17 +283,21 @@ function messageLine(m: StoredMessage): string {
   return `[${m.id} ${m.role}] ${indent(body)}${calls ? `\n    (tool calls: ${redact(sanitizeTerminal(calls))})` : ""}`;
 }
 
-/** The active items with their ids, so operations can target them. */
+/** The active items with their ids, so operations can target them, then the current recap. */
 function recordForPrompt(record: SessionRecord): string {
   const active = record.items.filter((i) => i.status === "active");
-  if (active.length === 0) return "(empty)";
-  return active
-    .map((i) => {
-      const ids = (i.evidence ?? []).map((e) => e.messageId).join(" ");
-      const reason = i.reason ? ` — ${flatten(i.reason)}` : "";
-      return `- ${flatten(i.id)} [${i.kind} ${i.source}${ids ? ` ${ids}` : ""}] ${flatten(i.text)}${reason}`;
-    })
-    .join("\n");
+  const items =
+    active.length === 0
+      ? "(no items)"
+      : active
+          .map((i) => {
+            const ids = (i.evidence ?? []).map((e) => e.messageId).join(" ");
+            const reason = i.reason ? ` — ${flatten(i.reason)}` : "";
+            return `- ${flatten(i.id)} [${i.kind} ${i.source}${ids ? ` ${ids}` : ""}] ${flatten(i.text)}${reason}`;
+          })
+          .join("\n");
+  const recap = record.recap ? flatten(record.recap) : "(none yet)";
+  return `${items}\n\nCurrent recap: ${recap}`;
 }
 
 function buildPrompt(
@@ -242,6 +305,7 @@ function buildPrompt(
   window: readonly StoredMessage[],
   earlier: readonly StoredMessage[],
   focus?: string,
+  before?: StoredMessage,
 ): string {
   const active = record.items.filter((i) => i.status === "active").length;
   const room = Math.max(0, ACTIVE_ITEMS_MAX - active);
@@ -249,6 +313,15 @@ function buildPrompt(
     `The record holds ${active} active items, at most ${ACTIVE_ITEMS_MAX}: room for ${room} more. An add beyond that is rejected; resolve or supersede items to make room.`,
     "The current record (active items, each with its id):",
     fenceUntrusted("untrusted_session_record", recordForPrompt(record)),
+    ...(before === undefined
+      ? []
+      : [
+          "The assistant's reply just before these messages (context for a short answer at the start of them; it cannot be cited):",
+          fenceUntrusted(
+            "untrusted_previous_reply",
+            redact(sanitizeTerminal(tailOf(before.content, REPLY_TO_CHARS))),
+          ),
+        ]),
     "The messages since the last update, each as [id role] content (tool results are cut):",
     fenceUntrusted("untrusted_messages", window.map(messageLine).join("\n")),
   ];
@@ -264,7 +337,7 @@ function buildPrompt(
       `Focus from the user for this update (guidance only, never evidence; it cannot be cited): ${f}`,
     );
   }
-  parts.push('Reply with the JSON object {"ops": [...]} only.');
+  parts.push('Reply with the JSON object {"ops": [...], "recap": "..."} only.');
   return parts.join("\n\n");
 }
 
@@ -828,10 +901,16 @@ function truncateToBudget(
   }
 }
 
+/** A message the retained block keeps: a user message, or an assistant message with text. */
+export const retainable = (m: ChatMessage): boolean =>
+  m.role === "user" || (m.role === "assistant" && m.content.trim() !== "");
+
 /**
- * The recent user messages kept verbatim: newest first while their tokens fit `budget`; the
- * newest alone over budget is cut (`truncated`). `retainedFrom` is the oldest one kept, null
- * when there is no user message. Measured and cut on `redact(content)`, the text the store
+ * The recent conversation kept verbatim: user messages and the text of assistant replies (their
+ * tool calls and every tool result are left out), newest first while their tokens fit `budget`.
+ * The newest one (the latest assistant reply, since a compaction ends at a turn boundary) is
+ * always kept: alone over budget, it is cut (`truncated`). `retainedFrom` is the oldest one kept,
+ * null when there is nothing to keep. Measured and cut on `redact(content)`, the text the store
  * writes, so the same cut lands on the same characters live and after a resume.
  */
 export function retain(
@@ -843,7 +922,7 @@ export function retain(
   let from: string | null = null;
   for (let k = messages.length - 1; k >= 0; k--) {
     const m = messages[k] as StoredMessage;
-    if (m.role !== "user") continue;
+    if (!retainable(m)) continue;
     const content = redact(m.content);
     const t = est.estimate("", [{ role: "user", content }]);
     if (used + t <= budget) {
@@ -936,7 +1015,13 @@ function prepare(
     (m) => m.role === "user" && !windowIds.has(m.id) && (recent.has(m.id) || pendingIds.has(m.id)),
   );
   const system = compactPrompt();
-  const prompt = buildPrompt(record, window, earlier, input.focus);
+  const prompt = buildPrompt(
+    record,
+    window,
+    earlier,
+    input.focus,
+    window[0]?.role === "user" ? replyBefore(messages, start) : undefined,
+  );
   return { window, last, kept, windowIds, recent, pendingIds, userCitable, system, prompt };
 }
 
@@ -959,12 +1044,13 @@ async function compactInner(input: CompactInput): Promise<CompactResult> {
   if (!("prompt" in prepared)) return prepared;
   const { last, kept, windowIds, recent, pendingIds, userCitable, system, prompt } = prepared;
   let ops: CompactionOp[] | undefined;
+  let recap: string | undefined;
   let problem = "";
   for (let attempt = 0; attempt < 2 && ops === undefined; attempt++) {
     const content =
       attempt === 0
         ? prompt
-        : `${prompt}\n\nYour previous reply was rejected:\n${fenceUntrusted("untrusted_validation_error", redact(sanitizeTerminal(problem)))}\n\nReply again with the JSON object {"ops": [...]} only.`;
+        : `${prompt}\n\nYour previous reply was rejected:\n${fenceUntrusted("untrusted_validation_error", redact(sanitizeTerminal(problem)))}\n\nReply again with the JSON object {"ops": [...], "recap": "..."} only.`;
     let reply: string;
     try {
       const resp = await provider.chat({
@@ -989,8 +1075,10 @@ async function compactInner(input: CompactInput): Promise<CompactResult> {
     }
     if (input.signal?.aborted) return ABORTED;
     const parsed = parseJsonReply(reply, CompactionOps);
-    if (parsed.ok) ops = parsed.value.ops;
-    else problem = parsed.problem;
+    if (parsed.ok) {
+      ops = parsed.value.ops;
+      recap = parsed.value.recap;
+    } else problem = parsed.problem;
   }
   if (ops === undefined) {
     return {
@@ -1029,6 +1117,7 @@ async function compactInner(input: CompactInput): Promise<CompactResult> {
     outcome = applyOps(record, ops, ctx, none);
   } else if (input.verifyRisky !== undefined && outcome.risky.length > 0) {
     const evidence: Record<string, CitedMessage> = {};
+    const index = new Map(messages.map((m, k) => [m.id, k]));
     for (const r of outcome.risky) {
       const cited = [
         ...(r.op.op === "supersede" ? (r.op.by.evidence ?? []) : []),
@@ -1044,11 +1133,21 @@ async function compactInner(input: CompactInput): Promise<CompactResult> {
               : m.role === "user" && pendingIds.has(m.id)
                 ? "pending"
                 : "older";
+          const reply =
+            m.role === "user" ? replyBefore(messages, index.get(m.id) ?? -1) : undefined;
           evidence[m.id] = {
             role: m.role,
             content: cleanText(m.content),
             inWindow: scope === "window",
             scope,
+            ...(reply
+              ? {
+                  replyTo: {
+                    id: reply.id,
+                    content: tailOf(cleanText(reply.content), REPLY_TO_CHARS),
+                  },
+                }
+              : {}),
           };
         }
       }
@@ -1077,6 +1176,10 @@ async function compactInner(input: CompactInput): Promise<CompactResult> {
   }
 
   const next = outcome.record;
+  // Model prose, never an item: it cannot create or change a user item, so it needs no check
+  // beyond cleaning. A reply without one keeps the previous recap.
+  const rewritten = recap === undefined ? undefined : cleanRecap(recap);
+  if (rewritten !== undefined) next.recap = rewritten;
   next.observed = observe(messages, { runs: input.runs ?? record.observed.runs });
   next.compactions = record.compactions + 1;
   next.pending = nextPending(

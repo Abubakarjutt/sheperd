@@ -23,7 +23,7 @@ import {
   type Provider,
   text,
 } from "@rewire/providers";
-import { sandboxAvailable } from "@rewire/sandbox";
+import { assertCleanRepo, sandboxAvailable } from "@rewire/sandbox";
 import {
   createSkillSet,
   discoverSkills,
@@ -31,7 +31,13 @@ import {
   makeWritable,
   type SkillSet,
 } from "@rewire/skills";
-import { WEB_NOTICE, type WebAccess } from "@rewire/tools";
+import {
+  CODE_NOTICE,
+  CODE_TOOL_NAMES,
+  sharedCodeIndex,
+  WEB_NOTICE,
+  type WebAccess,
+} from "@rewire/tools";
 import { afterAll, describe, expect, test } from "vitest";
 import {
   type ChatEvent,
@@ -113,6 +119,7 @@ async function setup(
     resume?: boolean;
     policy?: Policy;
     web?: WebAccess;
+    codeIndex?: false;
   } = {},
 ) {
   const repo = o.repo ?? makeRepo();
@@ -128,6 +135,7 @@ async function setup(
     store,
     emit: (e: ChatEvent) => events.push(e),
     ...(o.web ? { web: o.web } : {}),
+    ...(o.codeIndex === false ? { codeIndex: false as const } : {}),
     ...(o.sessionId !== undefined ? { sessionId: o.sessionId } : {}),
     ...(o.maxTurns !== undefined ? { maxTurns: o.maxTurns } : {}),
   };
@@ -289,7 +297,20 @@ describe.skipIf(!sandboxAvailable())("ChatSession", () => {
     const { session } = await setup(p);
     await session.send("hello");
     const names = (p.requests[0]?.tools ?? []).map((t) => t.name).sort();
-    expect(names).toEqual(["bash", "find", "grep", "propose_run", "read", "recall", "skill"]);
+    expect(names).toEqual([
+      "bash",
+      "code_map",
+      "code_search",
+      "find",
+      "grep",
+      "outline",
+      "propose_run",
+      "read",
+      "recall",
+      "references",
+      "skill",
+      "symbol",
+    ]);
   });
 
   test("the system prompt carries the skills index and the skill tool loads a skill", async () => {
@@ -960,17 +981,20 @@ describe.skipIf(!sandboxAvailable())("ChatSession web access", () => {
     expect(turn.text).toBe("found it");
     expect(queries).toEqual(["vitest toBe"]);
     const names = (p.requests[0]?.tools ?? []).map((t) => t.name).sort();
-    expect(names).toEqual([
-      "bash",
-      "find",
-      "grep",
-      "propose_run",
-      "read",
-      "recall",
-      "skill",
-      "web_fetch",
-      "web_search",
-    ]);
+    expect(names).toEqual(
+      [
+        "bash",
+        "find",
+        "grep",
+        "propose_run",
+        "read",
+        "recall",
+        "skill",
+        "web_fetch",
+        "web_search",
+        ...CODE_TOOL_NAMES,
+      ].sort(),
+    );
     expect(p.requests[0]?.system).toContain(WEB_NOTICE);
     const result = p.requests[1]?.messages.find((m) => m.role === "tool")?.content ?? "";
     expect(result).toMatch(/<untrusted_web id="[0-9a-f-]{36}">/);
@@ -1077,5 +1101,134 @@ describe.skipIf(!sandboxAvailable())("ChatSession web access", () => {
     expect(events).toContainEqual(
       expect.objectContaining({ type: "web_request", tool: "web_fetch", ok: true }),
     );
+  });
+});
+
+/** A TypeScript module of `n` documented functions, 11 lines each. */
+function bigModule(n: number): string {
+  const out: string[] = [];
+  for (let i = 0; i < n; i++) {
+    out.push(`/** Scales the input by ${i}. */`, `export function scale${i}(x: number): number {`);
+    for (let k = 0; k < 7; k++) out.push(`  const t${k} = x * ${k} + ${i};`);
+    out.push(`  return x * ${i};`, "}");
+  }
+  return `${out.join("\n")}\n`;
+}
+
+describe.skipIf(!sandboxAvailable())("ChatSession code navigation", () => {
+  test("a question about a large file is answered via outline + symbol, without a full read, and the context stays small (faux e2e)", async () => {
+    const repo = makeRepo();
+    const big = bigModule(120); // 1,320 lines, ~45 KB
+    writeFileSync(join(repo, "src", "scale.ts"), big);
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "big");
+    const p = new FauxProvider([
+      call("outline", { path: "src/scale.ts" }),
+      call("symbol", { name: "scale77", path: "src/scale.ts" }),
+      text("scale77 multiplies its input by 77 (src/scale.ts lines 849-858)."),
+    ]);
+    const { session, events } = await setup(p, { repo });
+    const turn = await session.send("what does scale77 in src/scale.ts do?");
+    expect(turn.text).toContain("multiplies its input by 77");
+    const calls = events.filter((e) => e.type === "tool_call");
+    expect(calls.map((e) => (e.type === "tool_call" ? e.tool : ""))).toEqual(["outline", "symbol"]);
+    expect(calls.map((e) => (e.type === "tool_call" ? e.summary : ""))).toEqual([
+      "outline src/scale.ts",
+      "symbol scale77 in src/scale.ts",
+    ]);
+    expect(calls.every((e) => e.type === "tool_call" && !e.isError)).toBe(true);
+    const last = p.requests[p.requests.length - 1];
+    const tool = (last?.messages ?? []).filter((m) => m.role === "tool").map((m) => m.content);
+    expect(tool[0]).toContain(
+      "[849-858] export function scale77(x: number): number {  // Scales the input by 77.",
+    );
+    expect(tool[1]).toContain("function scale77 in src/scale.ts, lines 849-858");
+    expect(tool[1]).toContain("  return x * 77;\n}");
+    // Never the whole file: nothing past the asked-for span is in the context.
+    const context = (last?.messages ?? []).map((m) => m.content).join("\n");
+    expect(context).not.toContain("return x * 119;");
+    expect(context.length).toBeLessThan(big.length / 3);
+    const saved = events.filter((e) => e.type === "tokens_saved");
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatchObject({ type: "tokens_saved", calls: 2 });
+    expect((saved[0] as { tokens: number }).tokens).toBeGreaterThan(big.length / 4);
+  });
+
+  test("an unqualified read of the large file is outline-first; offset/limit reads exactly", async () => {
+    const repo = makeRepo();
+    writeFileSync(join(repo, "src", "scale.ts"), bigModule(40));
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "big");
+    const p = new FauxProvider([
+      call("read", { path: "src/scale.ts" }),
+      call("read", { path: "src/scale.ts", offset: 430, limit: 11 }),
+      text("done"),
+    ]);
+    const { session } = await setup(p, { repo });
+    await session.send("read it");
+    const tool = (p.requests[2]?.messages ?? []).filter((m) => m.role === "tool");
+    expect(tool[0]?.content).toMatch(/^\[outline-first read: src\/scale\.ts has 440 lines/);
+    expect(tool[1]?.content).toBe(bigModule(40).split("\n").slice(429, 440).join("\n"));
+  });
+
+  test("a chat that used the code tools leaves the repo clean for a run, even when .rewire/ is not ignored (C1)", async () => {
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), "rewire-chat-noignore-")));
+    dirs.push(repo);
+    mkdirSync(join(repo, "src"));
+    writeFileSync(join(repo, "src", "scale.ts"), bigModule(40));
+    git(repo, "init", "-q", "-b", "main");
+    git(repo, "config", "user.email", "t@example.com");
+    git(repo, "config", "user.name", "t");
+    git(repo, "config", "commit.gpgsign", "false");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "base");
+    await assertCleanRepo(repo);
+    const p = new FauxProvider([call("outline", { path: "src/scale.ts" }), text("ok")]);
+    const { session } = await setup(p, { repo });
+    await session.send("outline it");
+    await sharedCodeIndex(repo, DEFAULT_POLICY).close();
+    // non-vacuous: the index store is in the repo, untracked and not ignored
+    expect(existsSync(join(repo, ".rewire", "index"))).toBe(true);
+    expect(git(repo, "status", "--porcelain")).toContain(".rewire/");
+    await expect(assertCleanRepo(repo)).resolves.toMatchObject({ branch: "main" });
+    // the index never indexes its own store
+    const files = sharedCodeIndex(repo, DEFAULT_POLICY)
+      .files()
+      .map((f) => f.path);
+    expect(files).toEqual(["src/scale.ts"]);
+  });
+
+  test("the prompt mentions the code tools only when they are present", async () => {
+    const p = new FauxProvider([text("hi")]);
+    const { session } = await setup(p);
+    await session.send("hello");
+    expect(p.requests[0]?.system).toContain(CODE_NOTICE);
+    const q = new FauxProvider([text("hi")]);
+    const off = await setup(q, { codeIndex: false });
+    await off.session.send("hello");
+    expect(q.requests[0]?.system).not.toContain(CODE_NOTICE);
+    expect(q.requests[0]?.system).not.toContain("outline");
+    const names = (q.requests[0]?.tools ?? []).map((t) => t.name);
+    for (const n of CODE_TOOL_NAMES) expect(names).not.toContain(n);
+    expect(q.requests[0]?.tools?.find((t) => t.name === "read")?.description).not.toMatch(
+      /outline/,
+    );
+  });
+
+  test("in a folder that is not a git repository the code tools answer with a clear result and the turn goes on", async () => {
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), "rewire-chat-nogit-")));
+    dirs.push(repo);
+    writeFileSync(join(repo, "a.ts"), "export const a = 1;\n");
+    const p = new FauxProvider([
+      call("outline", { path: "a.ts" }),
+      call("read", { path: "a.ts" }),
+      text("ok"),
+    ]);
+    const { session, events } = await setup(p, { repo });
+    expect((await session.send("look")).text).toBe("ok");
+    const tool = (p.requests[2]?.messages ?? []).filter((m) => m.role === "tool");
+    expect(tool[0]?.content).toMatch(/code index unavailable: this folder is not a git repository/);
+    expect(tool[1]?.content).toBe("export const a = 1;");
+    expect(events.filter((e) => e.type === "tokens_saved")).toEqual([]);
   });
 });

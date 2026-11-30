@@ -18,6 +18,7 @@
   "dependencies": {
     "@rewire/core": "workspace:*",
     "@rewire/gates": "workspace:*",
+    "@rewire/index": "workspace:*",
     "@rewire/pipeline": "workspace:*",
     "@rewire/policy": "workspace:*",
     "@rewire/providers": "workspace:*",

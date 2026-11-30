@@ -258,13 +258,17 @@ pipeline never compact.
 After a compaction the model sees, in order:
 
 1. the session record: a structured list of goals, constraints, decisions, open questions,
-   preferences, next steps and notes, each with the messages that back it;
-2. your recent messages, kept verbatim (up to `recent_user_tokens`, and at most a quarter of the
-   limit; fewer, or none, when the context must shrink to fit, and the newest one cut in the
-   middle when it alone is over that budget);
+   preferences, next steps and notes, each with the messages that back it, then a recap: the
+   compactor's own prose summary (at most 400 words) of the work so far, its findings, the
+   options it offered and what it recommended, the current state and the next step;
+2. the most recent part of the conversation, verbatim: your messages and the assistant's
+   replies, as real messages in order (up to `recent_user_tokens`, and at most a quarter of the
+   limit). The assistant's tool calls and the tool output are left out. The latest reply is
+   always kept, cut in the middle when it alone is over that budget, so a short answer such as
+   `a` or `yes` still has the question it answers;
 3. every turn after that point.
 
-The older assistant turns and tool output are not kept in the context. The full conversation
+Older turns and all compacted tool output are not kept in the context. The full conversation
 stays on disk, and the chat can search it with `recall`.
 
 It is a record and not a summary, so nothing is lost without a trace:
@@ -285,10 +289,19 @@ It is a record and not a summary, so nothing is lost without a trace:
   decision that rests on tool output with no message of yours behind it. Without that check they are not applied. If the
   check is unavailable, the whole compaction fails.
 - Skill text and `recall` results are never evidence for an edit.
+- A short answer is read against the reply it answers. When you answer an open question with
+  `a`, `yes` or `2`, the compactor resolves the question into a decision citing your message,
+  and the checking model is shown the end of the assistant reply before it, so it can see which
+  option you picked. That reply never speaks for you: it only shows what your answer refers to.
+- The recap is the compactor's prose and is rendered as `Recap (model-written, not from the
+  user)`. It is not checked sentence by sentence, it can never create or change one of your
+  rules, and it is the first thing after notes to be dropped when the record must be shorter.
 - Items are never deleted. Resolved and superseded items move to an archive.
 - If a compaction fails for any reason, the previous record and the full context are kept, and
   the chat carries on. (When a long window is compacted in parts, the parts already applied
-  stay.)
+  stay.) The failure is written to the session file as a `compaction_failed` line (its code, a
+  short reason and the sizes, never message text), and `/context` shows the latest one, also
+  after a resume.
 
 The facts about files and commands (what was read, which commands ran and their exit codes,
 which tool calls failed) are computed by code from the stored messages. The model does not
@@ -319,7 +332,9 @@ Other candidates:
 
 - **Window share.** `0.85·W`, rounded down to the thousand.
 - **Latency.** Once rewire has timed the model reading prompts (2 samples), that rate times
-  `latency_budget_s`. A slow local model compacts sooner. A sample counts only the tokens the
+  `latency_budget_s` (300 s by default), but never less than half the formula (or calibrated)
+  value. A slow local model compacts sooner, but not every few thousand tokens: with a prefix
+  cache a turn reads only what is new, so the full-context reading time is a pessimistic guide. A sample counts only the tokens the
   server had to read: when a request starts with the whole previous one, a server with a prefix
   cache (Ollama) reads only what was added, so rewire divides only that by the time to the first
   streamed chunk (reasoning included). A read of under 1,000 new tokens is not a sample.
@@ -333,9 +348,16 @@ this; it is at least 4,096 and is not capped. The window is asked of the provide
 loaded context, or a built-in table for Anthropic and OpenAI).
 
 Compaction aims to leave the context at no more than half the limit, with room for the message
-being sent, keeping fewer recent messages and then a shorter record until it fits. Your own rules are
-never dropped from the record, so when they alone are too big the compaction still applies, and
-automatic compaction is held back (` · held`, or ` · stuck`).
+being sent, keeping fewer recent messages (down to the latest reply alone) and then a shorter
+record (down to 1,000 tokens, never to nothing) until it fits. Your own rules are never dropped
+from the record, so when they alone are too big the compaction still applies.
+
+When a compaction fails, or applies but cannot bring the context under its target, rewire falls
+back to clearing the tool output of earlier turns from what the model sees, oldest first (the
+same fixed stub as inside a turn, below). That needs no model call and changes neither the
+record nor the stored messages. Only when even that cannot help is automatic compaction held
+back (` · held`) or, past half-way from the limit to the window, turned off for the window
+(` · stuck`). `/context` says which step is in effect.
 
 ### Inside one turn
 
@@ -363,19 +385,28 @@ one dim line per clearing, for example
 **Prefill guard (Ollama).** A local model can read slowly: at 90 tokens a second a 107K-token
 prompt takes about 20 minutes, which is past the reply timeout. Once rewire has measured the
 chat model's reading speed, it checks each call: if the estimated prompt would take more than
-80% of the reply timeout to read, it clears more, down to only the most recent result. If even
-that is too large, the request is not sent and the turn ends at once with `ollama_timeout`,
+80% of the reply timeout to read, it clears more, down to only the most recent result. This and the
+window check below may also clear earlier turns' tool output (never this turn's most recent
+result). If even that is too large, the request is not sent and the turn ends at once with
+`ollama_timeout`,
 whose message starts `not sent:` and gives the estimated tokens, the measured speed and the
 reading time against the reply timeout. Run `/compact`, ask for less at a time
 (read with offset and limit), or raise the reply timeout. The guard counts the whole prompt,
 even when part of it may be cached, because Ollama does not keep the cache of a very large
 prompt reliably.
 
+**Never past the loaded window.** A server cuts a prompt longer than the context it loaded the
+model with from the front, which drops the system prompt and the record first. So before each
+call rewire checks the estimate against 85% of the model's loaded window (re-read from Ollama
+after the first turn and after a reload). Over it, it clears tool output from earlier turns as
+well as this one, oldest first, down to 60% of the limit. If the request still does not fit
+(one message alone can be too large), it is not sent: the turn ends with `context_overflow`.
+
 ### `models.toml`
 
 ```toml
 [compaction]
-latency_budget_s = 60        # 5 to 3600; seconds to read a full context
+latency_budget_s = 300       # 5 to 3600; seconds to read a full context
 recent_user_tokens = 20000   # 1000 to 200000; your recent messages kept verbatim
 
 [compaction.models."ollama:qwen3:32b"]
@@ -386,10 +417,10 @@ All keys are optional. Unknown keys are an error (`models_file_invalid`).
 
 ### Commands and the status line
 
-| Command            | What it does                                                                                                                                            |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/compact [focus]` | Compact now. The optional focus tells the compactor what to keep. Not available during a run. Esc cancels.                                              |
-| `/context`         | Show the limit and how it was chosen, the window, the record counts, the last compaction and the record itself. Scroll with the arrow keys, Esc closes. |
+| Command            | What it does                                                                                                                                                                                                                                                                      |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/compact [focus]` | Compact now. The optional focus tells the compactor what to keep. Not available during a run. Esc cancels.                                                                                                                                                                        |
+| `/context`         | Show the limit and how it was chosen, the window, the record counts, the tokens the code tools saved this session (once they saved some), the last compaction, the recovery step in effect and the latest failure, and the record itself. Scroll with the arrow keys, Esc closes. |
 
 The status line shows `ctx 61k/74k (f)`: the context size, the limit, and why the limit is that
 value: `f` formula, `l` latency, `c` calibrated, `w` window share, `o` override. The size is dim,
@@ -615,6 +646,123 @@ The SearXNG URL is yours, so it is not checked against these rules; it can be on
   redaction only, so a key written with a prefix (`x<key>`) can appear there.
 - A cancelled chat turn's web calls are still reported, because their requests went out.
 
+## Code navigation
+
+Agents can find their way around a repository by its structure instead of reading whole files.
+rewire has a built-in code index, with no model and no network involved. It is parsed with
+Tree-sitter and refreshed before every query.
+
+### The tools
+
+| tool          | what it returns                                                                                                                                                                                                                                          |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `code_map`    | A short map of the repository: directories with file counts and languages, entry points (package `bin`/`main`/`exports`, `index.*`), and the most-referenced files and symbols. It is about 1,500 tokens by default (`budget_tokens` from 200 to 6,000). |
+| `outline`     | Every definition in one file: kind, name, signature line, line range and first doc-comment line, nested. At most 400 entries, and it says when it cut some.                                                                                              |
+| `symbol`      | One definition's exact source (`name` or `Parent.name`). Other matches are listed best first: the asking file, then files it imports, then by references. A span over 200 lines comes back as its outline plus the `read` offset and limit to use.       |
+| `references`  | Callers (the default) or callees of a function, grouped by the enclosing definition with `path:line`. At most 50 sites, with totals. Matching is **by name**, and the result says so.                                                                    |
+| `code_search` | A ranked search over symbol names (exact, then prefix, then fuzzy), file paths and doc comments. It falls back to a sandboxed ripgrep text search, grouped by enclosing definition, when no name matches. At most 30 results.                            |
+
+**Who gets them:** the chat, the spec stage and the implementer get all five. The test-writer
+gets only `code_map` and `outline`, which show declarations and never bodies, in keeping with its
+rule not to read implementation bodies. Reviewers, the verifier and compaction never get any of
+them. The tools are read-only. A failure (not a git repository, the sandbox binary missing or too
+old) is a tool result that says to use `read`, `grep` and `find` instead, and those keep working.
+
+**Outline-first `read`:** a `read` with no `offset` or `limit`, of a file over 300 lines in a
+known language, returns:
+
+1. a one-line notice;
+2. the outline;
+3. lines 1 to 60;
+4. how to get the rest (`read` with an offset and limit, or `symbol`).
+
+The outline is used only when the index record's sha256 matches the text the sandbox returned.
+Otherwise the file is read as before. An explicit `offset` or `limit` always reads exactly
+those lines. Files of 300 lines or fewer, and files in other languages, read as before.
+
+**Tokens saved:** each answer estimates what a full `read` of the files it answered from would
+have cost, minus its own size, and never goes below 0. `code_map` claims nothing, because a map
+replaces no particular read. The estimate is the chat's token estimator, or characters / 4 in a
+run.
+
+- **In the chat:** the TUI shows a dim `⎿ ≈12.3k tokens saved by code navigation (2 calls)` line
+  after a turn that saved some, and `/context` lists the session's total.
+- **In a run:** a run that used the tools logs one `tokens_saved` event per run in `events.jsonl`,
+  with a split by stage.
+
+The tool calls show as `● Map`, `● Outline(src/x.ts)`, `● Symbol(name in src/x.ts)`,
+`● References(name callers)` and `● Search("query")`, with the usual `⎿` preview.
+
+### What is indexed, and what never is
+
+The file list is `git ls-files --cached --others --exclude-standard`, so `.gitignore` is respected.
+git runs with the same hardening as the orchestrator: no hooks, no fsmonitor, no untracked cache,
+and no system or global config. These are then dropped:
+
+- **Sandbox-denied files.** Everything the `rewire-sandbox` binary would refuse to `read`. That
+  covers the policy's credential globs, `~/.ssh` and the like, and the repo's `.env` rules. The
+  binary decides, in one `check-paths` call per refresh. No glob is matched in TypeScript.
+- **Symlinks.** Any path with a symlinked component, and symlinks themselves.
+- **rewire's own state and git's.** `.rewire/` and `.git/`.
+- **Big, binary or slow files.** Files over 1 MiB, binary files (a NUL in the first 8,000 bytes),
+  and files whose parse takes over 2 s.
+
+A file the agent cannot `read` never appears in the map, an outline, a symbol, references or
+search results. Names, signatures, doc comments and spans come from repository files. They are
+stripped of terminal control sequences, redacted, capped at 48 KiB per result, and described to
+the model as data, never instructions.
+
+**Languages (v1):** TypeScript, TSX, JavaScript (including JSX), Python, Go, Rust and Java. A file
+in another language is listed in the map and has no outline, and `read` reads it as before. The
+grammars and the Tree-sitter runtime are pinned `.wasm` files shipped with rewire, with
+`SHA256SUMS` and their MIT licences in `packages/index/grammars/`. They are checked by sha256
+before they are loaded, and a mismatch is refused with `binary_missing`.
+
+### Freshness and storage
+
+Before every query, the index re-checks the file list:
+
+- **Changed files.** A file whose mtime or size changed is re-hashed. It is re-parsed only if its
+  content is new: records are keyed by content hash, so an unchanged or renamed file never
+  re-parses.
+- **Deleted files** are dropped.
+- **Same-session edits.** An edit, a new file or a deletion by the implementer is visible to its
+  very next query.
+- **The first build** answers after at most 20 s with what it has indexed, says it is partial,
+  and goes on in the background. A repository the size of rewire itself (about 650 files) builds
+  in under a second.
+
+**Where it lives:**
+
+- **Chat sessions** keep the index in the repo's `.rewire/index/`. It is a run artifact like
+  `.rewire/runs/`, so it never makes a run's tree dirty.
+- **A run** indexes its own worktree in a temporary store outside the worktree, removed when the
+  run ends.
+
+```sh
+rewire index [--repo <path>] [--rebuild]
+```
+
+`rewire index` builds or refreshes the repo's index now. It prints the number of files, a
+count per language, the definitions, the time taken and how many files it parsed, and the store
+size. It prints counts only, never a path or a line of any file. `--rebuild` clears
+`.rewire/index` first, and refuses a `.rewire` or `.rewire/index` that is a symlink. Ctrl-C stops
+the build with exit 130, and nothing is saved.
+
+### Limits
+
+- `references` is name-based. `this.run()` and `obj.run()` match any `run`. Imports are used to
+  prefer one same-named definition over another, and aliased imports (`{ a as b }`) are not
+  followed. Each site says how it was tied to the definition (`via same file`, `import` or
+  `name`).
+- Only the v1 languages above have outlines.
+- A hard link inside the repository is judged by its own path, as `read` judges it.
+- A very large repository is refused rather than half-indexed: a file listing that takes over
+  30 s, or `check-paths` output over 16 MiB, makes the tools report the index unavailable. `read`,
+  `grep` and `find` still work.
+- Plain `read` output is passed to the model raw, as before this feature. Only the code tools'
+  results and the outline part of an outline-first read are cleaned.
+
 ## How a run works
 
 <p align="center">
@@ -665,6 +813,7 @@ rewire                                     # interactive session (on a TTY)
 rewire chat [--repo <path>] [--models <file>]
 rewire run "add a --json flag to the export command" [--repo <path>] [--models <file>] [--headless] [--no-web]
 rewire run --task-file task.md [--repo <path>] [--models <file>] [--headless] [--no-web]
+rewire index [--repo <path>] [--rebuild]   # build or refresh the code index (see "Code navigation")
 ```
 
 `--repo` defaults to the current directory, which must be the root of a clean git repository
@@ -689,26 +838,27 @@ interactive session); `rewire --help` prints it and exits 0.
 
 Errors carry a stable code. The ones added with interactive mode and skills:
 
-| code                              | meaning                                                                             |
-| --------------------------------- | ----------------------------------------------------------------------------------- |
-| `tui_requires_tty`                | `rewire chat` needs a terminal. Exit 1.                                             |
-| `tui_render_failed`               | The terminal UI failed to render.                                                   |
-| `skill_invalid`                   | A skill is malformed or over a limit (name, description, size, symlink).            |
-| `trust_store_unreadable`          | `trusted-skills.json` is unreadable: repo skills are not loaded; the session opens. |
-| `trust_store_locked`              | Another rewire process holds the trust store lock.                                  |
-| `session_corrupt`                 | A stored session file is damaged.                                                   |
-| `session_locked`                  | Another rewire process is writing this session; retry shortly.                      |
-| `session_not_found`               | `/resume` named a session that is not stored.                                       |
-| `session_disposed`                | The session was closed and can't take more turns.                                   |
-| `session_store_unsafe`            | `.rewire/sessions/` is not a plain directory owned by you (for example a symlink).  |
-| `run_in_progress`                 | A gated run is already active; only one runs at a time.                             |
-| `stopped_by_user`                 | You chose stop at a checkpoint. The run escalates (exit 2).                         |
-| `aborted`                         | You pressed Esc or Ctrl-C during a chat turn; the turn is not stored.               |
-| `provider_stream_callback_failed` | A streaming reply's display callback threw; the chat call fails.                    |
-| `compaction_invalid`              | A compaction's output or an edit to the record was invalid; the context is kept.    |
-| `compaction_rejected`             | A compaction broke a rule or its independent check was unavailable; context kept.   |
-| `calibration_failed`              | `rewire calibrate` could not finish (bad model, paid gate, truncation, errors).     |
-| `context_window_unknown`          | The model ref has no known provider, so no context window can be found.             |
+| code                              | meaning                                                                                             |
+| --------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `tui_requires_tty`                | `rewire chat` needs a terminal. Exit 1.                                                             |
+| `tui_render_failed`               | The terminal UI failed to render.                                                                   |
+| `skill_invalid`                   | A skill is malformed or over a limit (name, description, size, symlink).                            |
+| `trust_store_unreadable`          | `trusted-skills.json` is unreadable: repo skills are not loaded; the session opens.                 |
+| `trust_store_locked`              | Another rewire process holds the trust store lock.                                                  |
+| `session_corrupt`                 | A stored session file is damaged.                                                                   |
+| `session_locked`                  | Another rewire process is writing this session; retry shortly.                                      |
+| `session_not_found`               | `/resume` named a session that is not stored.                                                       |
+| `session_disposed`                | The session was closed and can't take more turns.                                                   |
+| `session_store_unsafe`            | `.rewire/sessions/` is not a plain directory owned by you (for example a symlink).                  |
+| `run_in_progress`                 | A gated run is already active; only one runs at a time.                                             |
+| `stopped_by_user`                 | You chose stop at a checkpoint. The run escalates (exit 2).                                         |
+| `aborted`                         | You pressed Esc or Ctrl-C during a chat turn; the turn is not stored.                               |
+| `provider_stream_callback_failed` | A streaming reply's display callback threw; the chat call fails.                                    |
+| `compaction_invalid`              | A compaction's output or an edit to the record was invalid; the context is kept.                    |
+| `compaction_rejected`             | A compaction broke a rule or its independent check was unavailable; context kept.                   |
+| `calibration_failed`              | `rewire calibrate` could not finish (bad model, paid gate, truncation, errors).                     |
+| `context_window_unknown`          | The model ref has no known provider, so no context window can be found.                             |
+| `context_overflow`                | A chat request would not fit the model's loaded window even with old tool output cleared; not sent. |
 
 ### Run directory
 
@@ -722,7 +872,7 @@ Every run writes into the target repo:
   report.md      the evidence report, including the known limitations below
 ```
 
-Add `.rewire/runs/`, `.rewire/worktrees/`, `.rewire/cache/` and `.rewire/sessions/` to the repo's
+Add `.rewire/runs/`, `.rewire/worktrees/`, `.rewire/cache/`, `.rewire/sessions/` and `.rewire/index/` to the repo's
 ignore file (not
 all of `.rewire/`: `.rewire/policy.toml` is the repo policy and belongs in version control). The
 result of a verified run lives on the branch `rewire/<runId>`.
@@ -754,6 +904,17 @@ and `deny_domains` counts, or `off` and why. It is a `✓`, or a `!` note when t
 backend, when the policy refuses the search service's host, or when web is off; none of these
 makes doctor exit 1. An invalid policy file, or a `--repo` that is not a directory, is a
 `✗ policy` line and exit 1, because a run would fail on it too.
+
+An `index` line covers the code index (see "Code navigation"). It checks three things:
+
+- **Grammars.** Every grammar and the Tree-sitter runtime match their pinned sha256 and load.
+- **check-paths.** The sandbox binary doctor located has `check-paths`, which decides what the
+  index may read.
+- **Store.** The size and age of the repository's `.rewire/index` store, or that there is none
+  yet.
+
+It never prints file contents. A tampered grammar, or a sandbox binary older than this rewire
+(one without `check-paths`), is `✗ index` with a hint to reinstall or rebuild, and doctor exits 1.
 
 ## Choosing models
 

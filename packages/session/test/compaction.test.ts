@@ -31,17 +31,19 @@ import {
   makeWritable,
   type SkillSet,
 } from "@rewire/skills";
-import { WEB_NOTICE, type WebAccess } from "@rewire/tools";
+import { CODE_NOTICE, CODE_TOOL_NAMES, WEB_NOTICE, type WebAccess } from "@rewire/tools";
 import { afterAll, describe, expect, test } from "vitest";
 import {
   ARCHIVE_MAX,
   type ChatEvent,
   ChatSession,
+  type CitedMessage,
   type CompactionDeps,
   compactionDeps,
   createRiskyVerifier,
   emptyRecord,
   PrefillMeter,
+  RECENT_NOTE,
   RECENT_TITLE,
   RECORD_PREFACE,
   type RecordItem,
@@ -190,6 +192,7 @@ async function setup(
     web?: WebAccess;
     prefillMeter?: PrefillMeter;
     replyTimeoutMs?: number;
+    codeIndex?: false;
   } = {},
 ) {
   const repo = o.repo ?? makeRepo();
@@ -207,6 +210,7 @@ async function setup(
     ...(o.web ? { web: o.web } : {}),
     ...(o.prefillMeter ? { prefillMeter: o.prefillMeter } : {}),
     ...(o.replyTimeoutMs !== undefined ? { replyTimeoutMs: o.replyTimeoutMs } : {}),
+    ...(o.codeIndex === false ? { codeIndex: false as const } : {}),
   };
   const session =
     o.sessionId !== undefined
@@ -281,22 +285,24 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
     expect(done.after).toBeLessThan(done.before);
     expect(done.after).toBeLessThanOrEqual(6000);
     expect(done.overBudget).toBeUndefined();
-    // The compaction ran before the turn: the turn's request starts with the record, then (when
-    // any were kept) the recent user messages, then the new message. No compacted assistant turn.
+    // The compaction ran before the turn: the turn's request starts with the record, then the
+    // recent conversation as real messages, then the new message.
     const req = p.chats[2] as ChatRequest;
     expect(req.messages[0]?.role).toBe("user");
     expect(
       req.messages[0]?.content.startsWith(`${RECORD_PREFACE}\n\n<untrusted_session_record id=`),
     ).toBe(true);
     expect(req.messages[0]?.content).toContain("keep the public API stable");
-    expect(req.messages.every((m) => m.role === "user")).toBe(true);
+    expect(req.messages[0]?.content.endsWith(RECENT_NOTE)).toBe(true);
     expect(req.messages.at(-1)?.content).toBe("next");
-    // Exactly: the record, the recent block (only m2, the newest, cut to the retained budget:
-    // a quarter of the limit), then the new message.
-    expect(req.messages).toHaveLength(3);
-    expect(req.messages[1]?.content.startsWith(`${RECENT_TITLE}\n\n[m2] aaa`)).toBe(true);
-    expect(req.messages[1]?.content).toContain("characters omitted by compaction");
-    expect(req.messages[1]?.content).not.toContain("[m0]");
+    // Exactly: the record, the latest reply (m3; m2 is over what the retained budget, a quarter
+    // of the limit, has left), then the new message. No tool call survives.
+    expect(req.messages.map((m) => [m.role, m.content.slice(0, 12)])).toEqual([
+      ["user", RECORD_PREFACE.slice(0, 12)],
+      ["assistant", "ok"],
+      ["user", "next"],
+    ]);
+    expect(req.messages.some((m) => (m.toolCalls ?? []).length > 0)).toBe(false);
     // The stored history keeps everything; the file has the compaction line.
     expect(session.history()).toHaveLength(6);
     const loaded = await store.loadSession(session.id() as string);
@@ -394,8 +400,12 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
     const ctx = session.context();
     const tail = session.history().slice(Number(since.slice(1)));
     expect(ctx.slice(ctx.length - tail.length)).toEqual(tail);
-    expect(ctx.slice(0, ctx.length - tail.length).every((m) => m.role === "user")).toBe(true);
-    expect(ctx[1]?.content.startsWith(RECENT_TITLE)).toBe(true);
+    const head = ctx.slice(0, ctx.length - tail.length);
+    expect(head[0]?.content.startsWith(RECORD_PREFACE)).toBe(true);
+    // After the record: the part's recent conversation, as plain user and assistant messages.
+    expect(head.length).toBeGreaterThan(1);
+    expect(head.every((m) => m.role !== "tool" && (m.toolCalls ?? []).length === 0)).toBe(true);
+    expect(head.at(-1)?.role).toBe("assistant");
     // The session is usable, and the next compaction starts at the stored window end.
     await session.send("more");
     expect(p.chats.at(-1)?.messages[0]?.content.startsWith(RECORD_PREFACE)).toBe(true);
@@ -460,18 +470,19 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
   });
 
   test("a cut retained message holding secrets is byte-identical after resume (final review M2)", async () => {
-    const p = model({ chat: [text("a1")], compact: [ops()] });
+    // Each key is 67 characters live and "[redacted]" (10) in the file: the cut must be measured
+    // on the stored text, or the same head and tail land elsewhere on resume. The latest reply
+    // is always kept, so it is the one cut.
+    const keys = `key sk-ant-${"A".repeat(60)} `.repeat(30);
+    const p = model({ chat: [text(`${keys}${"p ".repeat(3000)}THE END`)], compact: [ops()] });
     const { deps: d } = deps({ recentUserTokens: 300 });
     const { session, repo } = await setup(p, d);
-    // Each key is 67 characters live and "[redacted]" (10) in the file: the cut must be measured
-    // on the stored text, or the same head and tail land elsewhere on resume.
-    const keys = `key sk-ant-${"A".repeat(60)} `.repeat(30);
-    await session.send(`${keys}${"p ".repeat(3000)}THE END`);
+    await session.send("show me the keys");
     const out = await session.compact();
     if (!out.ok) throw new Error(out.reason);
     const ctx = session.context();
+    expect(ctx.map((m) => m.role)).toEqual(["user", "assistant"]);
     const recent = ctx[1]?.content ?? "";
-    expect(recent.startsWith(RECENT_TITLE)).toBe(true);
     expect(recent).toContain("characters omitted by compaction");
     expect(recent).toContain("THE END");
     expect(recent).not.toContain("sk-ant-");
@@ -601,6 +612,33 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
       expect(r.tools ?? []).toEqual([]);
       expect(r.system).not.toContain(WEB_NOTICE);
       expect(r.system).not.toContain("untrusted_web");
+    }
+  });
+
+  test("the compaction and its verifier never get the code tools or the code notice", async () => {
+    const p = model({
+      chat: [text("ok")],
+      compact: [ops(userAdd("constraint", "ship on fridays only", "m0", "ship on fridays only"))],
+    });
+    const verifierModel = new FauxProvider([
+      {
+        text: JSON.stringify({ decisions: [{ index: 0, verdict: "reject", reason: "no" }] }),
+      },
+    ]);
+    const { deps: d } = deps({
+      verifier: createRiskyVerifier({ provider: verifierModel, model: "v" }),
+    });
+    const { session } = await setup(p, d);
+    await session.send("ship on fridays only");
+    // non-vacuous: the chat itself has them
+    const chatTools = (p.chats[0]?.tools ?? []).map((t) => t.name);
+    for (const n of CODE_TOOL_NAMES) expect(chatTools).toContain(n);
+    expect(p.chats[0]?.system).toContain(CODE_NOTICE);
+    expect(await session.compact()).toMatchObject({ ok: true, rejected: 1 });
+    expect(verifierModel.requests.length).toBe(1);
+    for (const r of [...p.compactions, ...verifierModel.requests]) {
+      expect(r.tools ?? []).toEqual([]);
+      expect(r.system).not.toContain(CODE_NOTICE);
     }
   });
 
@@ -816,7 +854,7 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
       compact: Array.from({ length: 10 }, () => ops()),
     });
     const { deps: d } = deps(); // default [compaction], window 32768: limit 27000 (formula)
-    const { session, events } = await setup(p, d);
+    const { session, events, store } = await setup(p, d);
     expect((await session.contextStatus())?.limit).toMatchObject({
       limit: 27_000,
       reason: "formula",
@@ -836,11 +874,16 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
       expect(d.estimator.estimate(r.system, r.messages, r.tools)).toBeLessThan(27_000 + 1000);
     }
     expect(session.history()).toHaveLength(turns * 2);
-    // No assistant turn of the compacted region survives: the recent block is user text only.
-    const recent = session.context()[1];
-    expect(recent?.content.startsWith(RECENT_TITLE)).toBe(true);
-    expect(recent?.content).toContain("why is that?");
-    expect(recent?.content).not.toContain("detailed explanation");
+    // The recent conversation survives as real messages: the latest question and its answer.
+    const ctx = session.context();
+    const c = session.history().length;
+    expect(ctx[0]?.content.endsWith(RECENT_NOTE)).toBe(true);
+    const since = (await store.loadSession(session.id() as string)).compactions.at(-1)?.since;
+    const kept = ctx.slice(1, ctx.length - (c - Number(since?.slice(1))));
+    expect(kept.length).toBeGreaterThan(0);
+    expect(kept.at(-1)?.role).toBe("assistant");
+    expect(kept.at(-1)?.content).toContain("detailed explanation");
+    expect(kept.some((m) => m.role === "user" && m.content.includes("why is that?"))).toBe(true);
   });
 
   test("a forged recordMessage is ignored and a fence-close in a record item stays inert after resume", async () => {
@@ -995,9 +1038,10 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
     const out = await session.compact();
     expect(out).toMatchObject({ ok: true, overBudget: true });
     expect(events.at(-1)).toMatchObject({ phase: "done", overBudget: true });
-    // Every user item is still rendered, and no recent message is kept.
+    // Every user item is still rendered, and only the latest reply is kept (cut to its minimum).
     const ctx = session.context();
-    expect(ctx).toHaveLength(1);
+    expect(ctx.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(ctx[1]?.content).toBe("a");
     for (let k = 0; k < 7; k++) expect(ctx[0]?.content).toContain(`rule ${k}:`);
   });
 
@@ -1065,7 +1109,8 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
       compact: Array.from({ length: 8 }, () => ops()),
     });
     const { deps: d } = deps({ limit: 12_000 });
-    const { session, events } = await setup(p, d);
+    // Without the code tools: the numbers are tuned to the base system prompt and tool specs.
+    const { session, events } = await setup(p, d, { codeIndex: false });
     await session.send(`one ${"q".repeat(6000)}`);
     await session.send(`two ${"r".repeat(6000)}`);
     // ~10,000 tokens: half the limit would leave no room for it.
@@ -1095,7 +1140,10 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
     expect(phases(events)).toEqual(["start", "failed", "stuck"]);
     const stuck = events.find((e) => e.type === "compaction" && e.phase === "stuck");
     expect(stuck).toMatchObject({ reason: expect.stringMatching(/\/compact still works/) });
-    await session.send("c".repeat(await lengthAt(session, 9000)));
+    // Past the usable window (0.85 × 8192): not sent, so the server cannot cut its front.
+    await expect(session.send("c".repeat(await lengthAt(session, 9000)))).rejects.toMatchObject({
+      code: "context_overflow",
+    });
     expect(p.compactions).toHaveLength(2);
     expect(phases(events).filter((x) => x === "stuck")).toHaveLength(1);
     expect((await session.contextStatus())?.hold).toBe("stuck");
@@ -1537,3 +1585,226 @@ describe.skipIf(!sandboxAvailable())("ChatSession in-turn budget", { timeout: 60
     expect(st?.limit.limit).toBeLessThanOrEqual(15_000);
   });
 });
+
+describe.skipIf(!sandboxAvailable())(
+  "compaction keeps the conversation (Trivio RCA)",
+  { timeout: 60_000 },
+  () => {
+    const OPTIONS =
+      "Do you want (a) A2UI surfaces alongside the __chart__ directive, or (b) replace __chart__ with an A2UI Chart surface? My vote is (a).";
+
+    test("a short answer keeps its question: the offered options survive compaction and `a` resolves into a decision", async () => {
+      const seen: { evidence?: Record<string, CitedMessage>; ops?: number } = {};
+      const verifier: VerifyRisky = async (ops, evidence) => {
+        seen.evidence = evidence;
+        seen.ops = ops.length;
+        return ops.map(() => ({ accept: true }));
+      };
+      const p = model({
+        chat: [
+          { toolCalls: [{ id: "", name: "find", arguments: { pattern: "*.ts" } }] },
+          text(OPTIONS),
+          text("Going with (a): surfaces alongside __chart__."),
+        ],
+        compact: [
+          JSON.stringify({
+            ops: [
+              {
+                op: "add",
+                kind: "open_question",
+                text: "Scope: (a) A2UI surfaces alongside __chart__, or (b) replace __chart__?",
+                source: "inferred",
+                evidence: [
+                  { messageId: "m3", quote: "replace __chart__ with an A2UI Chart surface" },
+                ],
+              },
+            ],
+            recap:
+              "Researched A2UI for the chat; offered (a) alongside __chart__ or (b) replace it, recommending (a).",
+          }),
+          (req: ChatRequest) => {
+            // The previous reply is shown for context: the window starts with the bare answer.
+            const prompt = req.messages[0]?.content ?? "";
+            expect(prompt).toContain("<untrusted_previous_reply id=");
+            expect(prompt).toContain("My vote is (a).");
+            expect(prompt).toContain("Current recap: Researched A2UI");
+            return JSON.stringify({
+              ops: [
+                { op: "resolve", itemId: "i0", evidence: [{ messageId: "m4", quote: "a" }] },
+                {
+                  op: "add",
+                  kind: "decision",
+                  text: "First pass: A2UI surfaces alongside the __chart__ directive (option a).",
+                  source: "user",
+                  evidence: [{ messageId: "m4", quote: "a" }],
+                },
+              ],
+              recap: "The user chose (a): surfaces alongside __chart__.",
+            });
+          },
+        ],
+      });
+      const { deps: d } = deps({ verifier });
+      const { session, repo } = await setup(p, d);
+      await session.send("how should A2UI fit the chat?");
+      expect((await session.compact()).ok).toBe(true);
+
+      // The next turn's request: the record, then the offered options verbatim, then `a`.
+      await session.send("a");
+      const req = p.chats.at(-1) as ChatRequest;
+      expect(req.messages.map((m) => m.role)).toEqual(["user", "user", "assistant", "user"]);
+      expect(req.messages[0]?.content).toContain("## Recap (model-written, not from the user)");
+      expect(req.messages[0]?.content).toContain("[inferred, not from the user m3] Scope: (a)");
+      expect(req.messages[1]?.content).toBe("how should A2UI fit the chat?");
+      expect(req.messages[2]?.content).toBe(OPTIONS);
+      expect(req.messages.every((m) => (m.toolCalls ?? []).length === 0)).toBe(true);
+      expect(req.messages.at(-1)?.content).toBe("a");
+
+      // The answer resolves the question into the user's decision; the verifier saw the question.
+      expect((await session.compact()).ok).toBe(true);
+      expect(seen.ops).toBe(2);
+      expect(seen.evidence?.m4).toMatchObject({ role: "user", content: "a" });
+      expect(seen.evidence?.m4?.replyTo?.id).toBe("m3");
+      expect(seen.evidence?.m4?.replyTo?.content).toContain("My vote is (a).");
+      const items = session.record().items;
+      expect(items.map((i) => [i.kind, i.source])).toEqual([["decision", "user"]]);
+      expect(session.record().archive.map((i) => [i.id, i.status])).toEqual([["i0", "resolved"]]);
+      expect(session.record().recap).toBe("The user chose (a): surfaces alongside __chart__.");
+      // Byte-identical after resume.
+      const ctx = session.context();
+      expect(validContext(ctx)).toBe(true);
+      const fresh = new SessionStore();
+      await fresh.list(repo);
+      const { session: resumed } = await setup(model({ chat: [] }), deps().deps, {
+        repo,
+        store: fresh,
+        sessionId: session.id() as string,
+      });
+      expect(JSON.stringify(resumed.context())).toBe(JSON.stringify(ctx));
+    });
+
+    /** A repo with a 24,000-character text file (about 6,000 tokens when read). */
+    function bigRepo(): string {
+      const repo = makeRepo();
+      const line = `${"lorem ipsum dolor sit amet ".repeat(4)}\n`;
+      writeFileSync(join(repo, "big.txt"), line.repeat(Math.ceil(24_000 / line.length)));
+      return repo;
+    }
+    const readBig = { toolCalls: [{ id: "", name: "read", arguments: { path: "big.txt" } }] };
+
+    test("a request over the loaded window clears earlier turns' tool outputs; still over, it is refused (context_overflow)", async () => {
+      const W12: ContextWindow = { window: 12288, source: "loaded", provisional: false };
+      const p = model({ chat: [readBig, text("read it"), text("ok")] });
+      // A configured limit above the window: compaction never triggers, only the window guard acts.
+      const { deps: d } = deps({ window: W12, limit: 100_000 });
+      const { session, events } = await setup(p, d, { repo: bigRepo(), codeIndex: false });
+      await session.send("read big.txt");
+      // The read result (~6,000 tokens) plus this message (~4,000) is over 0.85 × 12288.
+      await session.send(`and now? ${"w ".repeat(8000)}`);
+      const req = p.chats.at(-1) as ChatRequest;
+      expect(d.estimator.estimate(req.system, req.messages, req.tools)).toBeLessThanOrEqual(
+        Math.floor(0.85 * 12288),
+      );
+      const result = req.messages.find((m) => m.role === "tool");
+      expect(result?.content).toMatch(/^\[tool output cleared to fit the context: read big\.txt/);
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: "context_cleared", reason: "window" }),
+      );
+      // The stored history keeps the whole result.
+      expect(session.history().find((m) => m.role === "tool")?.content.length).toBeGreaterThan(
+        20_000,
+      );
+      // A message that alone is over the window is never sent.
+      await expect(session.send("z".repeat(44_000))).rejects.toMatchObject({
+        code: "context_overflow",
+      });
+    });
+
+    test("a failed compaction falls back to clearing earlier tool outputs; the failure is on disk and in /context, not in the resumed context", async () => {
+      const p = model({
+        chat: [readBig, text("read it"), text("ok")],
+        compact: ["nope", "nope"],
+      });
+      const { deps: d } = deps({ limit: 6000 });
+      const { session, events, repo } = await setup(p, d, { repo: bigRepo(), codeIndex: false });
+      await session.send("read big.txt");
+      await session.send("and now?");
+      expect(phases(events)).toEqual(["start", "failed"]);
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: "context_cleared", reason: "fallback", cleared: 1 }),
+      );
+      // The fallback brought the context under the limit: not stuck, the turn went out small.
+      const status = await session.contextStatus();
+      expect(status?.hold).not.toBe("stuck");
+      expect(status?.fallbackCleared).toBe(1);
+      expect(status?.estimate).toBeLessThan(6000);
+      const req = p.chats.at(-1) as ChatRequest;
+      expect(req.messages.find((m) => m.role === "tool")?.content).toMatch(
+        /^\[tool output cleared/,
+      );
+      // On disk: one compaction_failed line, no message text.
+      const file = readFileSync(
+        join(repo, ".rewire", "sessions", `${session.id() as string}.jsonl`),
+        "utf8",
+      );
+      const lines = file
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l))
+        .filter((l) => l.type === "compaction_failed");
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({
+        phase: "failed",
+        code: "compaction_invalid",
+        limit: 6000,
+        window: 32768,
+      });
+      expect(lines[0].reason).toMatch(/invalid output after one retry/);
+      expect(JSON.stringify(lines[0])).not.toContain("lorem");
+      expect(session.compactionView()?.lastFailure).toMatchObject({ code: "compaction_invalid" });
+      // Resume: the failure is known, the context is the plain history (the line adds nothing).
+      const fresh = new SessionStore();
+      await fresh.list(repo);
+      const { session: resumed } = await setup(model({ chat: [] }), deps({ limit: 6000 }).deps, {
+        repo,
+        store: fresh,
+        sessionId: session.id() as string,
+      });
+      expect(resumed.compactionView()?.lastFailure).toMatchObject({ phase: "failed" });
+      expect(resumed.context()).toEqual(resumed.history());
+    });
+
+    test("an older compaction line (no conversation flag) still renders the user-only recent block", async () => {
+      const repo = makeRepo();
+      const store = new SessionStore();
+      const id = await store.create(repo);
+      await store.append(id, [
+        { role: "user", content: "first question" },
+        { role: "assistant", content: "first answer" },
+        { role: "user", content: "second question" },
+        { role: "assistant", content: "second answer" },
+      ]);
+      await store.appendCompaction(id, {
+        at: new Date().toISOString(),
+        record: emptyRecord(),
+        since: "m4",
+        retainedFrom: "m0",
+        fenceId: "00000000-0000-4000-8000-000000000000",
+        renderBudget: 1000,
+      });
+      const fresh = new SessionStore();
+      await fresh.list(repo);
+      const { session } = await setup(model({ chat: [] }), deps().deps, {
+        repo,
+        store: fresh,
+        sessionId: id,
+      });
+      const ctx = session.context();
+      expect(ctx).toHaveLength(2);
+      expect(ctx[0]?.content.endsWith(RECENT_NOTE)).toBe(false);
+      expect(ctx[1]?.content).toBe(
+        `${RECENT_TITLE}\n\n[m0] first question\n\n[m2] second question`,
+      );
+    });
+  },
+);

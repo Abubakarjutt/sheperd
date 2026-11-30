@@ -9,7 +9,8 @@
       "!**/target",
       "!docs",
       "!graft",
-      "!bench/tasks"
+      "!bench/tasks",
+      "!packages/index/test/fixtures"
     ]
   },
   "formatter": { "indentStyle": "space", "indentWidth": 2, "lineWidth": 100 },

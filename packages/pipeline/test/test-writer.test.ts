@@ -18,6 +18,12 @@ import { detectTsPack, type TsPack } from "@rewire/pack-typescript";
 import { DEFAULT_POLICY } from "@rewire/policy";
 import { call, FauxProvider, type ScriptEntry, text } from "@rewire/providers";
 import { type CapabilityProfile, profileFor, SandboxClient } from "@rewire/sandbox";
+import {
+  CODE_NOTICE,
+  CODE_TOOL_NAMES,
+  TEST_WRITER_CODE_NOTICE,
+  worktreeCodeIndex,
+} from "@rewire/tools";
 import { afterAll, expect, test } from "vitest";
 import {
   hashFiles,
@@ -25,6 +31,7 @@ import {
   referencesCodeUnderTest,
   runTestWriterStage,
   scanExports,
+  type TestWriterInput,
   verifyFrozen,
 } from "../src/index.js";
 
@@ -85,9 +92,13 @@ async function run(
     events?: RunEvent[];
     pack?: (p: TsPack) => TsPack;
     files?: Record<string, string>;
+    code?: (
+      root: string,
+    ) => Promise<{ access: NonNullable<TestWriterInput["code"]>; dispose(): Promise<void> }>;
   } = {},
 ) {
   const root = makeRepo(over.files);
+  const code = over.code ? await over.code(root) : undefined;
   const detected = await detectTsPack(root);
   const provider = new FauxProvider(script);
   const events = over.events ?? [];
@@ -102,7 +113,8 @@ async function run(
     runId: "r1",
     policy: DEFAULT_POLICY,
     ...(over.client ? { client: over.client } : {}),
-  });
+    ...(code ? { code: code.access } : {}),
+  }).finally(() => code?.dispose());
   return { root, provider, events, promise };
 }
 
@@ -709,4 +721,43 @@ test("a runner that ignores the assertion requirement fails the stage closed", a
   expect(err.code).toBe("assertion_rule_unenforced");
   expect(err.message).toMatch(/did not fail the harness's no-assertion probe test/);
   expect(provider.callCount).toBe(2); // not a retryable model problem
+});
+
+test("with code access the writer gets only code_map and outline (declarations, never bodies) and its own notice", async () => {
+  const { promise, provider } = await run(
+    [call("outline", { path: "src/math.ts" }), write("test/ac.test.ts", FAIL_BOTH), text("done")],
+    {
+      code: async (root) => {
+        const w = await worktreeCodeIndex(root, DEFAULT_POLICY);
+        return { access: { index: w.index }, dispose: w.dispose };
+      },
+    },
+  );
+  await promise;
+  const req = provider.requests[0];
+  expect(req?.tools?.map((t) => t.name)).toEqual([
+    "read",
+    "write",
+    "edit",
+    "grep",
+    "find",
+    "code_map",
+    "outline",
+  ]);
+  expect(req?.system).toContain(TEST_WRITER_CODE_NOTICE);
+  expect(req?.system).not.toContain(CODE_NOTICE);
+  expect(req?.system).not.toMatch(/`symbol`|`references`|`code_search`/);
+  expect(TEST_WRITER_CODE_NOTICE).toMatch(/never their bodies/);
+  const outline = provider.requests[1]?.messages.find((m) => m.role === "tool")?.content ?? "";
+  expect(outline).toContain("[1-3] export function add(a: number, b: number): number {");
+});
+
+test("without code access the writer's tools and prompt have no code tools", async () => {
+  const { promise, provider } = await run([write("test/ac.test.ts", FAIL_BOTH), text("done")]);
+  await promise;
+  const req = provider.requests[0];
+  expect(req?.tools?.map((t) => t.name)).toEqual(["read", "write", "edit", "grep", "find"]);
+  expect(req?.system).not.toContain(CODE_NOTICE);
+  expect(req?.system).not.toContain(TEST_WRITER_CODE_NOTICE);
+  for (const n of CODE_TOOL_NAMES) expect(req?.tools?.map((t) => t.name)).not.toContain(n);
 });

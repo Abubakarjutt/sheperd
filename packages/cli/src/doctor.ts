@@ -4,9 +4,10 @@ import type { Writable } from "node:stream";
 import { RewireError } from "@rewire/core";
 import { INSTALL_HINTS } from "@rewire/gates";
 import { defaultWebConfig, loadModelsFile, type WebConfig } from "@rewire/pipeline";
-import { loadPolicy } from "@rewire/policy";
+import { DEFAULT_POLICY, loadPolicy, type Policy } from "@rewire/policy";
 import { probeOllama, resolveOllamaTimeout } from "@rewire/providers";
 import { type FindBinaryOptions, locateSandboxBinary, type SandboxBinary } from "@rewire/sandbox";
+import { indexLine } from "./doctor-index.js";
 import { providerLines } from "./doctor-providers.js";
 import { webLine } from "./doctor-web.js";
 import { discoverModels, ollamaBase } from "./models.js";
@@ -84,8 +85,10 @@ export async function runDoctor(
   };
 
   // The exact lookup a run uses (I1): doctor never accepts a binary the run cannot find.
+  let sandboxBin: string | undefined;
   try {
     const found = locateSandboxBinary({ ...io.sandboxLookup, env: io.env });
+    sandboxBin = found.path;
     ok("rewire-sandbox", oneLine(describeSandboxBinary(found), 300));
   } catch (e) {
     bad(
@@ -153,10 +156,11 @@ export async function runDoctor(
     );
   }
   // Web access: optional, so a missing key or web off is a note; a broken policy fails a run.
+  const repo = resolve(io.cwd, io.repo ?? ".");
+  let policy: Policy | undefined;
   try {
-    const repo = resolve(io.cwd, io.repo ?? ".");
     if (!isDirectory(repo)) throw new Error(`--repo ${repo} is not a directory`);
-    const policy = await loadPolicy(repo);
+    policy = await loadPolicy(repo);
     const l = webLine(web, io.env, policy);
     if (l.ok) ok("web", oneLine(l.detail, 300));
     else note("web", oneLine(l.detail, 300), undefined);
@@ -166,6 +170,12 @@ export async function runDoctor(
       oneLine(e instanceof Error ? e.message : String(e)),
       e instanceof RewireError ? e.hint : undefined,
     );
+  }
+  // The code index: grammars and runtime verified, check-paths in the located binary, the store.
+  if (isDirectory(repo)) {
+    const l = await indexLine(repo, policy ?? DEFAULT_POLICY, sandboxBin);
+    if (l.ok) ok("index", l.detail);
+    else bad("index", l.detail, l.hint !== undefined ? oneLine(l.hint, 400) : undefined);
   }
   return failed ? 1 : 0;
 }

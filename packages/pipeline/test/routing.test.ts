@@ -127,7 +127,7 @@ describe("loadModelsFile [compaction]", () => {
     const m = await loadModelsFile(file(base));
     expect(m.compaction).toEqual(defaultCompactionConfig());
     expect(defaultCompactionConfig()).toEqual({
-      latencyBudgetS: 60,
+      latencyBudgetS: 300,
       recentUserTokens: 20000,
       limits: {},
     });

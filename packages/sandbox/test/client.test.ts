@@ -152,3 +152,25 @@ test("chat profile: exec cannot read .env files at the repo root or below", asyn
     expect(r.stdout).not.toContain("hunter");
   }
 });
+
+test("checkPaths decides many paths in one binary run, as checkPath does", async () => {
+  const { root, c } = setup("chat");
+  mkdirSync(join(root, "a\nb"), { recursive: true });
+  writeFileSync(join(root, "a\nb", ".env"), "K=1");
+  writeFileSync(join(root, "ok.ts"), "x");
+  const paths = [
+    join(root, "ok.ts"),
+    join(root, ".env"),
+    join(root, "a\nb", ".env"),
+    join(root, "x y.ts"),
+  ];
+  const got = await c.checkPaths("read", paths);
+  expect(got).toHaveLength(4);
+  expect(got[0]).toEqual({ allowed: true });
+  expect(got[1]).toMatchObject({ allowed: false, rule: "**/.env*" });
+  expect(got[2]).toMatchObject({ allowed: false, rule: "**/.env*" });
+  expect(got[3]).toEqual({ allowed: true });
+  for (const [i, p] of paths.entries())
+    expect(got[i]?.allowed).toBe((await c.checkPath("read", p)).allowed);
+  expect(await c.checkPaths("read", [])).toEqual([]);
+});

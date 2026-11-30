@@ -68,7 +68,7 @@ import {
   trustedGitOk,
 } from "@rewire/sandbox";
 import type { SkillSet } from "@rewire/skills";
-import type { WebAccess } from "@rewire/tools";
+import { type CodeAccess, type WebAccess, worktreeCodeIndex } from "@rewire/tools";
 import { z } from "zod";
 import { commitDiff } from "./commit-diff.js";
 import { type EscalationReport, FixLoopController, type RoundState, score } from "./fix-loop.js";
@@ -321,7 +321,16 @@ type State = {
   checkpoints: CheckpointRecord[];
 };
 
+/** The run's code index (of its worktree) and what the code tools saved, per stage. */
+type CodeState = {
+  index?: Awaited<ReturnType<typeof worktreeCodeIndex>>;
+  tokens: number;
+  calls: number;
+  stages: Record<string, number>;
+};
+
 type Ctx = {
+  code: CodeState;
   input: RunPipelineInput;
   runId: string;
   repo: string;
@@ -379,7 +388,8 @@ export async function runPipeline(input: RunPipelineInput): Promise<RunOutcome> 
     removedIgnored: new Set(),
     checkpoints: [],
   };
-  const ctx: Ctx = { input, runId, repo, runDir, log, st, usage, providerFor, build };
+  const code: CodeState = { tokens: 0, calls: 0, stages: {} };
+  const ctx: Ctx = { code, input, runId, repo, runDir, log, st, usage, providerFor, build };
 
   log.emit({ type: "run_start", runId, ts: new Date().toISOString(), task: input.task, repo });
 
@@ -402,6 +412,7 @@ export async function runPipeline(input: RunPipelineInput): Promise<RunOutcome> 
     });
   } finally {
     endRunSkills(input.skills, runId);
+    await code.index?.dispose();
   }
 
   if (!log.started) {
@@ -426,6 +437,16 @@ export async function runPipeline(input: RunPipelineInput): Promise<RunOutcome> 
     }
   }
 
+  if (code.calls > 0) {
+    log.emit({
+      type: "tokens_saved",
+      runId,
+      ts: new Date().toISOString(),
+      tokens: code.tokens,
+      calls: code.calls,
+      stages: code.stages,
+    });
+  }
   await log.flush();
   await writeFile(reportPath, renderReport(reportData(ctx, status, worktreeKept, escalation)));
   log.emit({ type: "run_end", runId, ts: new Date().toISOString(), status, reportPath });
@@ -802,6 +823,18 @@ async function execute(ctx: Ctx): Promise<void> {
   st.nm = await linkNodeModules(repo, worktree);
   const pack = await detectTsPack(worktree);
   const ident = await identity(worktree);
+  // The worktree is its own root: its index sees the stages' edits on the next query.
+  ctx.code.index = await worktreeCodeIndex(worktree, policy);
+  const codeFor = (stage: string): { code: CodeAccess } => ({
+    code: {
+      index: (ctx.code.index as NonNullable<CodeState["index"]>).index,
+      onSaved: ({ tokens }) => {
+        ctx.code.tokens += tokens;
+        ctx.code.calls++;
+        ctx.code.stages[stage] = (ctx.code.stages[stage] ?? 0) + tokens;
+      },
+    },
+  });
   checkAbort(ctx);
 
   const notes: string[] = [];
@@ -820,6 +853,7 @@ async function execute(ctx: Ctx): Promise<void> {
       ...(notes.length > 0 ? { reviewerNotes: [...notes] } : {}),
       ...(input.skills ? { skills: input.skills } : {}),
       ...(input.web ? { web: input.web } : {}),
+      ...codeFor("spec"),
       ...sig,
       ...clientFactory,
     });
@@ -853,6 +887,7 @@ async function execute(ctx: Ctx): Promise<void> {
     policy,
     gateGuard: preGate(worktree, st, sig),
     ...(input.skills ? { skills: input.skills } : {}),
+    ...codeFor("test-writer"),
     ...sig,
     ...clientFactory,
   });
@@ -906,6 +941,7 @@ async function execute(ctx: Ctx): Promise<void> {
       gateGuard: preGate(worktree, st, sig),
       ...(input.skills ? { skills: input.skills } : {}),
       ...(input.web ? { web: input.web } : {}),
+      ...codeFor("implementer"),
       ...sig,
       ...clientFactory,
     });

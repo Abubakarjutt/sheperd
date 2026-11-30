@@ -47,7 +47,7 @@ export type CompactionConfig = {
   limits: Record<string, number>;
 };
 
-export const DEFAULT_LATENCY_BUDGET_S = 60;
+export const DEFAULT_LATENCY_BUDGET_S = 300;
 export const DEFAULT_RECENT_USER_TOKENS = 20_000;
 /** The smallest compaction limit, configured or computed. */
 export const MIN_COMPACTION_LIMIT = 4096;

@@ -29,6 +29,7 @@ import {
   compactionEntries,
   contextLines,
   INDEPENDENCE_NOTICE,
+  savedContextLine,
 } from "../src/compaction-view.js";
 import {
   type CtxStatus,
@@ -558,6 +559,41 @@ describe("/context", () => {
     expect(text).toContain("  rejected: nope");
   });
 
+  it("says which recovery step is in effect and shows the latest failure from the session file", () => {
+    const lines = contextLines(
+      info({
+        status: { ...STATUS, hold: "stuck", fallbackCleared: 3 },
+        view: {
+          independence: "cross-family",
+          record: record([]),
+          rendered: "",
+          lastFailure: {
+            at: "2026-11-29T10:01:00.000Z",
+            phase: "failed",
+            code: "compaction_rejected",
+            reason: "verifier unavailable: timed out after 180 s",
+            estimate: 72_803,
+            limit: 27_000,
+            window: 32_768,
+          },
+        },
+      }),
+    );
+    const text = lines.map((l) => l.text);
+    expect(text).toContain(
+      "fallback: 3 earlier tool outputs cleared from the context (compaction could not shrink it; the stored messages keep them)",
+    );
+    expect(text).toContain(
+      "automatic compaction is off for this window, even after the fallback: /compact, or /clear to start over",
+    );
+    expect(text.find((l) => l.startsWith("last failure:"))).toBe(
+      "last failure: failed (compaction_rejected) at 2026-11-29 10:01 · ctx 73k / limit 27k / window 33k: verifier unavailable: timed out after 180 s",
+    );
+    // None of it without a failure or a fallback.
+    const quiet = contextLines(info()).map((l) => l.text);
+    expect(quiet.some((l) => l.startsWith("fallback") || l.startsWith("last failure"))).toBe(false);
+  });
+
   it("shows a stale calibration (window changed) and the calibrated reason when it wins", () => {
     const stale = contextLines(
       info({
@@ -680,6 +716,34 @@ describe("/context", () => {
     await enter(w, "/context");
     await waitText(w, "Session record");
     expect(fake.compactCalls).toHaveLength(0);
+  });
+
+  it("lists the tokens code navigation saved this session", () => {
+    // None saved: no line (the card is as before); the note without compaction still says so.
+    expect(contextLines(info()).some((l) => l.text.startsWith("code navigation:"))).toBe(false);
+    expect(
+      contextLines(info({ saved: { tokens: 0, calls: 0 } })).some((l) =>
+        l.text.startsWith("code navigation:"),
+      ),
+    ).toBe(false);
+    expect(savedContextLine(undefined)).toEqual({
+      text: "code navigation: no tokens saved this session",
+      tone: "dim",
+    });
+    const some = contextLines(info({ saved: { tokens: 12_345, calls: 3 } })).map((l) => l.text);
+    expect(some).toContain("code navigation: ≈12.3k tokens saved this session (3 calls)");
+  });
+
+  it("sums this session's tokens_saved events into /context", async () => {
+    const em = emitter();
+    const fake = fakeSession();
+    const v = mount({ session: fake.session, subscribe: em.subscribe });
+    setSize(v.stdout, 100, 60);
+    await tick();
+    em.emit({ type: "tokens_saved", tokens: 1_000, calls: 1 });
+    em.emit({ type: "tokens_saved", tokens: 2_500, calls: 2 });
+    await enter(v, "/context");
+    await waitText(v, "code navigation: ≈3.5k tokens saved this session (3 calls)");
   });
 
   it("the last result comes from this session's events", async () => {

@@ -1,3 +1,4 @@
+import { DEFAULT_LATENCY_BUDGET_S } from "@rewire/pipeline";
 import { describe, expect, test } from "vitest";
 import {
   COMPACTION_FLOOR,
@@ -30,22 +31,22 @@ describe("compactionLimit", () => {
   });
 
   test("latency wins on a slow prompt reader, but only after 2 samples", () => {
-    // 500 tok/s × 60 s = 30000 < formula 75000 at 128K.
-    const slow = { tokensPerSec: 500, samples: 2 };
-    const r = compactionLimit({ window: loaded(131072), prefill: slow, latencyBudgetS: 60 });
+    // 200 tok/s × 300 s = 60000 < formula 75000 at 128K.
+    const slow = { tokensPerSec: 200, samples: 2 };
+    const r = compactionLimit({ window: loaded(131072), prefill: slow, latencyBudgetS: 300 });
     expect(r).toEqual({
-      limit: 30000,
+      limit: 60000,
       reason: "latency",
       candidates: [
         { reason: "formula", value: 75000 },
         { reason: "window", value: 111000 },
-        { reason: "latency", value: 30000 },
+        { reason: "latency", value: 60000 },
       ],
     });
     const one = compactionLimit({
       window: loaded(131072),
-      prefill: { tokensPerSec: 500, samples: 1 },
-      latencyBudgetS: 60,
+      prefill: { tokensPerSec: 200, samples: 1 },
+      latencyBudgetS: 300,
     });
     expect(one.reason).toBe("formula");
     expect(one.candidates.map((c) => c.reason)).not.toContain("latency");
@@ -59,6 +60,40 @@ describe("compactionLimit", () => {
     });
     expect(r.reason).toBe("formula");
     expect(r.candidates).toContainEqual({ reason: "latency", value: 140000 });
+  });
+
+  test("the latency candidate is floored at half the formula: measured local readers", () => {
+    // The Trivio RCA's measured rates at the default 300 s budget.
+    const at = (W: number, tokensPerSec: number) =>
+      compactionLimit({
+        window: loaded(W),
+        prefill: { tokensPerSec, samples: 3 },
+        latencyBudgetS: DEFAULT_LATENCY_BUDGET_S,
+      });
+    expect(DEFAULT_LATENCY_BUDGET_S).toBe(300);
+    // 32K: the formula (27000) decides for every measured rate.
+    for (const tps of [90, 150, 250]) expect(at(32768, tps).limit).toBe(27000);
+    // 128K: 90 tok/s × 300 s = 27000 is under half the formula (37500), so the floor decides.
+    expect(at(131072, 90)).toMatchObject({ limit: 37000, reason: "latency" });
+    expect(at(131072, 150)).toMatchObject({ limit: 45000, reason: "latency" });
+    expect(at(131072, 250)).toMatchObject({ limit: 75000, reason: "formula" });
+    // The old 60 s budget at 90 tok/s on 32K was 5000; the floor keeps it at half the formula.
+    const old = compactionLimit({
+      window: loaded(32768),
+      prefill: { tokensPerSec: 90, samples: 3 },
+      latencyBudgetS: 60,
+    });
+    expect(old).toMatchObject({ limit: 13000, reason: "latency" });
+  });
+
+  test("the latency floor follows a calibrated value", () => {
+    const r = compactionLimit({
+      window: loaded(131072),
+      calibrated: 50000,
+      prefill: { tokensPerSec: 10, samples: 3 },
+      latencyBudgetS: 300,
+    });
+    expect(r).toMatchObject({ limit: 25000, reason: "latency" });
   });
 
   test("calibrated replaces the formula", () => {
@@ -95,13 +130,14 @@ describe("compactionLimit", () => {
     expect(COMPACTION_FLOOR).toBe(4096);
     const small = compactionLimit({ window: loaded(8192), latencyBudgetS: 60 });
     expect(small.limit).toBe(6000);
+    // 8K: formula 6000, so the latency floor is 3000; the limit is raised to 4096.
     const slow = compactionLimit({
-      window: loaded(131072),
+      window: loaded(8192),
       prefill: { tokensPerSec: 10, samples: 3 },
       latencyBudgetS: 5,
     });
     expect(slow).toMatchObject({ limit: 4096, reason: "latency" });
-    expect(slow.candidates).toContainEqual({ reason: "latency", value: 0 });
+    expect(slow.candidates).toContainEqual({ reason: "latency", value: 3000 });
   });
 
   test("ignores a non-finite or non-positive calibration or prefill rate", () => {

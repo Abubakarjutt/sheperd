@@ -29,13 +29,24 @@ export type TranscriptEntry =
   /** The welcome box, first in every transcript region (startup, `/clear`, `/resume`). */
   | { kind: "header"; info: HeaderInfo };
 
-/** Display names of tools whose name does not just capitalize (the web tools). */
-const TOOL_NAMES: Readonly<Record<string, string>> = {
+/** The web tools' display names: their summary hooks may write `[refused: …]`. */
+const WEB_TOOL_NAMES: Readonly<Record<string, string>> = {
   web_search: "WebSearch",
   web_fetch: "Fetch",
 };
 
-/** `read src/x.ts` renders as `Read src/x.ts`; `web_fetch` as `Fetch`, `web_search` as `WebSearch`. */
+/** Display names of tools whose name does not just capitalize (the web and code tools). */
+const TOOL_NAMES: Readonly<Record<string, string>> = {
+  ...WEB_TOOL_NAMES,
+  code_map: "Map",
+  code_search: "Search",
+};
+
+/**
+ * `read src/x.ts` renders as `Read src/x.ts`; `web_fetch` as `Fetch`, `web_search` as
+ * `WebSearch`, `code_map` as `Map`, `code_search` as `Search` (`outline`, `symbol` and
+ * `references` just capitalize).
+ */
 export function toolLabel(summary: string): string {
   // Own keys only: a model-chosen name like `constructor` must not reach the prototype.
   if (Object.hasOwn(TOOL_NAMES, summary)) return TOOL_NAMES[summary] as string;
@@ -55,7 +66,7 @@ export function toolParts(summary: string): { name: string; args: string; web: b
     .trim();
   const sp = clean.indexOf(" ");
   const raw = sp < 0 ? clean : clean.slice(0, sp);
-  const web = Object.hasOwn(TOOL_NAMES, raw);
+  const web = Object.hasOwn(WEB_TOOL_NAMES, raw);
   return { name: toolLabel(raw), args: sp < 0 ? "" : clean.slice(sp + 1).trim(), web };
 }
 
@@ -69,8 +80,9 @@ export const PREVIEW_MAX = 4;
  * `● Read(src/x.ts)` with the name bold, then the result preview under `  ⎿  ` (dim) and
  * `… +N lines`. An error is red with `✗`; a web tool's `[refused: …]` arguments are red too. Web calls come
  * from the same `tool_call`/`tool_result` pair (`● WebSearch("…")`, `● Fetch(host/path)`, with the
- * tool's title previews); their `web_request` events are audit records and draw nothing. Every
- * line is cut to the terminal width.
+ * tool's title previews); their `web_request` events are audit records and draw nothing. The code
+ * tools draw the same way from their safe summaries (`● Map`, `● Outline(path)`, `● Symbol(name)`,
+ * `● References(name callers)`, `● Search("q")`). Every line is cut to the terminal width.
  */
 export function ToolLine({
   summary,

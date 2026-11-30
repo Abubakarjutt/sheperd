@@ -34,8 +34,12 @@ import {
 import { profileFor, SandboxClient } from "@rewire/sandbox";
 import { type SkillSet, skillIndex, skillTool } from "@rewire/skills";
 import {
+  CODE_NOTICE,
+  type CodeAccess,
+  type CodeIndex,
   createTools,
   createWebTools,
+  sharedCodeIndex,
   WEB_NOTICE,
   type WebAccess,
   type WebRequest,
@@ -49,6 +53,7 @@ import {
   compactionPromptTokens,
   cutMessage,
   retain,
+  retainable,
   type VerifyRisky,
 } from "./compactor.js";
 import {
@@ -64,6 +69,7 @@ import { emptyRecord, type RecordItem, renderRecord, type SessionRecord } from "
 import {
   atTurnBoundary,
   type CompactionEntry,
+  type CompactionFailure,
   type SessionStore,
   type StoredMessage,
 } from "./store.js";
@@ -108,6 +114,12 @@ export type ChatEvent =
       isError: boolean;
     }
   | { type: "skill_loaded"; name: string }
+  /**
+   * What the code navigation tools (and outline-first reads) saved in one turn, emitted once at
+   * its end when they answered at least once: per answer, the estimated tokens of a full read
+   * of the files it answered from minus the answer's own (never negative), summed.
+   */
+  | { type: "tokens_saved"; tokens: number; calls: number }
   /**
    * One `web_search` or `web_fetch` call, success or failure, also from a turn that was aborted
    * meanwhile (the audit record:
@@ -155,12 +167,19 @@ export type ChatEvent =
    */
   | { type: "truncation_suspected"; estimated: number; actual: number; hint: string }
   /**
-   * Before a model call inside a turn, `cleared` more of this turn's older tool results were
-   * replaced by stubs in the model-visible context (the stored messages keep them whole):
-   * `reason` `limit` to fit the compaction limit, `reading_time` to fit the prefill guard's
-   * budget. `limit` is the token target that was applied.
+   * `cleared` more older tool results were replaced by stubs in the model-visible context (the
+   * stored messages keep them whole). Before a model call inside a turn: `limit` (this turn's
+   * results) to fit the compaction limit, `reading_time` to fit the prefill guard's budget,
+   * `window` (earlier turns' results too) because the request would not fit the model's loaded
+   * window. After a compaction that failed or could not shrink the context: `fallback`, earlier
+   * turns' results, until the next compaction applies. `limit` is the token target applied.
    */
-  | { type: "context_cleared"; cleared: number; limit: number; reason: "limit" | "reading_time" };
+  | {
+      type: "context_cleared";
+      cleared: number;
+      limit: number;
+      reason: "limit" | "reading_time" | "window" | "fallback";
+    };
 
 export type CompactionCounts = {
   decisions: number;
@@ -295,6 +314,11 @@ export type ContextStatus = {
   window: ContextWindow;
   /** Set while automatic compaction is held back (`held`) or off for this window (`stuck`). */
   hold?: "held" | "stuck";
+  /**
+   * Earlier turns' tool outputs cleared from the context because compaction failed or could
+   * not shrink it (the fallback; the stored messages keep them). Absent when none are.
+   */
+  fallbackCleared?: number;
 };
 
 /** `ChatSession.compactionView()`. */
@@ -307,6 +331,8 @@ export type CompactionView = {
   calibrated?: number;
   /** A cached calibration measured at another window: not used (`rewire calibrate --fresh`). */
   calibrationStale?: { measured: number; current: number };
+  /** The session's latest failed or stuck compaction (also on disk), if any. */
+  lastFailure?: CompactionFailure;
 };
 
 /** The window assumed when the lookup does not answer in time (re-read after the first turn). */
@@ -341,12 +367,19 @@ export const RECORD_PREFACE =
 const RECORD_SHARE = 0.25;
 /** Right after a compaction the estimated context is at most this share of the limit. */
 const AFTER_SHARE = 0.5;
-/** The title of the message that carries the retained user messages. */
+/** The title of the message that carries the retained user messages (older compaction lines). */
 export const RECENT_TITLE = "Your recent messages, verbatim, oldest first:";
+/** After the record, when the recent conversation is kept: what the messages that follow are. */
+export const RECENT_NOTE =
+  "The conversation continues below with its most recent part, verbatim: the user's messages and your replies, without the earlier tool calls and their results (search those with recall).";
+/** Share of the loaded window a request may fill: the rest is room for the reply and estimate error. */
+const USABLE_WINDOW_SHARE = 0.85;
 /** A time to first token over this many times the meter's estimate is taken as a model load. */
 const RELOAD_FACTOR = 5;
-/** The smallest retained-user budget tried before keeping none. */
+/** The smallest retained budget: the latest reply, cut to this many tokens. */
 const MIN_RETAINED = 250;
+/** The record's render budget is never fitted below this many tokens. */
+const RECORD_MIN = 1000;
 /** What a compaction entry stores to rebuild the context (everything but `at`). */
 type ContextSpec = Omit<CompactionEntry, "at">;
 /** At most this many rejection reasons are reported. */
@@ -427,6 +460,12 @@ export type ChatSessionOptions = {
    * for the compaction or its verifier). Absent, or web off in policy: no web tools.
    */
   web?: WebAccess;
+  /**
+   * The code index of the repo for the code navigation tools and the outline-first `read`
+   * (default: the process's shared index of `repo`, `sharedCodeIndex`); `false`: no code tools,
+   * and the prompt and tools are those of a chat without them.
+   */
+  codeIndex?: CodeIndex | false;
 };
 
 let promptCache: string | undefined;
@@ -546,6 +585,14 @@ export class ChatSession {
   private suppressUntil: number | undefined;
   /** The window `suppressUntil` was computed for; a refreshed window resets it. */
   private suppressWindow: number | undefined;
+  /** The latest failed or stuck compaction (this process, or the file's last one on resume). */
+  private lastFailure: CompactionFailure | undefined;
+  /**
+   * The fallback: earlier turns' tool results cleared from the context (absolute history index
+   * → stub) after a compaction failed or could not shrink it. Cleared by the next compaction
+   * that applies. Stored messages are never changed.
+   */
+  private earlier = new Map<number, string>();
   private specCache: ToolSpec[] | undefined;
   /** Every archived item of every stored compaction, by id (what `recall` searches). */
   private readonly archived = new Map<string, RecordItem>();
@@ -560,6 +607,8 @@ export class ChatSession {
   private truncationShown = false;
   /** The system prompt, built on first use (see `system()`). */
   private systemText: string | undefined;
+  /** The code index in use (see `codeIndex()`). */
+  private index: CodeIndex | undefined;
   /**
    * The last model call this session sent, for the prompt-reading meter: its system prompt, tool
    * specs and messages (JSON each) and its reported input tokens. A server with a prefix cache
@@ -602,7 +651,12 @@ export class ChatSession {
   async open(): Promise<void> {
     if (this.resumed || this.sid === undefined) return;
     if (this.life.signal.aborted) throw disposedError();
-    const { messages: loaded, compactions } = await this.opts.store.loadSession(this.sid);
+    const {
+      messages: loaded,
+      compactions,
+      lastFailure,
+    } = await this.opts.store.loadSession(this.sid);
+    this.lastFailure = lastFailure;
     this.messages = loaded.map(({ id: _id, isError: _e, ...m }) => m);
     this.meta = loaded.map((m) => ({
       id: m.id,
@@ -641,13 +695,18 @@ export class ChatSession {
    * 1. one user message: `RECORD_PREFACE`, then the record rendered with the stored budget and
    *    fenced as `untrusted_session_record` with the stored fence id (rebuilt from the validated
    *    record every time, so resume sends the same bytes and no stored text is trusted);
-   * 2. when user messages were retained, one user message `RECENT_TITLE` with each retained user
-   *    message of the compacted region, oldest first, as `[mN] text` (sanitized, then redacted;
-   *    not fenced: they are the user's own words);
+   *    When the recent conversation is kept, it ends with `RECENT_NOTE`;
+   * 2. the recent conversation of the compacted region, oldest first, as real messages: each
+   *    user message, and the text of each assistant reply (a turn's texts joined into one
+   *    assistant message; no tool call or tool result), sanitized, then redacted, not fenced.
+   *    Older compaction lines (no `conversation`) keep the user messages only, in one user
+   *    message `RECENT_TITLE` as `[mN] text`;
    * 3. every message after the compaction point, as normal turns.
    *
-   * No assistant or tool turn of the compacted region survives. `runAgent` accepts consecutive
-   * user messages, so 1 and 2 are separate messages with no acknowledgement between them.
+   * No tool turn of the compacted region survives. `runAgent` accepts consecutive user
+   * messages, so 1 and 2 are separate messages with no acknowledgement between them. Kept
+   * assistant text is the model's own, never the user's: the compactor cannot cite it for a
+   * `user` item.
    */
   context(): ChatMessage[] {
     return structuredClone(this.contextMessages());
@@ -678,7 +737,13 @@ export class ChatSession {
     }
     const estimate = this.estimate(specs, next);
     const hold = this.holdState(estimate, limit.limit);
-    return { estimate, limit, window: this.window, ...(hold ? { hold } : {}) };
+    return {
+      estimate,
+      limit,
+      window: this.window,
+      ...(hold ? { hold } : {}),
+      ...(this.earlier.size > 0 ? { fallbackCleared: this.earlier.size } : {}),
+    };
   }
 
   /**
@@ -708,6 +773,7 @@ export class ChatSession {
       rendered: c === undefined ? "" : renderRecord(c.record, c.renderBudget).text,
       ...(this.calib.calibrated !== undefined ? { calibrated: this.calib.calibrated } : {}),
       ...(this.calib.stale !== undefined ? { calibrationStale: this.calib.stale } : {}),
+      ...(this.lastFailure !== undefined ? { lastFailure: { ...this.lastFailure } } : {}),
     };
   }
 
@@ -790,9 +856,18 @@ export class ChatSession {
   private system(): string {
     if (this.systemText === undefined) {
       const web = webToolsOn(this.opts.policy, this.opts.web) ? `\n\n${WEB_NOTICE}` : "";
-      this.systemText = `${chatPrompt()}${web}\n\n${skillIndex(this.opts.skills)}`;
+      const code = this.codeIndex() ? `\n\n${CODE_NOTICE}` : "";
+      this.systemText = `${chatPrompt()}${web}${code}\n\n${skillIndex(this.opts.skills)}`;
     }
     return this.systemText;
+  }
+
+  /** The repo's code index, or undefined when the code tools are off. */
+  private codeIndex(): CodeIndex | undefined {
+    const o = this.opts.codeIndex;
+    if (o === false) return undefined;
+    this.index ??= o ?? sharedCodeIndex(resolve(this.opts.repo), this.opts.policy);
+    return this.index;
   }
 
   /** The web tools (none without access or with web off), reporting through `onRequest`. */
@@ -802,38 +877,102 @@ export class ChatSession {
   }
 
   private contextMessages(): ChatMessage[] {
+    const { messages, offset, start } = this.rawContext();
+    if (this.earlier.size === 0) return messages;
+    return messages.map((m, i) => {
+      const stub = i >= offset ? this.earlier.get(start + i - offset) : undefined;
+      return stub === undefined || m.role !== "tool" ? m : { ...m, content: stub };
+    });
+  }
+
+  /**
+   * The context without the fallback's stubs: `messages`, the index `offset` in it where the
+   * raw history from absolute index `start` begins (after the record and the kept messages).
+   */
+  private rawContext(): { messages: ChatMessage[]; offset: number; start: number } {
     const c = this.compaction;
-    return c === undefined ? this.messages : this.compactedContext(c);
+    const messages = c === undefined ? this.messages : this.compactedContext(c);
+    const start = c === undefined ? 0 : idNumber(c.since);
+    return { messages, offset: messages.length - (this.messages.length - start), start };
+  }
+
+  /**
+   * The fallback when a compaction failed or could not shrink the context: clear earlier turns'
+   * tool results from the model-visible context, oldest first, until the estimate is at or under
+   * `target` (deterministic stubs, no model call, the record and stored messages unchanged, so
+   * there is nothing to verify). Emits one `context_cleared` (`fallback`). Returns how many were
+   * newly cleared.
+   */
+  private clearEarlierTurns(specs: ToolSpec[], target: number): number {
+    const d = this.opts.compaction as CompactionDeps;
+    const { messages, offset, start } = this.rawContext();
+    const cleared = new Map<number, string>();
+    for (const [k, stub] of this.earlier) {
+      if (k >= start) cleared.set(offset + k - start, stub);
+    }
+    const r = clearToFit(messages, {
+      from: offset,
+      cleared,
+      estimate: (m) => d.estimator.estimate(this.system(), m, specs),
+      label: (c) => clearedLabel(c.name, c.arguments, undefined),
+      max: target,
+      target,
+      keep: 0,
+      clearReruns: true,
+    });
+    this.earlier = new Map([...cleared].map(([i, stub]) => [start + i - offset, stub]));
+    if (r.newly > 0) {
+      this.emit({ type: "context_cleared", cleared: r.newly, limit: target, reason: "fallback" });
+    }
+    return r.newly;
   }
 
   /** The context a compaction entry defines (see `context()`); pure in the entry and history. */
   private compactedContext(c: ContextSpec): ChatMessage[] {
     const rendered = renderRecord(c.record, c.renderBudget).text;
+    const since = idNumber(c.since);
+    // One retained message as the store writes it (redacted), cut where the entry says: the cut
+    // was measured on that text, live and on resume alike. Then cleaned for the model.
+    const keptText = (k: number): string => {
+      const stored = redact((this.messages[k] as ChatMessage).content);
+      const id = this.meta[k]?.id ?? `m${k}`;
+      const content =
+        c.truncated?.id === id
+          ? (cutMessage(stored, c.truncated.head, c.truncated.tail) ?? stored)
+          : stored;
+      return redact(sanitizeTerminal(content));
+    };
+    const kept: ChatMessage[] = [];
+    if (c.retainedFrom !== null && c.conversation === true) {
+      for (let k = idNumber(c.retainedFrom); k < since; k++) {
+        const m = this.messages[k];
+        if (m === undefined || !retainable(m)) continue;
+        const text = keptText(k);
+        const prev = kept.at(-1);
+        // A turn's assistant texts (between its tool calls) become one reply.
+        if (m.role === "assistant" && prev?.role === "assistant") {
+          prev.content = `${prev.content}\n\n${text}`;
+        } else kept.push({ role: m.role, content: text });
+      }
+    } else if (c.retainedFrom !== null) {
+      // Older entries: the retained user messages only, in one message.
+      const lines: string[] = [];
+      for (let k = idNumber(c.retainedFrom); k < since; k++) {
+        if (this.messages[k]?.role !== "user") continue;
+        lines.push(`[${this.meta[k]?.id ?? `m${k}`}] ${keptText(k)}`);
+      }
+      if (lines.length > 0) {
+        kept.push({ role: "user", content: `${RECENT_TITLE}\n\n${lines.join("\n\n")}` });
+      }
+    }
+    const conversation = c.conversation === true && kept.length > 0;
     const out: ChatMessage[] = [
       {
         role: "user",
-        content: `${RECORD_PREFACE}\n\n${fenceUntrusted("untrusted_session_record", rendered, c.fenceId)}`,
+        content: `${RECORD_PREFACE}\n\n${fenceUntrusted("untrusted_session_record", rendered, c.fenceId)}${conversation ? `\n\n${RECENT_NOTE}` : ""}`,
       },
+      ...kept,
     ];
-    const since = idNumber(c.since);
-    if (c.retainedFrom !== null) {
-      const kept: string[] = [];
-      for (let k = idNumber(c.retainedFrom); k < since; k++) {
-        const m = this.messages[k];
-        if (m?.role !== "user") continue;
-        const id = this.meta[k]?.id ?? `m${k}`;
-        // The store's text (redacted): the cut was measured on it, live and on resume alike.
-        const stored = redact(m.content);
-        const content =
-          c.truncated?.id === id
-            ? (cutMessage(stored, c.truncated.head, c.truncated.tail) ?? stored)
-            : stored;
-        kept.push(`[${id}] ${redact(sanitizeTerminal(content))}`);
-      }
-      if (kept.length > 0) {
-        out.push({ role: "user", content: `${RECENT_TITLE}\n\n${kept.join("\n\n")}` });
-      }
-    }
     return [...out, ...this.messages.slice(since)];
   }
 
@@ -848,22 +987,41 @@ export class ChatSession {
    * `x` is already at the ceiling, no compaction can help in this window: stop automatic
    * attempts (until the window changes) and say so once.
    */
-  private holdBack(x: number, limit: number): void {
+  private holdBack(x: number, limit: number): string | undefined {
     const W = (this.window as ContextWindow).window;
     const ceiling = limit + 0.5 * (0.85 * W - limit);
     this.suppressWindow = W;
     if (x >= ceiling) {
+      let reason: string | undefined;
       if (this.suppressUntil !== Number.POSITIVE_INFINITY) {
-        this.emit({
-          type: "compaction",
-          phase: "stuck",
-          reason: `compaction cannot bring the context (${Math.round(x)} tokens) under ${Math.floor(ceiling)} tokens in this window; automatic compaction is off until the window changes (/compact still works)`,
-        });
+        reason = `compaction cannot bring the context (${Math.round(x)} tokens) under ${Math.floor(ceiling)} tokens in this window; automatic compaction is off until the window changes (/compact still works)`;
+        this.emit({ type: "compaction", phase: "stuck", reason });
       }
       this.suppressUntil = Number.POSITIVE_INFINITY;
-      return;
+      return reason;
     }
     this.suppressUntil = Math.ceil(Math.min(Math.max(limit, x + 0.25 * limit), ceiling));
+    return undefined;
+  }
+
+  /**
+   * Keep a failed or stuck compaction as the session's latest (`/context` shows it) and append
+   * it to the session file, so its cause is on disk. A store error is ignored: the line is a
+   * diagnostic, and the compaction outcome stands either way.
+   */
+  private async recordFailure(f: Omit<CompactionFailure, "at" | "window">): Promise<void> {
+    const failure: CompactionFailure = {
+      at: new Date().toISOString(),
+      ...f,
+      window: this.window?.window ?? 0,
+    };
+    this.lastFailure = failure;
+    if (this.sid === undefined) return;
+    try {
+      this.lastFailure = await this.opts.store.appendCompactionFailure(this.sid, failure);
+    } catch {
+      // diagnostic only
+    }
   }
 
   /**
@@ -984,6 +1142,13 @@ export class ChatSession {
         ),
     };
     const low = (n: number): number => Math.floor(n * LOW_WATER_SHARE);
+    // Steps that clear earlier turns too (from 0) keep only this turn's newest result: an
+    // earlier turn's result is never what the model is working on now.
+    let ownResults = 0;
+    for (let i = from; i < req.messages.length; i++) {
+      if (req.messages[i]?.role === "tool") ownResults++;
+    }
+    const keepOwn = Math.min(PREFILL_KEEP, ownResults);
     let fitted = clearToFit(req.messages, {
       ...base,
       max: limit.limit,
@@ -992,10 +1157,36 @@ export class ChatSession {
       clearReruns: false,
     });
     let newly = fitted.newly;
-    let event: { limit: number; reason: "limit" | "reading_time" } = {
+    let event: { limit: number; reason: "limit" | "reading_time" | "window" } = {
       limit: limit.limit,
       reason: "limit",
     };
+    // Never more than the loaded window: a server cuts an over-long prompt from the front, which
+    // drops the system prompt and the record. Earlier turns' tool results go too, then refuse.
+    const W = this.window?.window;
+    if (W !== undefined && Number.isFinite(W) && W > 0) {
+      const cap = Math.floor(USABLE_WINDOW_SHARE * W);
+      if (fitted.estimate > cap) {
+        fitted = clearToFit(req.messages, {
+          ...base,
+          from: 0,
+          max: cap,
+          target: Math.min(cap, low(limit.limit)),
+          keep: keepOwn,
+          clearReruns: true,
+        });
+        newly += fitted.newly;
+        event = { limit: cap, reason: "window" };
+      }
+      if (fitted.estimate > cap) {
+        if (newly > 0) emit({ type: "context_cleared", cleared: newly, ...event });
+        throw new RewireError(
+          "context_overflow",
+          `not sent: estimated ${fitted.estimate} tokens, over the ${cap} usable tokens of the model's ${W}-token window even with earlier tool outputs cleared; the server would cut the prompt from the front`,
+          "run /compact to shrink the context (or /clear to start over); or load the model with a larger context window (for Ollama, OLLAMA_CONTEXT_LENGTH)",
+        );
+      }
+    }
     const rate = this.meter.rate();
     const timeoutMs = this.opts.replyTimeoutMs;
     if (rate !== undefined && timeoutMs !== undefined && timeoutMs > 0) {
@@ -1004,9 +1195,11 @@ export class ChatSession {
       if (fitted.estimate > readable) {
         fitted = clearToFit(req.messages, {
           ...base,
+          // Earlier turns' results too: a prompt this slow to read is refused otherwise.
+          from: 0,
           max: readable,
           target: low(readable),
-          keep: PREFILL_KEEP,
+          keep: keepOwn,
           clearReruns: true,
         });
         newly += fitted.newly;
@@ -1051,10 +1244,21 @@ export class ChatSession {
     client: SandboxClient,
     skill: AgentTool = this.skill,
     web: AgentTool[] = this.webTools(() => {}),
+    onSaved: CodeAccess["onSaved"] = () => {},
   ): AgentTool[] {
     const { policy } = this.opts;
+    const index = this.codeIndex();
+    const estimator = this.opts.compaction?.estimator;
+    const code: CodeAccess | undefined = index
+      ? { index, onSaved, ...(estimator ? { estimator } : {}) }
+      : undefined;
     return [
-      ...createTools(client, { policy, stage: STAGE, allow: ["read", "grep", "find", "bash"] }),
+      ...createTools(client, {
+        policy,
+        stage: STAGE,
+        allow: ["read", "grep", "find", "bash"],
+        ...(code ? { code } : {}),
+      }),
       skill,
       ...web,
       recallTool(
@@ -1205,13 +1409,24 @@ export class ChatSession {
     let parts = 0;
     let rejected = 0;
     const reasons: string[] = [];
-    const fail = (
+    const fail = async (
       code: "compaction_invalid" | "compaction_rejected",
       why: string,
-    ): CompactionOutcome => {
+    ): Promise<CompactionOutcome> => {
       const reason = cleanText(parts > 0 ? `${why} (after ${parts} part(s) applied)` : why);
       emit({ type: "compaction", phase: "failed", code, reason });
-      if (!signal.aborted) this.holdBack(basis ?? this.estimate(specs), limit.limit);
+      if (!signal.aborted) {
+        // The fallback first: stuck only when even clearing earlier tool outputs cannot help.
+        const was = this.estimate(specs);
+        this.clearEarlierTurns(specs, Math.floor(limit.limit * LOW_WATER_SHARE));
+        // The attempt's estimate, less what the fallback took out.
+        const estimate = (basis ?? was) - (was - this.estimate(specs));
+        const stuck = this.holdBack(estimate, limit.limit);
+        await this.recordFailure({ phase: "failed", code, reason, estimate, limit: limit.limit });
+        if (stuck !== undefined) {
+          await this.recordFailure({ phase: "stuck", reason: stuck, estimate, limit: limit.limit });
+        }
+      }
       return { ok: false, code, reason };
     };
     const sid = this.sid as string;
@@ -1261,6 +1476,7 @@ export class ChatSession {
         record: next,
         since: `m${end}`,
         retainedFrom: res.retainedFrom,
+        conversation: true,
         ...(res.truncated !== undefined
           ? {
               truncated: {
@@ -1296,7 +1512,12 @@ export class ChatSession {
       parts++;
       start = end;
     }
+    // A compaction that applied defines a new context: the fallback's stubs are dropped.
+    this.earlier.clear();
+    if (overBudget) this.clearEarlierTurns(specs, target);
     const after = this.estimate(specs);
+    // Over budget only when the fallback could not bring it under the target either.
+    if (overBudget && after <= target) overBudget = false;
     // Only an over-budget result holds the automatic trigger back; a fitted one is under it.
     const done: CompactionDone = {
       messages: start - start0,
@@ -1308,15 +1529,26 @@ export class ChatSession {
       ...(overBudget ? { overBudget: true as const } : {}),
     };
     emit({ type: "compaction", phase: "done", ...done });
-    if (overBudget) this.holdBack(after, limit.limit);
-    else this.suppressUntil = undefined;
+    if (overBudget) {
+      const stuck = this.holdBack(after, limit.limit);
+      if (stuck !== undefined && !signal.aborted) {
+        await this.recordFailure({
+          phase: "stuck",
+          reason: stuck,
+          estimate: after,
+          limit: limit.limit,
+        });
+      }
+    } else this.suppressUntil = undefined;
     return { ok: true, ...done };
   }
 
   /**
-   * Fit the context `spec` defines to `target` tokens: first a smaller retained-user budget
-   * (halving, down to none), then a smaller record render budget (halving, down to 0; user
-   * items are never dropped by `renderRecord`). Over-budget when even the smallest form is over.
+   * Fit the context `spec` defines to `target` tokens: first a smaller retained budget (halving,
+   * down to the latest reply alone, cut to `MIN_RETAINED`), then a smaller record render budget
+   * (halving, down to `RECORD_MIN` or the budget it started with when that is smaller; user items
+   * are never dropped by `renderRecord`). Over-budget when even the smallest form is over: a
+   * record cut to nothing, or no recent conversation at all, is how a compacted chat forgets.
    */
   private fit(
     spec: ContextSpec,
@@ -1331,7 +1563,6 @@ export class ChatSession {
     if (fits(spec)) return { spec, overBudget: false };
     const withRetention = (budget: number): ContextSpec => {
       const { truncated: _t, ...rest } = spec;
-      if (budget <= 0) return { ...rest, retainedFrom: null };
       const r = retain(compacted, budget, d.estimator);
       return {
         ...rest,
@@ -1345,11 +1576,12 @@ export class ChatSession {
       const s = withRetention(b);
       if (fits(s)) return { spec: s, overBudget: false };
     }
-    const none = withRetention(0);
-    for (let rb = spec.renderBudget; ; rb = Math.floor(rb / 2)) {
-      const s = { ...none, renderBudget: rb };
+    const least = withRetention(MIN_RETAINED);
+    const floor = Math.min(spec.renderBudget, RECORD_MIN);
+    for (let rb = spec.renderBudget; ; rb = Math.max(floor, Math.floor(rb / 2))) {
+      const s = { ...least, renderBudget: rb };
       if (fits(s)) return { spec: s, overBudget: false };
-      if (rb === 0) return { spec: s, overBudget: true };
+      if (rb === floor) return { spec: s, overBudget: true };
     }
   }
 
@@ -1441,7 +1673,14 @@ export class ChatSession {
     // Audit records, not UI state: a call of an aborted or abandoned turn is still reported,
     // because its request went out.
     const web = this.webTools((r) => this.emit({ type: "web_request", ...r }));
-    const tools = [...this.baseTools(client, skill, web), propose];
+    const saved = { tokens: 0, calls: 0 };
+    const tools = [
+      ...this.baseTools(client, skill, web, (x) => {
+        saved.tokens += x.tokens;
+        saved.calls++;
+      }),
+      propose,
+    ];
     this.specCache ??= tools.map((t) => t.spec);
     const system = this.system();
 
@@ -1624,6 +1863,9 @@ export class ChatSession {
       throw result.error ?? new RewireError("loop_provider_error", "the chat turn failed");
     }
     if (result.endedBy === "aborted" && proposal === undefined) throw aborted();
+    if (saved.calls > 0) {
+      emitLive({ type: "tokens_saved", tokens: saved.tokens, calls: saved.calls });
+    }
 
     const added = result.messages.slice(prior.length);
     const last = added[added.length - 1];

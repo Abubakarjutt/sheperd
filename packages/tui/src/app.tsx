@@ -36,6 +36,8 @@ import {
   INDEPENDENCE_NOTICE,
   type LastCompaction,
   lastCompactionOf,
+  type SavedTokens,
+  savedContextLine,
 } from "./compaction-view.js";
 import { listRepoFiles } from "./files.js";
 import type { HeaderInfo, ModelsInfo } from "./header.js";
@@ -308,6 +310,8 @@ export function App(props: AppProps) {
   const [contextInfo, setContextInfo] = useState<ContextInfo | undefined>(undefined);
   /** This session's last compaction result, for `/context`. */
   const lastCompaction = useRef<LastCompaction | undefined>(undefined);
+  /** What the code tools saved this session (its `tokens_saved` events), for `/context`. */
+  const saved = useRef<SavedTokens>({ tokens: 0, calls: 0 });
   /** The Ollama truncation hint was shown (once). */
   const truncationShown = useRef(false);
   /** Bumped on every session swap: a status read for the old session is dropped. */
@@ -447,6 +451,14 @@ export function App(props: AppProps) {
         setEntries((cur) => [...cur, { kind: "line", tone: "warn", text: `⎿ ${e.hint}` }]);
         return;
       }
+      if (e.type === "tokens_saved") {
+        // Counted whenever it arrives; drawn (one dim line) only inside its live turn.
+        const n = (x: number): number => (Number.isFinite(x) && x > 0 ? Math.floor(x) : 0);
+        saved.current = {
+          tokens: saved.current.tokens + n(e.tokens),
+          calls: saved.current.calls + n(e.calls),
+        };
+      }
       if (e.type === "compaction" && e.phase !== "start") {
         const last = lastCompactionOf(e);
         if (last) lastCompaction.current = last;
@@ -554,11 +566,15 @@ export function App(props: AppProps) {
     const s = sessionRef.current;
     const gen = sessionGen.current;
     const view = viewOf(s);
-    if (view === undefined) return note("compaction is not configured for this session");
+    if (view === undefined) {
+      return note(
+        `compaction is not configured for this session · ${savedContextLine(saved.current).text}`,
+      );
+    }
     void statusOf(s).then((status) => {
       if (gen !== sessionGen.current) return;
       if (status === undefined) return note("the context status is not available now", true);
-      setContextInfo({ status, view, last: lastCompaction.current });
+      setContextInfo({ status, view, last: lastCompaction.current, saved: saved.current });
     });
   }, [note]);
 
@@ -600,6 +616,7 @@ export function App(props: AppProps) {
         ]);
         setRegion((r) => r + 1);
         lastCompaction.current = undefined;
+        saved.current = { tokens: 0, calls: 0 };
         resetFiles(); // `/clear` and `/resume` list the repo afresh
       }
       setContext(undefined);
