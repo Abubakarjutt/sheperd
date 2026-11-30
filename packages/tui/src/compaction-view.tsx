@@ -203,6 +203,43 @@ export function contextLines(info: ContextInfo): Line[] {
   } else {
     lines.push({ text: `last compaction: skipped (${last.code}): ${last.reason}`, tone: "warn" });
   }
+  lines.push(...recoveryLines(info));
+  return lines;
+}
+
+/**
+ * Which recovery step is in effect, and the session's latest failed or stuck compaction as the
+ * session file records it (so it is known after a resume too).
+ */
+function recoveryLines(info: ContextInfo): Line[] {
+  const { status, view } = info;
+  const lines: Line[] = [];
+  const cleared = status.fallbackCleared ?? 0;
+  if (cleared > 0) {
+    lines.push({
+      text: `fallback: ${plural(cleared, "earlier tool output")} cleared from the context (compaction could not shrink it; the stored messages keep them)`,
+      tone: "warn",
+    });
+  }
+  if (status.hold === "held") {
+    lines.push({
+      text: "automatic compaction waits for the context to grow before it retries (/compact tries now)",
+      tone: "dim",
+    });
+  } else if (status.hold === "stuck") {
+    lines.push({
+      text: "automatic compaction is off for this window, even after the fallback: /compact, or /clear to start over",
+      tone: "warn",
+    });
+  }
+  const f = view.lastFailure;
+  if (f !== undefined) {
+    const what = f.phase === "stuck" ? "stuck" : `failed (${f.code ?? "?"})`;
+    lines.push({
+      text: `last failure: ${what} at ${f.at.slice(0, 16).replace("T", " ")} · ctx ${kTokens(f.estimate)} / limit ${kTokens(f.limit)} / window ${kTokens(f.window)}: ${f.reason}`,
+      tone: "dim",
+    });
+  }
   return lines;
 }
 

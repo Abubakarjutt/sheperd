@@ -141,7 +141,11 @@ export function clearedLine(e: Extract<ChatEvent, { type: "context_cleared" }>):
   const why =
     e.reason === "limit"
       ? `to fit the context (${kTokens(e.limit)} limit)`
-      : `to fit this model's prompt-reading time (${kTokens(e.limit)} tokens)`;
+      : e.reason === "reading_time"
+        ? `to fit this model's prompt-reading time (${kTokens(e.limit)} tokens)`
+        : e.reason === "window"
+          ? `to fit the model's loaded window (${kTokens(e.limit)} usable)`
+          : `because compaction could not shrink the context (${kTokens(e.limit)} target)`;
   return `⎿ cleared ${n} ${why}`;
 }
 

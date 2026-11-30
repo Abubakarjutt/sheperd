@@ -7,6 +7,7 @@ import {
   type CitedMessage,
   cleanText,
   parseJsonReply,
+  REPLY_TO_CHARS,
   type RiskyOp,
   type VerifyDecision,
   type VerifyRisky,
@@ -135,7 +136,10 @@ function messageLine(id: string, m: CitedMessage | undefined): string {
   if (m === undefined) return `[${cleanText(id)}] (not available)`;
   const where = WHERE[m.scope ?? (m.inWindow ? "window" : "older")];
   // Cleaned content is flattened to one line, so it can never start a `[mN …]` line.
-  return `[${cleanText(id)} ${m.role}, ${where}] ${cut(cleanText(m.content), VERIFY_MESSAGE_CHARS)}`;
+  const line = `[${cleanText(id)} ${m.role}, ${where}] ${cut(cleanText(m.content), VERIFY_MESSAGE_CHARS)}`;
+  if (m.replyTo === undefined) return line;
+  const reply = cleanText(m.replyTo.content).slice(-REPLY_TO_CHARS);
+  return `${line}\n    (replying to ${cleanText(m.replyTo.id)} assistant: ${reply})`;
 }
 
 /**

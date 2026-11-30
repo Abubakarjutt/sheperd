@@ -10,8 +10,14 @@ const KNEE = 32768;
 const GROWTH = 0.6;
 /** The latency candidate needs this many prompt-reading samples. */
 const MIN_PREFILL_SAMPLES = 2;
-/** Recent user messages kept verbatim may take at most this share of the limit. */
+/** Recent conversation kept verbatim may take at most this share of the limit. */
 const RECENT_USER_SHARE = 0.25;
+/**
+ * The latency candidate never goes below this share of the formula (or calibrated) value: with a
+ * prefix cache a turn re-reads only what is new, so the full-context reading time it models is
+ * pessimistic, and a slow local reader must not compact a 32K window every few thousand tokens.
+ */
+const LATENCY_FLOOR_SHARE = 0.5;
 
 export type LimitReason = "calibrated" | "formula" | "latency" | "window" | "override";
 export type LimitCandidate = { reason: LimitReason; value: number };
@@ -47,7 +53,7 @@ export function formulaLimit(window: number): number {
 /**
  * The token count at which the chat session compacts: the smallest candidate (formula or
  * calibrated, the window share, and the latency budget once the prompt-reading speed has
- * `MIN_PREFILL_SAMPLES` samples), never below `COMPACTION_FLOOR` and never above 0.85·W (so a
+ * `MIN_PREFILL_SAMPLES` samples, itself never below half the formula or calibrated value), never below `COMPACTION_FLOOR` and never above 0.85·W (so a
  * window under ~4.8K still compacts before it overflows). A window that is not a positive finite
  * number is treated as `DEFAULT_CONTEXT_WINDOW`. A configured override replaces the computation
  * (floored, not capped: it is explicit). Ties go to the earlier candidate.
@@ -75,7 +81,9 @@ export function compactionLimit(input: CompactionLimitInput): CompactionLimit {
     usable(p.tokensPerSec) &&
     usable(input.latencyBudgetS)
   ) {
-    candidates.push({ reason: "latency", value: floor1k(p.tokensPerSec * input.latencyBudgetS) });
+    const base = (candidates[0] as LimitCandidate).value;
+    const value = Math.max(p.tokensPerSec * input.latencyBudgetS, LATENCY_FLOOR_SHARE * base);
+    candidates.push({ reason: "latency", value: floor1k(value) });
   }
   let best = candidates[0] as LimitCandidate;
   for (const c of candidates) if (c.value < best.value) best = c;

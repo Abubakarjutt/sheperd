@@ -559,6 +559,41 @@ describe("/context", () => {
     expect(text).toContain("  rejected: nope");
   });
 
+  it("says which recovery step is in effect and shows the latest failure from the session file", () => {
+    const lines = contextLines(
+      info({
+        status: { ...STATUS, hold: "stuck", fallbackCleared: 3 },
+        view: {
+          independence: "cross-family",
+          record: record([]),
+          rendered: "",
+          lastFailure: {
+            at: "2026-11-29T10:01:00.000Z",
+            phase: "failed",
+            code: "compaction_rejected",
+            reason: "verifier unavailable: timed out after 180 s",
+            estimate: 72_803,
+            limit: 27_000,
+            window: 32_768,
+          },
+        },
+      }),
+    );
+    const text = lines.map((l) => l.text);
+    expect(text).toContain(
+      "fallback: 3 earlier tool outputs cleared from the context (compaction could not shrink it; the stored messages keep them)",
+    );
+    expect(text).toContain(
+      "automatic compaction is off for this window, even after the fallback: /compact, or /clear to start over",
+    );
+    expect(text.find((l) => l.startsWith("last failure:"))).toBe(
+      "last failure: failed (compaction_rejected) at 2026-11-29 10:01 · ctx 73k / limit 27k / window 33k: verifier unavailable: timed out after 180 s",
+    );
+    // None of it without a failure or a fallback.
+    const quiet = contextLines(info()).map((l) => l.text);
+    expect(quiet.some((l) => l.startsWith("fallback") || l.startsWith("last failure"))).toBe(false);
+  });
+
   it("shows a stale calibration (window changed) and the calibrated reason when it wins", () => {
     const stale = contextLines(
       info({

@@ -250,6 +250,14 @@ describe("context_cleared", () => {
     expect(
       clearedLine({ type: "context_cleared", cleared: 1, limit: 8_000, reason: "reading_time" }),
     ).toBe("⎿ cleared 1 earlier tool output to fit this model's prompt-reading time (8k tokens)");
+    expect(
+      clearedLine({ type: "context_cleared", cleared: 2, limit: 27_852, reason: "window" }),
+    ).toBe("⎿ cleared 2 earlier tool outputs to fit the model's loaded window (28k usable)");
+    expect(
+      clearedLine({ type: "context_cleared", cleared: 1, limit: 16_200, reason: "fallback" }),
+    ).toBe(
+      "⎿ cleared 1 earlier tool output because compaction could not shrink the context (16k target)",
+    );
   });
 });
 

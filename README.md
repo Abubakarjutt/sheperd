@@ -258,13 +258,17 @@ pipeline never compact.
 After a compaction the model sees, in order:
 
 1. the session record: a structured list of goals, constraints, decisions, open questions,
-   preferences, next steps and notes, each with the messages that back it;
-2. your recent messages, kept verbatim (up to `recent_user_tokens`, and at most a quarter of the
-   limit; fewer, or none, when the context must shrink to fit, and the newest one cut in the
-   middle when it alone is over that budget);
+   preferences, next steps and notes, each with the messages that back it, then a recap: the
+   compactor's own prose summary (at most 400 words) of the work so far, its findings, the
+   options it offered and what it recommended, the current state and the next step;
+2. the most recent part of the conversation, verbatim: your messages and the assistant's
+   replies, as real messages in order (up to `recent_user_tokens`, and at most a quarter of the
+   limit). The assistant's tool calls and the tool output are left out. The latest reply is
+   always kept, cut in the middle when it alone is over that budget, so a short answer such as
+   `a` or `yes` still has the question it answers;
 3. every turn after that point.
 
-The older assistant turns and tool output are not kept in the context. The full conversation
+Older turns and all compacted tool output are not kept in the context. The full conversation
 stays on disk, and the chat can search it with `recall`.
 
 It is a record and not a summary, so nothing is lost without a trace:
@@ -285,10 +289,19 @@ It is a record and not a summary, so nothing is lost without a trace:
   decision that rests on tool output with no message of yours behind it. Without that check they are not applied. If the
   check is unavailable, the whole compaction fails.
 - Skill text and `recall` results are never evidence for an edit.
+- A short answer is read against the reply it answers. When you answer an open question with
+  `a`, `yes` or `2`, the compactor resolves the question into a decision citing your message,
+  and the checking model is shown the end of the assistant reply before it, so it can see which
+  option you picked. That reply never speaks for you: it only shows what your answer refers to.
+- The recap is the compactor's prose and is rendered as `Recap (model-written, not from the
+  user)`. It is not checked sentence by sentence, it can never create or change one of your
+  rules, and it is the first thing after notes to be dropped when the record must be shorter.
 - Items are never deleted. Resolved and superseded items move to an archive.
 - If a compaction fails for any reason, the previous record and the full context are kept, and
   the chat carries on. (When a long window is compacted in parts, the parts already applied
-  stay.)
+  stay.) The failure is written to the session file as a `compaction_failed` line (its code, a
+  short reason and the sizes, never message text), and `/context` shows the latest one, also
+  after a resume.
 
 The facts about files and commands (what was read, which commands ran and their exit codes,
 which tool calls failed) are computed by code from the stored messages. The model does not
@@ -319,7 +332,9 @@ Other candidates:
 
 - **Window share.** `0.85·W`, rounded down to the thousand.
 - **Latency.** Once rewire has timed the model reading prompts (2 samples), that rate times
-  `latency_budget_s`. A slow local model compacts sooner. A sample counts only the tokens the
+  `latency_budget_s` (300 s by default), but never less than half the formula (or calibrated)
+  value. A slow local model compacts sooner, but not every few thousand tokens: with a prefix
+  cache a turn reads only what is new, so the full-context reading time is a pessimistic guide. A sample counts only the tokens the
   server had to read: when a request starts with the whole previous one, a server with a prefix
   cache (Ollama) reads only what was added, so rewire divides only that by the time to the first
   streamed chunk (reasoning included). A read of under 1,000 new tokens is not a sample.
@@ -333,9 +348,16 @@ this; it is at least 4,096 and is not capped. The window is asked of the provide
 loaded context, or a built-in table for Anthropic and OpenAI).
 
 Compaction aims to leave the context at no more than half the limit, with room for the message
-being sent, keeping fewer recent messages and then a shorter record until it fits. Your own rules are
-never dropped from the record, so when they alone are too big the compaction still applies, and
-automatic compaction is held back (` · held`, or ` · stuck`).
+being sent, keeping fewer recent messages (down to the latest reply alone) and then a shorter
+record (down to 1,000 tokens, never to nothing) until it fits. Your own rules are never dropped
+from the record, so when they alone are too big the compaction still applies.
+
+When a compaction fails, or applies but cannot bring the context under its target, rewire falls
+back to clearing the tool output of earlier turns from what the model sees, oldest first (the
+same fixed stub as inside a turn, below). That needs no model call and changes neither the
+record nor the stored messages. Only when even that cannot help is automatic compaction held
+back (` · held`) or, past half-way from the limit to the window, turned off for the window
+(` · stuck`). `/context` says which step is in effect.
 
 ### Inside one turn
 
@@ -363,19 +385,28 @@ one dim line per clearing, for example
 **Prefill guard (Ollama).** A local model can read slowly: at 90 tokens a second a 107K-token
 prompt takes about 20 minutes, which is past the reply timeout. Once rewire has measured the
 chat model's reading speed, it checks each call: if the estimated prompt would take more than
-80% of the reply timeout to read, it clears more, down to only the most recent result. If even
-that is too large, the request is not sent and the turn ends at once with `ollama_timeout`,
+80% of the reply timeout to read, it clears more, down to only the most recent result. This and the
+window check below may also clear earlier turns' tool output (never this turn's most recent
+result). If even that is too large, the request is not sent and the turn ends at once with
+`ollama_timeout`,
 whose message starts `not sent:` and gives the estimated tokens, the measured speed and the
 reading time against the reply timeout. Run `/compact`, ask for less at a time
 (read with offset and limit), or raise the reply timeout. The guard counts the whole prompt,
 even when part of it may be cached, because Ollama does not keep the cache of a very large
 prompt reliably.
 
+**Never past the loaded window.** A server cuts a prompt longer than the context it loaded the
+model with from the front, which drops the system prompt and the record first. So before each
+call rewire checks the estimate against 85% of the model's loaded window (re-read from Ollama
+after the first turn and after a reload). Over it, it clears tool output from earlier turns as
+well as this one, oldest first, down to 60% of the limit. If the request still does not fit
+(one message alone can be too large), it is not sent: the turn ends with `context_overflow`.
+
 ### `models.toml`
 
 ```toml
 [compaction]
-latency_budget_s = 60        # 5 to 3600; seconds to read a full context
+latency_budget_s = 300       # 5 to 3600; seconds to read a full context
 recent_user_tokens = 20000   # 1000 to 200000; your recent messages kept verbatim
 
 [compaction.models."ollama:qwen3:32b"]
@@ -386,10 +417,10 @@ All keys are optional. Unknown keys are an error (`models_file_invalid`).
 
 ### Commands and the status line
 
-| Command            | What it does                                                                                                                                                                                                                 |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/compact [focus]` | Compact now. The optional focus tells the compactor what to keep. Not available during a run. Esc cancels.                                                                                                                   |
-| `/context`         | Show the limit and how it was chosen, the window, the record counts, the tokens the code tools saved this session (once they saved some), the last compaction and the record itself. Scroll with the arrow keys, Esc closes. |
+| Command            | What it does                                                                                                                                                                                                                                                                      |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/compact [focus]` | Compact now. The optional focus tells the compactor what to keep. Not available during a run. Esc cancels.                                                                                                                                                                        |
+| `/context`         | Show the limit and how it was chosen, the window, the record counts, the tokens the code tools saved this session (once they saved some), the last compaction, the recovery step in effect and the latest failure, and the record itself. Scroll with the arrow keys, Esc closes. |
 
 The status line shows `ctx 61k/74k (f)`: the context size, the limit, and why the limit is that
 value: `f` formula, `l` latency, `c` calibrated, `w` window share, `o` override. The size is dim,
@@ -807,26 +838,27 @@ interactive session); `rewire --help` prints it and exits 0.
 
 Errors carry a stable code. The ones added with interactive mode and skills:
 
-| code                              | meaning                                                                             |
-| --------------------------------- | ----------------------------------------------------------------------------------- |
-| `tui_requires_tty`                | `rewire chat` needs a terminal. Exit 1.                                             |
-| `tui_render_failed`               | The terminal UI failed to render.                                                   |
-| `skill_invalid`                   | A skill is malformed or over a limit (name, description, size, symlink).            |
-| `trust_store_unreadable`          | `trusted-skills.json` is unreadable: repo skills are not loaded; the session opens. |
-| `trust_store_locked`              | Another rewire process holds the trust store lock.                                  |
-| `session_corrupt`                 | A stored session file is damaged.                                                   |
-| `session_locked`                  | Another rewire process is writing this session; retry shortly.                      |
-| `session_not_found`               | `/resume` named a session that is not stored.                                       |
-| `session_disposed`                | The session was closed and can't take more turns.                                   |
-| `session_store_unsafe`            | `.rewire/sessions/` is not a plain directory owned by you (for example a symlink).  |
-| `run_in_progress`                 | A gated run is already active; only one runs at a time.                             |
-| `stopped_by_user`                 | You chose stop at a checkpoint. The run escalates (exit 2).                         |
-| `aborted`                         | You pressed Esc or Ctrl-C during a chat turn; the turn is not stored.               |
-| `provider_stream_callback_failed` | A streaming reply's display callback threw; the chat call fails.                    |
-| `compaction_invalid`              | A compaction's output or an edit to the record was invalid; the context is kept.    |
-| `compaction_rejected`             | A compaction broke a rule or its independent check was unavailable; context kept.   |
-| `calibration_failed`              | `rewire calibrate` could not finish (bad model, paid gate, truncation, errors).     |
-| `context_window_unknown`          | The model ref has no known provider, so no context window can be found.             |
+| code                              | meaning                                                                                             |
+| --------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `tui_requires_tty`                | `rewire chat` needs a terminal. Exit 1.                                                             |
+| `tui_render_failed`               | The terminal UI failed to render.                                                                   |
+| `skill_invalid`                   | A skill is malformed or over a limit (name, description, size, symlink).                            |
+| `trust_store_unreadable`          | `trusted-skills.json` is unreadable: repo skills are not loaded; the session opens.                 |
+| `trust_store_locked`              | Another rewire process holds the trust store lock.                                                  |
+| `session_corrupt`                 | A stored session file is damaged.                                                                   |
+| `session_locked`                  | Another rewire process is writing this session; retry shortly.                                      |
+| `session_not_found`               | `/resume` named a session that is not stored.                                                       |
+| `session_disposed`                | The session was closed and can't take more turns.                                                   |
+| `session_store_unsafe`            | `.rewire/sessions/` is not a plain directory owned by you (for example a symlink).                  |
+| `run_in_progress`                 | A gated run is already active; only one runs at a time.                                             |
+| `stopped_by_user`                 | You chose stop at a checkpoint. The run escalates (exit 2).                                         |
+| `aborted`                         | You pressed Esc or Ctrl-C during a chat turn; the turn is not stored.                               |
+| `provider_stream_callback_failed` | A streaming reply's display callback threw; the chat call fails.                                    |
+| `compaction_invalid`              | A compaction's output or an edit to the record was invalid; the context is kept.                    |
+| `compaction_rejected`             | A compaction broke a rule or its independent check was unavailable; context kept.                   |
+| `calibration_failed`              | `rewire calibrate` could not finish (bad model, paid gate, truncation, errors).                     |
+| `context_window_unknown`          | The model ref has no known provider, so no context window can be found.                             |
+| `context_overflow`                | A chat request would not fit the model's loaded window even with old tool output cleared; not sent. |
 
 ### Run directory
 

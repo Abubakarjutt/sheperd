@@ -25,6 +25,9 @@ export const PATH_MAX = 500;
 export const ERROR_MESSAGE_MAX = 300;
 export const RUNS_MAX = 50;
 export const RUN_FIELD_MAX = 200;
+/** The recap's length: at most this many words, and this many characters. */
+export const RECAP_WORDS_MAX = 400;
+export const RECAP_MAX = 3000;
 
 /** A stored message's stable id (`m<n>`, assigned by `SessionStore`). */
 export const MessageId = z.string().regex(/^m(?:0|[1-9]\d*)$/);
@@ -142,6 +145,12 @@ export const SessionRecord = z
     compactions: z.number().int().nonnegative(),
     /** User messages still citable after a rejected op (absent in older records). */
     pending: z.array(PendingCitation).max(PENDING_MAX).default([]),
+    /**
+     * The compactor's prose summary of the session so far (work done, findings, options offered
+     * and the recommendation, current state, next step), rewritten at every compaction. Model
+     * written and unchecked: never an item, never the user's, rendered as such. One line.
+     */
+    recap: z.string().max(RECAP_MAX).optional(),
   })
   .strict()
   .superRefine((r, ctx) => {
@@ -388,8 +397,11 @@ export type RenderResult = {
   /** True when the user items alone exceed the budget (they are all rendered anyway). */
   overBudget: boolean;
   /** Entries left out to fit the budget. */
-  dropped: { observed: number; notes: number; inferred: number };
+  dropped: { observed: number; notes: number; recap: number; inferred: number };
 };
+
+/** The recap's section title: it is the compactor's prose, not a checked item. */
+export const RECAP_TITLE = "Recap (model-written, not from the user)";
 
 /**
  * An inline code span no value can break out of: the fence is one backtick longer than the
@@ -455,9 +467,12 @@ const tokens = (s: string): number => Math.ceil(s.length / 4);
  * `- [<source> <evidence ids>] text — reason`; an inferred item no user message supports is
  * tagged `[inferred, not from the user <ids>]`. The archive is never rendered.
  *
+ * The recap, when there is one, follows the items as `## Recap (model-written, not from the
+ * user)`, one line.
+ *
  * To fit `budgetTokens` (chars / 4) entries are dropped in this order: observed entries oldest
  * first (interleaved across files, commands, runs and errors by their relative age), then
- * inferred notes oldest first, then the other inferred items oldest first. `user` items are
+ * inferred notes oldest first, then the recap, then the other inferred items oldest first. `user` items are
  * never dropped: when they alone exceed the budget they are all rendered and `overBudget` is set.
  */
 export function renderRecord(record: SessionRecord, budgetTokens: number): RenderResult {
@@ -470,6 +485,7 @@ export function renderRecord(record: SessionRecord, budgetTokens: number): Rende
     .sort((a, b) => a.rank - b.rank || a.order - b.order)
     .map((o) => o.idx);
   const dropObs = new Set<number>();
+  let dropRecap = false;
 
   const build = (): string => {
     const parts: string[] = [];
@@ -477,6 +493,7 @@ export function renderRecord(record: SessionRecord, budgetTokens: number): Rende
       const lines = active.filter((i) => s.kinds.includes(i.kind) && !drop.has(i)).map(itemLine);
       if (lines.length > 0) parts.push(`## ${s.title}\n${lines.join("\n")}`);
     }
+    if (record.recap && !dropRecap) parts.push(`## ${RECAP_TITLE}\n${flatten(record.recap)}`);
     const o = obs.filter((_, i) => !dropObs.has(i)).map((x) => x.line);
     if (o.length > 0) parts.push(`## Observed\n${o.join("\n")}`);
     return parts.join("\n\n");
@@ -484,7 +501,7 @@ export function renderRecord(record: SessionRecord, budgetTokens: number): Rende
 
   const notes = active.filter((i) => i.source === "inferred" && i.kind === "note");
   const others = active.filter((i) => i.source === "inferred" && i.kind !== "note");
-  const dropped = { observed: 0, notes: 0, inferred: 0 };
+  const dropped = { observed: 0, notes: 0, recap: 0, inferred: 0 };
   let text = build();
   for (const idx of obsOrder) {
     if (tokens(text) <= budgetTokens) break;
@@ -492,16 +509,22 @@ export function renderRecord(record: SessionRecord, budgetTokens: number): Rende
     dropped.observed++;
     text = build();
   }
-  for (const [list, key] of [
-    [notes, "notes"],
-    [others, "inferred"],
-  ] as const) {
-    for (const i of list) {
-      if (tokens(text) <= budgetTokens) break;
-      drop.add(i);
-      dropped[key]++;
-      text = build();
-    }
+  for (const i of notes) {
+    if (tokens(text) <= budgetTokens) break;
+    drop.add(i);
+    dropped.notes++;
+    text = build();
+  }
+  if (record.recap && tokens(text) > budgetTokens) {
+    dropRecap = true;
+    dropped.recap = 1;
+    text = build();
+  }
+  for (const i of others) {
+    if (tokens(text) <= budgetTokens) break;
+    drop.add(i);
+    dropped.inferred++;
+    text = build();
   }
   return { text, overBudget: tokens(text) > budgetTokens, dropped };
 }
