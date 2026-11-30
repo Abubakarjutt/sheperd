@@ -1115,12 +1115,21 @@ describe.skipIf(!sandboxAvailable())("live turn with a real ChatSession", () => 
             return [];
           }
         })()
-          .map((n) => readFileSync(join(dir, n), "utf8"))
+          .filter((n) => n.endsWith(".jsonl"))
+          .map((n) => {
+            try {
+              return readFileSync(join(dir, n), "utf8");
+            } catch {
+              return "";
+            }
+          })
           .join("");
       expect(stored()).not.toContain("first");
       await send(v, "second");
       await waitText(v, "second answer", 30_000);
       await until(() => stored().includes("second answer"), "the second turn to be stored");
+      // history() is updated once the store's append resolves, just after the file write.
+      await until(() => session.history().length === 2, "the second turn in history");
       expect(stored()).not.toContain("first");
       expect(stored()).not.toContain("partial reply");
       expect(session.history().map((h) => h.content)).toEqual(["second", "second answer"]);
