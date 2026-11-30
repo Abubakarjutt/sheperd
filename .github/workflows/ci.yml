@@ -1,8 +1,11 @@
 name: ci
 
 on:
+  # Pull requests are tested once, by the pull_request run; pushes are tested only on main.
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
