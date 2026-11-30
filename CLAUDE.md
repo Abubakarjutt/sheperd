@@ -21,7 +21,7 @@ pnpm -r --workspace-concurrency=1 test    # = pnpm test; CI runs tests serially
 pnpm biome check .                        # = pnpm lint (biome is both linter and formatter)
 ```
 
-CI (`.github/workflows/ci.yml`) runs exactly these commands on Ubuntu and macOS, then runs the npm package smoke test (`scripts/npm/build.mjs`, `scripts/npm/smoke.mjs`).
+CI runs these commands on Ubuntu and macOS, split across machines (design decision #49): `.github/workflows/ci.yml` has, per OS, a `packages` job (cargo tests, every package's tests except the pipeline's `test/e2e/` files, then the npm package smoke test with `scripts/npm/build.mjs` and `scripts/npm/smoke.mjs`) and five `e2e` jobs (`vitest run test/e2e --shard=k/5`), all set up by `.github/actions/setup`; `.github/workflows/lint.yml` runs `biome check`. Changes to Markdown, `docs/` or `npm/sheperd/package.json` alone run lint only. The pipeline's end-to-end tests live in `packages/pipeline/test/e2e/` (shared helpers in `helpers.ts`); shards are balanced by file count, so add a new test to the lightest file, or add a file and raise `E2E_SHARDS` and the matrix's `e2e` parts together.
 
 Single package, file or test:
 
