@@ -30,9 +30,11 @@ import {
   type ProviderSettings,
   resolveOllamaTimeout,
 } from "@rewire/providers";
+import { publishLines } from "@rewire/session";
 import { exitCodeFor } from "./exit.js";
 import { type FauxScript, loadFauxScript } from "./faux.js";
 import { discoverModels } from "./models.js";
+import { autoPublisher, publishStorePath } from "./publish.js";
 import { headlessLine } from "./render-headless.js";
 import { escalationDetail, escalationHint, finalLine, renderEvent } from "./render-interactive.js";
 import { oneLine } from "./sanitize.js";
@@ -54,6 +56,8 @@ export type RunOptions = {
   answer?: string | undefined;
   /** `rewire plan <file>`: run this Markdown plan (design decision #52) instead of one task. */
   planFile?: string | undefined;
+  /** `--no-publish`: this run is not pushed even when publishing is on for the repo (#53). */
+  noPublish?: boolean | undefined;
 };
 
 export type RunIo = {
@@ -64,6 +68,8 @@ export type RunIo = {
   cwd: string;
   /** Test seam: appends the faux note to the report (default {@link markFauxReport}). */
   markReport?: (reportPath: string) => Promise<void>;
+  /** Test seam: the auto-publish step (default: the user's setting for the repo, #53). */
+  publish?: (outcome: RunOutcome) => Promise<RunOutcome>;
 };
 
 const TASK_MAX_BYTES = 1024 * 1024;
@@ -400,7 +406,7 @@ export async function runCommand(
     ...webOption(webAccess(models, io.env, faux !== undefined)),
   };
   // A plan (#52) asks nothing: its tasks' open questions become rulings.
-  const outcome: RunOutcome =
+  let outcome: RunOutcome =
     plan || planResume
       ? await runPlan({
           ...shared,
@@ -416,6 +422,14 @@ export async function runCommand(
           ...(resume ? { resume: resume.resume } : {}),
         });
 
+  // Auto-publish (#53): the user's per-project setting; never for faux self-tests or --no-publish.
+  const publish =
+    io.publish ??
+    (faux ? undefined : autoPublisher(publishStorePath(xdgDirs(io.env).xdgConfig), repo));
+  if (publish && o.noPublish !== true && outcome.status === "verified" && !signal.aborted) {
+    outcome = await publish(outcome);
+  }
+
   // runPipeline has no provenance flag: the CLI appends the faux note to the report it wrote.
   let markFailure: string | undefined;
   if (faux && outcome.reportPath !== "") {
@@ -426,7 +440,7 @@ export async function runCommand(
     }
   }
 
-  const summary = [finalLine(outcome), ...escalationDetail(outcome)];
+  const summary = [finalLine(outcome), ...publishLines(outcome), ...escalationDetail(outcome)];
   const hint = escalationHint(outcome);
   if (hint) summary.push(hint);
   if (outcome.plan && outcome.status === "escalated") {

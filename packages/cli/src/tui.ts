@@ -44,6 +44,7 @@ import { loadFauxScript } from "./faux.js";
 import { isInteractive, tuiRequiresTty } from "./interactive.js";
 import { MemoryControl } from "./memory-control.js";
 import { effectivePlatform } from "./platform.js";
+import { autoPublisher, publishStorePath } from "./publish.js";
 import { ghIssueCreate, readFailureReport } from "./report-command.js";
 import { RoutingControl } from "./routing-control.js";
 import {
@@ -312,7 +313,8 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
         skills,
         agentsNotes: () => memory.notes(),
         ...web,
-        ...(faux ? { faux: true } : {}),
+        // Auto-publish (#53) never applies to faux self-tests.
+        ...(faux ? { faux: true } : { publish: autoPublisher(publishStorePath(xdgConfig), repo) }),
       }),
     memory,
     loadPlan: (path) => loadPlanFile(resolve(repo, path)),

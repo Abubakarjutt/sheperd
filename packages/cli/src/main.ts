@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { CALIBRATE_USAGE, calibrateCommand } from "./calibrate.js";
 import { runDoctor } from "./doctor.js";
@@ -6,23 +7,26 @@ import { INDEX_USAGE, indexCommand } from "./index-command.js";
 import { isInteractive, tuiRequiresTty } from "./interactive.js";
 import { MEMORY_USAGE, memoryCommand } from "./memory-command.js";
 import { effectivePlatform, isSupported, PLATFORM_MESSAGE } from "./platform.js";
+import { PUBLISH_USAGE, publishCommand, publishStorePath } from "./publish.js";
 import { REPORT_USAGE, reportCommand } from "./report-command.js";
 import { formatError, runCommand } from "./run.js";
 import { oneLine } from "./sanitize.js";
 import { installSigint, onProcessSigint } from "./sigint.js";
 import { SKILLS_USAGE, skillsCommand } from "./skills-command.js";
+import { xdgDirs } from "./xdg.js";
 
 const USAGE = `usage:
   rewire                      (on a terminal: the interactive session)
   rewire chat [--repo <path>] [--models <file>]
-  rewire run <task> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
-  rewire run --task-file <path> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
-  rewire run --resume <run-id> --answer <text> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
-  rewire plan <file> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
+  rewire run <task> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory] [--no-publish]
+  rewire run --task-file <path> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory] [--no-publish]
+  rewire run --resume <run-id> --answer <text> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory] [--no-publish]
+  rewire plan <file> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory] [--no-publish]
   rewire plan --resume <plan-id> --answer <text> [--repo <path>] [--models <file>] [--headless]
   rewire doctor [--models <file>] [--repo <path>]
   rewire index [--repo <path>] [--rebuild]
   rewire report <run-id> [--repo <path>]
+  rewire publish [status|push|pr|off] [--remote <name>] [--base <branch>] [--draft] [--repo <path>]
   rewire skills [list|search <words>|on <name>|off <name>|install <source>] [--repo <path>]
   rewire memory [show|trust|remember [--global] <note>|forget <id>] [--repo <path>]
   rewire calibrate <provider:model> [--max <tokens>] [--yes] [--models <file>] [--fresh]
@@ -51,6 +55,7 @@ async function main(argv: string[]): Promise<number> {
   if (command === "report") return await report(rest);
   if (command === "skills") return await skills(rest);
   if (command === "memory") return await memory(rest);
+  if (command === "publish") return await publish(rest);
   if (command !== "run" && command !== "plan" && command !== "doctor") {
     process.stderr.write(`unknown command: ${JSON.stringify(command.slice(0, 40))}\n${USAGE}`);
     return 1;
@@ -66,6 +71,7 @@ async function main(argv: string[]): Promise<number> {
         headless: { type: "boolean", default: false },
         "no-web": { type: "boolean", default: false },
         "no-memory": { type: "boolean", default: false },
+        "no-publish": { type: "boolean", default: false },
         resume: { type: "string" },
         answer: { type: "string" },
       },
@@ -108,6 +114,7 @@ async function main(argv: string[]): Promise<number> {
         headless: values.headless === true,
         noWeb: values["no-web"] === true,
         noMemory: values["no-memory"] === true,
+        noPublish: values["no-publish"] === true,
         resume: values.resume,
         answer: values.answer,
       },
@@ -294,6 +301,48 @@ async function memory(args: string[]): Promise<number> {
       },
     );
   } catch (e) {
+    process.stderr.write(`${formatError(e)}\n`);
+    return 1;
+  }
+}
+
+/** `rewire publish …` (#53): turn auto-publish of verified runs on or off for a repo. */
+async function publish(args: string[]): Promise<number> {
+  try {
+    const { values, positionals } = parseArgs({
+      args,
+      allowPositionals: true,
+      options: {
+        repo: { type: "string" },
+        remote: { type: "string" },
+        base: { type: "string" },
+        draft: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+    if (values.help === true) {
+      process.stdout.write(PUBLISH_USAGE);
+      return 0;
+    }
+    if (positionals.length > 1) {
+      process.stderr.write(PUBLISH_USAGE);
+      return 1;
+    }
+    return await publishCommand(
+      {
+        action: positionals[0],
+        repo: resolve(process.cwd(), values.repo ?? "."),
+        remote: values.remote,
+        base: values.base,
+        draft: values.draft === true,
+      },
+      { stdout: process.stdout, store: publishStorePath(xdgDirs(process.env).xdgConfig) },
+    );
+  } catch (e) {
+    if (e instanceof Error && (e as NodeJS.ErrnoException).code?.startsWith("ERR_PARSE_ARGS")) {
+      process.stderr.write(`${oneLine(e.message, 300)}\n${PUBLISH_USAGE}`);
+      return 1;
+    }
     process.stderr.write(`${formatError(e)}\n`);
     return 1;
   }

@@ -188,6 +188,11 @@ export type RunOutcome = {
   failureReport?: string;
   /** Set for a plan (design decision #52): `runId` is then the plan's id. */
   plan?: { title: string; done: number; total: number };
+  /**
+   * Set by the CLI after a verified run when the user turned auto-publish on for the repo (design
+   * decision #53): the remote the branch went to, the pull request, or why it was not published.
+   */
+  published?: { remote: string; pushed: boolean; prUrl?: string; error?: string };
 };
 
 /** Every gate the policy can name, by name. Policy order decides the run order. */

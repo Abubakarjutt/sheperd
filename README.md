@@ -1001,13 +1001,14 @@ read the plan report.
 ```sh
 rewire                                     # interactive session (on a TTY)
 rewire chat [--repo <path>] [--models <file>]
-rewire run "add a --json flag to the export command" [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
+rewire run "add a --json flag to the export command" [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory] [--no-publish]
 rewire run --task-file task.md [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
 rewire run --resume <run-id> --answer <text> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
 rewire plan <file> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]   # see "Plans"
 rewire plan --resume <plan-id> --answer <text> [--repo <path>] [--models <file>] [--headless]
 rewire index [--repo <path>] [--rebuild]   # build or refresh the code index (see "Code navigation")
 rewire report <run-id> [--repo <path>]     # show a failed run's report; file it as an issue on your yes
+rewire publish [status|push|pr|off]        # push verified runs, or open PRs, automatically (see "Publishing verified runs")
 rewire skills [list|search|on|off|install] # find, install and turn on skills per project (see "Skills")
 rewire memory [show|trust|remember|forget] # the AGENTS.md notes (see "Memory: AGENTS.md")
 ```
@@ -1017,7 +1018,36 @@ rewire memory [show|trust|remember|forget] # the AGENTS.md notes (see "Memory: A
 `--headless` never asks questions (an ambiguous task escalates with reason
 `clarification_required`) and writes machine-readable events to stdout and the human summary to
 stderr. `--no-web` turns web access off for the run (see "Web access"). `--no-memory` leaves the
-AGENTS.md notes out of the run (see "Memory: AGENTS.md").
+AGENTS.md notes out of the run (see "Memory: AGENTS.md"). `--no-publish` does not push this run
+even when publishing is on (see "Publishing verified runs").
+
+### Publishing verified runs
+
+A verified run or plan is committed to its local `rewire/<id>` branch and nothing more, unless you
+turn on publishing for the project. Then each verified branch is pushed, and optionally gets a pull
+request, as soon as the run ends, with no prompt:
+
+```sh
+rewire publish push            # push each verified rewire/<id> branch to origin
+rewire publish pr [--draft]    # push it and open a pull request (gh) with the run's report as body
+rewire publish                 # show the setting for this repo
+rewire publish off
+```
+
+`--remote <name>` picks another remote; `--base <branch>` sets the pull request's base (by default
+the branch your checkout is on, when the remote has it, else the repository's default). The
+setting is yours, in `$XDG_CONFIG_HOME/rewire/publish.json` keyed by the repo's real path, so
+nothing inside a repo can turn it on. It applies to `rewire run`, `rewire plan` and the TUI;
+`--no-publish` skips it for one run.
+
+What is pushed is narrow: only a verified run's `rewire/<id>` branch, to the branch of the same
+name, never forced (if the remote's branch has other commits, the push fails and says so), never
+your checked-out branch, and never an escalated or interrupted run, or a faux self-test. Git hooks
+are off for the push (`core.hooksPath=/dev/null`, `--no-verify`), so a hook file the run's own
+code wrote (a `.husky/pre-push`, say) never runs outside the sandbox. The push and `gh` run in the
+rewire process with your own credentials; no model gets network access or those credentials. A
+failed push or pull request never changes the run's result: the run stays verified, and the
+summary says what failed and the `git push` to run by hand.
 
 ### Failure reports
 
@@ -1075,6 +1105,7 @@ Errors carry a stable code. The ones added with interactive mode and skills:
 | `run_not_resumable`               | `--resume` named a run that cannot continue (verified, or escalated before its tests were frozen).          |
 | `plan_invalid`                    | A plan has no `## Task N: <title>` sections, an empty task, or more than 30 tasks.                          |
 | `install_changed`                 | rewire was upgraded, renamed or removed while a session was open: quit, start `rewire` again, `/resume`.    |
+| `publish_store_unreadable`        | `publish.json` is unreadable: the verified run is not published, and the summary says so.                   |
 | `plan_not_resumable`              | `--resume` named a plan that is not stopped at a question (verified, running, or unknown).                  |
 | `report_not_found`                | `rewire report` named a run with no failure report.                                                         |
 | `report_not_filed`                | `gh issue create` failed or `gh` is not installed; nothing was filed.                                       |

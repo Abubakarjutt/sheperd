@@ -243,6 +243,52 @@ describe("RunController plans (#52)", () => {
   });
 });
 
+describe("RunController auto-publish (#53)", () => {
+  const ctl = (status: "verified" | "escalated", calls: RunOutcome[]) =>
+    new RunController({
+      repo: "/repo",
+      routing: ROUTING,
+      providers: () => {
+        throw new Error("unused");
+      },
+      policy: DEFAULT_POLICY,
+      pipeline: async () => outcome({ status, branch: "rewire/r1" }),
+      publish: async (o) => {
+        calls.push(o);
+        return { ...o, published: { remote: "origin", pushed: true, prUrl: "https://x/pull/1" } };
+      },
+    });
+
+  test("a verified run is published and the note says where", async () => {
+    const calls: RunOutcome[] = [];
+    const out = await ctl("verified", calls).start("t", { checkpoints: NONE }).done;
+    expect(calls).toHaveLength(1);
+    const msg = outcomeMessage(out);
+    expect(msg).toContain("Pushed: rewire/r1 to origin");
+    expect(msg).toContain("Pull request: https://x/pull/1");
+  });
+
+  test("an escalated run is never published", async () => {
+    const calls: RunOutcome[] = [];
+    await ctl("escalated", calls).start("t", { checkpoints: NONE }).done;
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a failed publish keeps the run verified and says how to push by hand", () => {
+    const msg = outcomeMessage({
+      runId: "r1",
+      status: "verified",
+      branch: "rewire/r1",
+      worktree: "",
+      reportPath: "",
+      published: { remote: "origin", pushed: false, error: "git push failed: denied" },
+    });
+    expect(msg).toContain("Run r1 verified.");
+    expect(msg).toContain("Not published: git push failed: denied");
+    expect(msg).toContain("git push origin rewire/r1");
+  });
+});
+
 describe("RunController (fake pipeline)", () => {
   test("a second start while the first is running throws run_in_progress", async () => {
     const c = controller(fakePipeline());

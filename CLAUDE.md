@@ -112,6 +112,7 @@ Package dependency direction, from bottom to top: `core`, then `web`, `policy` a
   - `doctor` prints a `web` line (`doctor-web.ts`): the search backend and the env var name it found, never a value, plus the policy state.
   - `run --no-web` adds `[web] enabled = false` as the run-layer policy; the bench passes it on every run.
   - `rewire plan <file>` and `rewire plan --resume <plan-id> --answer <text>` run plans (#52); the TUI has `/plan <file>`, the chat `propose_plan`, and `/continue` resumes a stopped plan.
+  - `rewire publish [status|push|pr|off]` (`publish.ts`, design decision #53): per-project opt-in, in the user's `publish.json`, to push each verified `rewire/<id>` branch (never forced, git hooks off) and optionally `gh pr create`; wired through `RunControllerOptions.publish` and `runCommand`; `run --no-publish` skips one run.
   - `run --no-memory` leaves the AGENTS.md notes out (the bench passes it too); `rewire memory [show|trust|remember|forget]` (`memory-command.ts`) and the TUI's `/memory`, `/remember`, `/forget` go through `MemoryControl` (`memory-control.ts`).
   - Exit codes: 0 only when verified, 1 for usage or prerequisite errors, 2 when the run escalates, 130 on a forced quit.
   - `--headless` writes events to stdout and the summary to stderr.

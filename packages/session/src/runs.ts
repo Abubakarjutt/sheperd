@@ -68,6 +68,11 @@ export type RunControllerOptions = {
   pipeline?: (input: RunPipelineInput) => Promise<RunOutcome>;
   /** Test seam; defaults to `runPlan`. */
   planner?: (input: PlanInput) => Promise<RunOutcome>;
+  /**
+   * Auto-publish (design decision #53): given the finished outcome, pushes a verified branch
+   * (and maybe opens a pull request) and returns the outcome with `published` set. Must not throw.
+   */
+  publish?: (outcome: RunOutcome) => Promise<RunOutcome>;
 };
 
 /** A plan's id (design decision #52): `/continue` on one resumes the plan, not a single run. */
@@ -241,9 +246,13 @@ export class RunController {
 
     const done = (async (): Promise<RunOutcome> => {
       try {
-        return await Promise.resolve().then(() =>
+        const outcome = await Promise.resolve().then(() =>
           opts.plan || resumePlan ? asPlan() : pipeline(input),
         );
+        if (outcome.status !== "verified" || !this.opts.publish || ac.signal.aborted) {
+          return outcome;
+        }
+        return await this.opts.publish(outcome);
       } catch (e) {
         return thrownOutcome(e, runId, ac.signal.aborted);
       } finally {
@@ -310,7 +319,7 @@ export function outcomeMessage(o: RunOutcome): string {
   const id = o.runId ? ` ${o.runId}` : "";
   const report = o.reportPath ? `Report: ${o.reportPath}` : "Report: none (no report was written)";
   if (o.status === "verified") {
-    return [`Run${id} verified.`, `Branch: ${o.branch}`, report].join("\n");
+    return [`Run${id} verified.`, `Branch: ${o.branch}`, ...publishLines(o), report].join("\n");
   }
   const esc = o.escalation;
   const lines = [`Run${id} escalated (${esc?.reason ?? "unknown"}).`];
@@ -328,6 +337,7 @@ function planMessage(o: RunOutcome, p: NonNullable<RunOutcome["plan"]>): string 
     return [
       `Plan ${o.runId} verified: ${p.total} of ${p.total} tasks and the whole-branch review.`,
       `Branch: ${o.branch}`,
+      ...publishLines(o),
       report,
     ].join("\n");
   }
@@ -338,4 +348,18 @@ function planMessage(o: RunOutcome, p: NonNullable<RunOutcome["plan"]>): string 
   if (esc?.question) lines.push(`Question: ${esc.question}`);
   lines.push(`Branch so far: ${o.branch}`, report);
   return lines.join("\n");
+}
+
+/** What auto-publish (#53) did with a verified branch, one fact per line; none when it was off. */
+export function publishLines(o: RunOutcome): string[] {
+  const p = o.published;
+  if (!p) return [];
+  const lines: string[] = [];
+  if (p.pushed) lines.push(`Pushed: ${o.branch} to ${p.remote}`);
+  if (p.prUrl) lines.push(`Pull request: ${p.prUrl}`);
+  if (p.error) {
+    lines.push(`Not published: ${p.error}`);
+    if (!p.pushed && p.remote) lines.push(`Push it yourself: git push ${p.remote} ${o.branch}`);
+  }
+  return lines;
 }
