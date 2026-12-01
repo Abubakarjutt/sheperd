@@ -189,3 +189,52 @@ describe("review stages (real names from packages/reviewers)", () => {
     expect(run(rev, rev, rev).revisions).toBe(3);
   });
 });
+
+describe("auto-publish on the board (#53)", () => {
+  const ts = "2026-12-01T00:00:00.000Z";
+  it("shows the push while it runs, then the pull request and auto-merge", () => {
+    let s = reduceBoard(initialBoard(), {
+      type: "publish_start",
+      runId: "r1",
+      ts,
+      branch: "rewire/r1",
+      remote: "origin",
+      progress: false,
+    });
+    expect(s.publish).toBe("Pushing rewire/r1 to origin…");
+    s = reduceBoard(s, {
+      type: "publish_end",
+      runId: "r1",
+      ts,
+      branch: "rewire/r1",
+      remote: "origin",
+      progress: false,
+      pushed: true,
+      prUrl: "https://github.com/o/r/pull/9",
+      autoMerge: "on",
+    });
+    expect(s.publish).toBe("Pull request https://github.com/o/r/pull/9 · auto-merge on");
+  });
+
+  it("a plan's progress push survives the next task's fresh board", () => {
+    let s = reduceBoard(initialBoard(), {
+      type: "plan_start",
+      runId: "plan-x",
+      ts,
+      title: "P",
+      tasks: ["a", "b"],
+      from: 0,
+    });
+    s = reduceBoard(s, {
+      type: "publish_end",
+      runId: "plan-x",
+      ts,
+      branch: "rewire/plan-x",
+      remote: "origin",
+      progress: true,
+      pushed: true,
+    });
+    s = reduceBoard(s, { type: "plan_task_start", runId: "plan-x", ts, index: 1, title: "b" });
+    expect(s.publish).toBe("Pushed rewire/plan-x to origin (plan progress)");
+  });
+});

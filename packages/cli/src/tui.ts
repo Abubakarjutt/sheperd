@@ -44,7 +44,7 @@ import { loadFauxScript } from "./faux.js";
 import { isInteractive, tuiRequiresTty } from "./interactive.js";
 import { MemoryControl } from "./memory-control.js";
 import { effectivePlatform } from "./platform.js";
-import { autoPublisher, publishStorePath } from "./publish.js";
+import { autoPublisher, parsePublishArgs, publishCommand, publishStorePath } from "./publish.js";
 import { ghIssueCreate, readFailureReport } from "./report-command.js";
 import { RoutingControl } from "./routing-control.js";
 import {
@@ -342,7 +342,16 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
         stdout: sink,
         env: io.env,
         cwd: io.cwd,
+        repo,
       });
+      return out.join("").trimEnd();
+    },
+    publish: async (args) => {
+      const out: string[] = [];
+      await publishCommand(
+        { ...parsePublishArgs(args), repo },
+        { stdout: { write: (s: string) => out.push(s) }, store: publishStorePath(xdgConfig) },
+      );
       return out.join("").trimEnd();
     },
     routing: () => routingLines(control.current()),

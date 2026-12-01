@@ -30,7 +30,7 @@ import {
   type ProviderSettings,
   resolveOllamaTimeout,
 } from "@rewire/providers";
-import { publishLines } from "@rewire/session";
+import { type Publisher, publishLines } from "@rewire/session";
 import { exitCodeFor } from "./exit.js";
 import { type FauxScript, loadFauxScript } from "./faux.js";
 import { discoverModels } from "./models.js";
@@ -69,7 +69,7 @@ export type RunIo = {
   /** Test seam: appends the faux note to the report (default {@link markFauxReport}). */
   markReport?: (reportPath: string) => Promise<void>;
   /** Test seam: the auto-publish step (default: the user's setting for the repo, #53). */
-  publish?: (outcome: RunOutcome) => Promise<RunOutcome>;
+  publish?: Publisher;
 };
 
 const TASK_MAX_BYTES = 1024 * 1024;
@@ -405,12 +405,21 @@ export async function runCommand(
     ...(agentsNotes !== "" ? { agentsNotes } : {}),
     ...webOption(webAccess(models, io.env, faux !== undefined)),
   };
+  // Auto-publish (#53): the user's per-project setting; never for faux self-tests or --no-publish.
+  const publish =
+    o.noPublish === true
+      ? undefined
+      : (io.publish ??
+        (faux ? undefined : autoPublisher(publishStorePath(xdgDirs(io.env).xdgConfig), repo)));
   // A plan (#52) asks nothing: its tasks' open questions become rulings.
   let outcome: RunOutcome =
     plan || planResume
       ? await runPlan({
           ...shared,
           ...(plan ? { plan } : {}),
+          ...(publish
+            ? { onProgress: (branch: string) => publish.progress(planIdOf(branch), branch, emit) }
+            : {}),
           ...(planResume
             ? { resume: { planId: planResume.runId, answer: planResume.answer } }
             : {}),
@@ -422,12 +431,8 @@ export async function runCommand(
           ...(resume ? { resume: resume.resume } : {}),
         });
 
-  // Auto-publish (#53): the user's per-project setting; never for faux self-tests or --no-publish.
-  const publish =
-    io.publish ??
-    (faux ? undefined : autoPublisher(publishStorePath(xdgDirs(io.env).xdgConfig), repo));
-  if (publish && o.noPublish !== true && outcome.status === "verified" && !signal.aborted) {
-    outcome = await publish(outcome);
+  if (publish && outcome.status === "verified" && !signal.aborted) {
+    outcome = await publish.outcome(outcome, emit);
   }
 
   // runPipeline has no provenance flag: the CLI appends the faux note to the report it wrote.
@@ -463,6 +468,9 @@ export async function runCommand(
   }
   return exitCodeFor(outcome);
 }
+
+/** `rewire/plan-<id>` → `plan-<id>`: the plan a progress push belongs to. */
+const planIdOf = (branch: string): string => branch.replace(/^rewire\//, "");
 
 export const webOption = (web: WebAccess | undefined): { web?: WebAccess } => (web ? { web } : {});
 

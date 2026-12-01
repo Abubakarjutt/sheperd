@@ -25,6 +25,8 @@ export type BoardState = {
   ended?: "verified" | "escalated";
   /** A plan's progress (design decision #52); the rows above are its current task's run. */
   plan?: PlanProgress;
+  /** Auto-publish (#53): what the last push did, or that one is going. */
+  publish?: string;
 };
 
 export type PlanProgress = {
@@ -133,7 +135,17 @@ export function reduceBoard(state: BoardState, e: RunEvent): BoardState {
       };
     case "plan_task_start":
       // Each task is a new run: a fresh board under the same plan.
-      return state.plan ? { ...initialBoard(), plan: { ...state.plan, current: e.index } } : state;
+      return state.plan
+        ? {
+            ...initialBoard(),
+            plan: { ...state.plan, current: e.index },
+            ...(state.publish ? { publish: state.publish } : {}),
+          }
+        : state;
+    case "publish_start":
+      return { ...state, publish: `Pushing ${e.branch} to ${e.remote}…` };
+    case "publish_end":
+      return { ...state, publish: publishDetail(e) };
     case "plan_task_end":
       return state.plan && e.status === "verified"
         ? { ...state, plan: { ...state.plan, done: state.plan.done + 1 } }
@@ -325,4 +337,15 @@ export function planLine(p: PlanProgress): string {
     parts.push(`review: ${p.review} finding${p.review === 1 ? "" : "s"}`);
   }
   return parts.join(" · ");
+}
+
+/** The board's publish line for a finished push (#53). Sanitized by the view. */
+export function publishDetail(e: Extract<RunEvent, { type: "publish_end" }>): string {
+  if (e.error) return `Not published: ${e.error}`;
+  if (e.prUrl) {
+    const merge =
+      e.autoMerge === "on" ? " · auto-merge on" : e.autoMerge ? ` · auto-merge ${e.autoMerge}` : "";
+    return `Pull request ${e.prUrl}${merge}`;
+  }
+  return `Pushed ${e.branch} to ${e.remote}${e.progress ? " (plan progress)" : ""}`;
 }

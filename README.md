@@ -1008,7 +1008,7 @@ rewire plan <file> [--repo <path>] [--models <file>] [--headless] [--no-web] [--
 rewire plan --resume <plan-id> --answer <text> [--repo <path>] [--models <file>] [--headless]
 rewire index [--repo <path>] [--rebuild]   # build or refresh the code index (see "Code navigation")
 rewire report <run-id> [--repo <path>]     # show a failed run's report; file it as an issue on your yes
-rewire publish [status|push|pr|off]        # push verified runs, or open PRs, automatically (see "Publishing verified runs")
+rewire publish [status|push|pr|off|<id>]   # push verified runs, open and auto-merge PRs (see "Publishing verified runs")
 rewire skills [list|search|on|off|install] # find, install and turn on skills per project (see "Skills")
 rewire memory [show|trust|remember|forget] # the AGENTS.md notes (see "Memory: AGENTS.md")
 ```
@@ -1025,29 +1025,46 @@ even when publishing is on (see "Publishing verified runs").
 
 A verified run or plan is committed to its local `rewire/<id>` branch and nothing more, unless you
 turn on publishing for the project. Then each verified branch is pushed, and optionally gets a pull
-request, as soon as the run ends, with no prompt:
+request that merges itself once CI passes, as soon as the run ends, with no prompt:
 
 ```sh
-rewire publish push            # push each verified rewire/<id> branch to origin
-rewire publish pr [--draft]    # push it and open a pull request (gh) with the run's report as body
-rewire publish                 # show the setting for this repo
+rewire publish push                       # push each verified rewire/<id> branch to origin
+rewire publish pr [--draft]               # push it and open a pull request (gh), the run's report as body
+rewire publish pr --auto-merge [--merge-method squash|merge|rebase]
+                                          # ...and merge it once the base branch's required checks pass
+rewire publish <run-id|plan-id>           # publish one verified run or plan now
+rewire publish                            # show the setting for this repo
 rewire publish off
 ```
 
-`--remote <name>` picks another remote; `--base <branch>` sets the pull request's base (by default
-the branch your checkout is on, when the remote has it, else the repository's default). The
-setting is yours, in `$XDG_CONFIG_HOME/rewire/publish.json` keyed by the repo's real path, so
-nothing inside a repo can turn it on. It applies to `rewire run`, `rewire plan` and the TUI;
-`--no-publish` skips it for one run.
+In the TUI, `/publish` takes the same words. `--remote <name>` picks another remote; `--base
+<branch>` sets the pull request's base (by default the branch your checkout is on, when the remote
+has it, else the repository's default). The pull request is opened on the GitHub repository the
+branch was pushed to (from the remote's URL). The setting is yours, in
+`$XDG_CONFIG_HOME/rewire/publish.json` keyed by the repo's real path, so nothing inside a repo can
+turn it on. It applies to `rewire run`, `rewire plan` and the TUI; `--no-publish` skips it for one
+run. `rewire doctor` shows it and whether the remote and `gh` are ready.
+
+**Auto-merge** uses GitHub's own auto-merge, so the merge waits for the base branch's required
+status checks. rewire turns it on only when the base branch actually requires checks (a ruleset or
+classic branch protection); on a base that requires none, GitHub would merge at once with nothing
+between the model's code and the branch, so the pull request stays open and the summary says why.
+Your CI is then the last gate: make the checks you rely on required. Draft pull requests are never
+auto-merged.
+
+**Plans** push their branch after every verified task and review fix, so the remote follows the
+plan and a stopped machine loses nothing verified; the pull request is opened when the whole plan,
+whole-branch review included, is verified.
 
 What is pushed is narrow: only a verified run's `rewire/<id>` branch, to the branch of the same
 name, never forced (if the remote's branch has other commits, the push fails and says so), never
 your checked-out branch, and never an escalated or interrupted run, or a faux self-test. Git hooks
 are off for the push (`core.hooksPath=/dev/null`, `--no-verify`), so a hook file the run's own
 code wrote (a `.husky/pre-push`, say) never runs outside the sandbox. The push and `gh` run in the
-rewire process with your own credentials; no model gets network access or those credentials. A
-failed push or pull request never changes the run's result: the run stays verified, and the
-summary says what failed and the `git push` to run by hand.
+rewire process with your own credentials; no model gets network access or those credentials. Each
+publish is recorded in the run's (or plan's) `publish.jsonl`. A failed push or pull request never
+changes the run's result: the run stays verified, and the summary says what failed and the
+`git push` to run by hand (or `rewire publish <run-id>` to try again).
 
 ### Failure reports
 
@@ -1106,6 +1123,7 @@ Errors carry a stable code. The ones added with interactive mode and skills:
 | `plan_invalid`                    | A plan has no `## Task N: <title>` sections, an empty task, or more than 30 tasks.                          |
 | `install_changed`                 | rewire was upgraded, renamed or removed while a session was open: quit, start `rewire` again, `/resume`.    |
 | `publish_store_unreadable`        | `publish.json` is unreadable: the verified run is not published, and the summary says so.                   |
+| `not_verified`                    | `rewire publish <id>` named a run or plan that did not end verified; only verified work is published.       |
 | `plan_not_resumable`              | `--resume` named a plan that is not stopped at a question (verified, running, or unknown).                  |
 | `report_not_found`                | `rewire report` named a run with no failure report.                                                         |
 | `report_not_filed`                | `gh issue create` failed or `gh` is not installed; nothing was filed.                                       |

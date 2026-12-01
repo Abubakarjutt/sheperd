@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { RewireError } from "@rewire/core";
 import { CALIBRATE_USAGE, calibrateCommand } from "./calibrate.js";
 import { runDoctor } from "./doctor.js";
 import { INDEX_USAGE, indexCommand } from "./index-command.js";
 import { isInteractive, tuiRequiresTty } from "./interactive.js";
 import { MEMORY_USAGE, memoryCommand } from "./memory-command.js";
 import { effectivePlatform, isSupported, PLATFORM_MESSAGE } from "./platform.js";
-import { PUBLISH_USAGE, publishCommand, publishStorePath } from "./publish.js";
+import { PUBLISH_USAGE, parsePublishArgs, publishCommand, publishStorePath } from "./publish.js";
 import { REPORT_USAGE, reportCommand } from "./report-command.js";
 import { formatError, runCommand } from "./run.js";
 import { oneLine } from "./sanitize.js";
@@ -26,7 +27,7 @@ const USAGE = `usage:
   rewire doctor [--models <file>] [--repo <path>]
   rewire index [--repo <path>] [--rebuild]
   rewire report <run-id> [--repo <path>]
-  rewire publish [status|push|pr|off] [--remote <name>] [--base <branch>] [--draft] [--repo <path>]
+  rewire publish [status|push|pr|off|<run-id>] [--remote <name>] [--base <branch>] [--draft] [--auto-merge] [--repo <path>]
   rewire skills [list|search <words>|on <name>|off <name>|install <source>] [--repo <path>]
   rewire memory [show|trust|remember [--global] <note>|forget <id>] [--repo <path>]
   rewire calibrate <provider:model> [--max <tokens>] [--yes] [--models <file>] [--fresh]
@@ -306,44 +307,25 @@ async function memory(args: string[]): Promise<number> {
   }
 }
 
-/** `rewire publish …` (#53): turn auto-publish of verified runs on or off for a repo. */
+/** `rewire publish …` (#53): auto-publish verified runs, or publish one now. */
 async function publish(args: string[]): Promise<number> {
+  if (args.includes("--help") || args.includes("-h")) {
+    process.stdout.write(PUBLISH_USAGE);
+    return 0;
+  }
   try {
-    const { values, positionals } = parseArgs({
-      args,
-      allowPositionals: true,
-      options: {
-        repo: { type: "string" },
-        remote: { type: "string" },
-        base: { type: "string" },
-        draft: { type: "boolean", default: false },
-        help: { type: "boolean", short: "h", default: false },
-      },
-    });
-    if (values.help === true) {
-      process.stdout.write(PUBLISH_USAGE);
-      return 0;
-    }
-    if (positionals.length > 1) {
-      process.stderr.write(PUBLISH_USAGE);
-      return 1;
-    }
+    const o = parsePublishArgs(args);
     return await publishCommand(
-      {
-        action: positionals[0],
-        repo: resolve(process.cwd(), values.repo ?? "."),
-        remote: values.remote,
-        base: values.base,
-        draft: values.draft === true,
-      },
+      { ...o, repo: resolve(process.cwd(), o.repo ?? ".") },
       { stdout: process.stdout, store: publishStorePath(xdgDirs(process.env).xdgConfig) },
     );
   } catch (e) {
-    if (e instanceof Error && (e as NodeJS.ErrnoException).code?.startsWith("ERR_PARSE_ARGS")) {
-      process.stderr.write(`${oneLine(e.message, 300)}\n${PUBLISH_USAGE}`);
-      return 1;
-    }
-    process.stderr.write(`${formatError(e)}\n`);
+    const parse =
+      e instanceof Error && (e as NodeJS.ErrnoException).code?.startsWith("ERR_PARSE_ARGS");
+    const usage = parse || (e instanceof RewireError && e.code === "usage");
+    process.stderr.write(
+      `${parse ? oneLine((e as Error).message, 300) : formatError(e)}\n${usage ? PUBLISH_USAGE : ""}`,
+    );
     return 1;
   }
 }

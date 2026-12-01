@@ -54,6 +54,12 @@ export type PlanInput = Omit<
   pipeline?: (input: RunPipelineInput) => Promise<RunOutcome>;
   /** Test seam; defaults to `reviewRange`. */
   review?: typeof reviewRange;
+  /**
+   * Called after the plan branch moves to a newly verified commit (a task or a review fix run),
+   * with the branch; auto-publish (#53) pushes it there. Must not throw; the plan does not wait
+   * on its result beyond the call.
+   */
+  onProgress?: (branch: string) => Promise<void>;
 };
 
 type TaskState = {
@@ -338,6 +344,14 @@ export async function runPlan(input: PlanInput): Promise<RunOutcome> {
   const pipeline = input.pipeline ?? runPipeline;
   const emit = input.emit;
   const ts = (): string => new Date().toISOString();
+  const pushProgress = async (branch: string): Promise<void> => {
+    if (input.signal?.aborted) return;
+    try {
+      await input.onProgress?.(branch);
+    } catch {
+      // Publishing is best effort and reports itself; it never stops a plan.
+    }
+  };
 
   let st: PlanState;
   let answer: string | undefined;
@@ -459,6 +473,7 @@ export async function runPlan(input: PlanInput): Promise<RunOutcome> {
     st.head = t.commit;
     await trustedGitOk(repo, ["branch", "-f", st.branch, st.head]);
     await saveState(repo, st);
+    await pushProgress(st.branch);
   }
 
   // The whole-branch review. A plan stopped in its fix run resumes that run first; one stopped by
@@ -488,6 +503,7 @@ export async function runPlan(input: PlanInput): Promise<RunOutcome> {
       await trustedGitOk(repo, ["branch", "-f", st.branch, st.head]);
       st.review.fixTask = undefined;
       await saveState(repo, st);
+      await pushProgress(st.branch);
       fixTask = undefined;
     }
     const r = await (input.review ?? reviewRange)({

@@ -128,7 +128,11 @@ function plan(
   repo: string,
   pipeline: (i: RunPipelineInput) => Promise<RunOutcome>,
   reviews: Finding[][] = [[]],
-  over: { resume?: { planId: string; answer: string }; spec?: FauxProvider } = {},
+  over: {
+    resume?: { planId: string; answer: string };
+    spec?: FauxProvider;
+    onProgress?: (branch: string) => Promise<void>;
+  } = {},
 ) {
   const events: RunEvent[] = [];
   let r = 0;
@@ -150,6 +154,7 @@ function plan(
       return { blocking: reviews[r++] ?? [], escalationReasons: [] };
     },
     seams: { retryDelays: [] },
+    ...(over.onProgress ? { onProgress: over.onProgress } : {}),
   });
   return { done, events, reviewCalls };
 }
@@ -268,6 +273,23 @@ describe("runPlan", () => {
     expect(p.calls[3]?.input.task).toContain("untrusted_review_findings");
     expect(reviewCalls).toHaveLength(2);
     expect(reviewCalls[1]?.head).toBe(git(repo, "rev-parse", out.branch).trim());
+  });
+
+  test("the plan branch is handed to onProgress after each verified task and fix run", async () => {
+    const repo = makeRepo();
+    const p = fakePipeline(repo, []);
+    const tips: string[] = [];
+    const out = await plan(repo, p.fn, [[finding("F1")], []], {
+      onProgress: async (branch) => {
+        tips.push(git(repo, "rev-parse", branch).trim());
+        throw new Error("a failing push never stops the plan");
+      },
+    }).done;
+    expect(out.status).toBe("verified");
+    // Three tasks and one fix run; each time the branch had already moved to the new commit.
+    expect(tips).toHaveLength(4);
+    expect(new Set(tips).size).toBe(4);
+    expect(tips.at(-1)).toBe(git(repo, "rev-parse", out.branch).trim());
   });
 
   test("findings left after the fix rounds stop the plan with them", async () => {

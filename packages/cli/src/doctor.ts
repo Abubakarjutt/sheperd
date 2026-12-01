@@ -11,8 +11,10 @@ import { indexLine } from "./doctor-index.js";
 import { providerLines } from "./doctor-providers.js";
 import { webLine } from "./doctor-web.js";
 import { discoverModels, ollamaBase } from "./models.js";
+import { type Exec, publishDoctorLine, publishStorePath } from "./publish.js";
 import { defaultModelsFile } from "./run.js";
 import { oneLine } from "./sanitize.js";
+import { xdgDirs } from "./xdg.js";
 
 export const HINTS: Record<string, string> = {
   ...INSTALL_HINTS,
@@ -52,6 +54,8 @@ export type DoctorIo = {
   cwd: string;
   /** The repo whose `.rewire/policy.toml` the web line reads (`--repo`; default `cwd`). */
   repo?: string | undefined;
+  /** Test seam: runs git and gh for the publish line (default: the real ones). */
+  publishExec?: Exec;
   /** Test seam: lookup options other than `env` (default: the run's own defaults). */
   sandboxLookup?: Omit<FindBinaryOptions, "env">;
 };
@@ -176,6 +180,16 @@ export async function runDoctor(
     const l = await indexLine(repo, policy ?? DEFAULT_POLICY, sandboxBin);
     if (l.ok) ok("index", l.detail);
     else bad("index", l.detail, l.hint !== undefined ? oneLine(l.hint, 400) : undefined);
+  }
+  // Auto-publish (#53): optional, so a problem is a note, never a failed doctor.
+  if (isDirectory(repo)) {
+    const l = await publishDoctorLine(
+      publishStorePath(xdgDirs(io.env).xdgConfig),
+      repo,
+      io.publishExec,
+    );
+    if (l.ok) ok("publish", oneLine(l.detail, 300));
+    else note("publish", oneLine(l.detail, 300), l.hint);
   }
   return failed ? 1 : 0;
 }

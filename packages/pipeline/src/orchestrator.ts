@@ -192,7 +192,14 @@ export type RunOutcome = {
    * Set by the CLI after a verified run when the user turned auto-publish on for the repo (design
    * decision #53): the remote the branch went to, the pull request, or why it was not published.
    */
-  published?: { remote: string; pushed: boolean; prUrl?: string; error?: string };
+  published?: {
+    remote: string;
+    pushed: boolean;
+    prUrl?: string;
+    /** Auto-merge: "on" (merges when required checks pass), or why it was not turned on. */
+    autoMerge?: string;
+    error?: string;
+  };
 };
 
 /** Every gate the policy can name, by name. Policy order decides the run order. */

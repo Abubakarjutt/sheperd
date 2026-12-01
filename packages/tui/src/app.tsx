@@ -125,6 +125,11 @@ export type AppProps = {
   skills?: SkillsInfo | (() => SkillsInfo | undefined);
   /** The `rewire doctor` output, for `/doctor` (injected: the CLI depends on this package). */
   doctor?: () => Promise<string>;
+  /**
+   * `/publish [push|pr|off|<run-id>] [flags]` (design decision #53): the CLI's `rewire publish`,
+   * returning its output (injected: the CLI depends on this package).
+   */
+  publish?: (args: string[]) => Promise<string>;
   /** `/skills` search, on/off per project and install (#48); see SkillsControlDep. */
   skillsControl?: SkillsControlDep;
   /** AGENTS.md memory (#50): `/memory`, `/remember`, `/forget`, and learning after each turn. */
@@ -238,6 +243,7 @@ export function App(props: AppProps) {
     runController,
     sessions,
     doctor,
+    publish,
     routing,
     onExit,
     bindInterrupt,
@@ -923,6 +929,13 @@ export function App(props: AppProps) {
           );
           return;
         }
+        case "publish":
+          if (!publish) return note("publishing is not available here", true);
+          publish(c.args).then(
+            (out) => note(out), // the note renders through <Safe>, which redacts
+            (err: unknown) => add(errorEntry(err)),
+          );
+          return;
         case "doctor":
           if (!doctor) return note("doctor is not available here", true);
           doctor().then(
@@ -952,6 +965,7 @@ export function App(props: AppProps) {
       sessions,
       swapSession,
       doctor,
+      publish,
       reports,
       onExit,
       note,

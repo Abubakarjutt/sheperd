@@ -21,7 +21,7 @@ describe("command menu", () => {
 
   it("filters by prefix first, then by substring", () => {
     expect(names("ru")).toEqual(["run"]);
-    expect(names("s")).toEqual(["skills", "skip", "checkpoints", "resume"]);
+    expect(names("s")).toEqual(["skills", "skip", "publish", "checkpoints", "resume"]);
     expect(names("e")[0]).toBe("exit");
     expect(names("e")).toContain("resume");
     expect(names("zz")).toEqual([]);
@@ -40,6 +40,7 @@ describe("command menu", () => {
       "help",
       "memory",
       "model",
+      "publish",
       "skills",
       "skip",
     ]);

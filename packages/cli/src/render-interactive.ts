@@ -25,6 +25,13 @@ export function renderEvent(e: RunEvent): string | undefined {
       return `◆ ruling for task ${e.index + 1}: ${oneLine(e.ruling, 160)} (why: ${oneLine(e.why, 160)})`;
     case "plan_review":
       return `▶▶ whole-branch review ${e.round + 1}: ${e.findings} upheld finding${e.findings === 1 ? "" : "s"}`;
+    case "publish_start":
+      return `↑ pushing ${oneLine(e.branch, 120)} to ${oneLine(e.remote, 60)}${e.progress ? " (plan progress)" : ""}`;
+    case "publish_end":
+      if (e.error) return `✗ not published: ${oneLine(e.error, 300)}`;
+      return e.prUrl
+        ? `✓ pull request ${oneLine(e.prUrl, 300)}${e.autoMerge ? ` (auto-merge: ${oneLine(e.autoMerge, 200)})` : ""}`
+        : `✓ pushed ${oneLine(e.branch, 120)} to ${oneLine(e.remote, 60)}`;
     default:
       return undefined;
   }

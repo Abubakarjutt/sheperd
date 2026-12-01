@@ -9,6 +9,14 @@ describe("parseCommand", () => {
     expect(literalText("hello")).toBe("hello");
   });
 
+  it("/publish passes its words to rewire publish", () => {
+    expect(parseCommand("/publish")).toEqual({ kind: "publish", args: [] });
+    expect(parseCommand("/publish pr --auto-merge")).toEqual({
+      kind: "publish",
+      args: ["pr", "--auto-merge"],
+    });
+  });
+
   it("/checkpoints contract commit returns that set", () => {
     const c = parseCommand("/checkpoints contract commit");
     expect(c).toEqual({ kind: "checkpoints", set: new Set(["contract", "commit"]) });

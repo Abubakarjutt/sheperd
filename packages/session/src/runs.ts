@@ -68,11 +68,18 @@ export type RunControllerOptions = {
   pipeline?: (input: RunPipelineInput) => Promise<RunOutcome>;
   /** Test seam; defaults to `runPlan`. */
   planner?: (input: PlanInput) => Promise<RunOutcome>;
-  /**
-   * Auto-publish (design decision #53): given the finished outcome, pushes a verified branch
-   * (and maybe opens a pull request) and returns the outcome with `published` set. Must not throw.
-   */
-  publish?: (outcome: RunOutcome) => Promise<RunOutcome>;
+  /** Auto-publish (design decision #53); the CLI's `autoPublisher`. */
+  publish?: Publisher;
+};
+
+/**
+ * Auto-publish (design decision #53). `outcome` pushes a verified run's or plan's branch (maybe
+ * opening a pull request) and returns the outcome with `published` set; `progress` pushes a
+ * plan's branch after each verified task. Both emit `publish_start`/`publish_end` and never throw.
+ */
+export type Publisher = {
+  outcome(o: RunOutcome, emit: (e: RunEvent) => void): Promise<RunOutcome>;
+  progress(planId: string, branch: string, emit: (e: RunEvent) => void): Promise<void>;
 };
 
 /** A plan's id (design decision #52): `/continue` on one resumes the plan, not a single run. */
@@ -241,6 +248,12 @@ export class RunController {
           stream.push(e);
         },
         ...(this.opts.pipeline ? { pipeline: this.opts.pipeline } : {}),
+        ...(this.opts.publish
+          ? {
+              onProgress: (branch: string) =>
+                (this.opts.publish as Publisher).progress(runId, branch, (e) => stream.push(e)),
+            }
+          : {}),
       });
     };
 
@@ -252,7 +265,7 @@ export class RunController {
         if (outcome.status !== "verified" || !this.opts.publish || ac.signal.aborted) {
           return outcome;
         }
-        return await this.opts.publish(outcome);
+        return await this.opts.publish.outcome(outcome, (e) => stream.push(e));
       } catch (e) {
         return thrownOutcome(e, runId, ac.signal.aborted);
       } finally {
@@ -357,6 +370,8 @@ export function publishLines(o: RunOutcome): string[] {
   const lines: string[] = [];
   if (p.pushed) lines.push(`Pushed: ${o.branch} to ${p.remote}`);
   if (p.prUrl) lines.push(`Pull request: ${p.prUrl}`);
+  if (p.autoMerge === "on") lines.push("Auto-merge: on (merges when the required checks pass)");
+  else if (p.autoMerge) lines.push(`Auto-merge: ${p.autoMerge}`);
   if (p.error) {
     lines.push(`Not published: ${p.error}`);
     if (!p.pushed && p.remote) lines.push(`Push it yourself: git push ${p.remote} ${o.branch}`);

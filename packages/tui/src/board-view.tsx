@@ -198,6 +198,11 @@ export function RunView({
         </Safe>
       ) : null}
       {compact ? <BoardLine state={board} /> : <Board state={board} />}
+      {board.publish ? (
+        <Safe wrap="truncate" color={theme.busy}>
+          {board.publish}
+        </Safe>
+      ) : null}
       {isCheckpoint(pending) ? (
         <CheckpointPanel
           key={promptKey}

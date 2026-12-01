@@ -159,5 +159,28 @@ export const RunEvent = z.discriminatedUnion("type", [
     branch: z.string(),
     reportPath: z.string(),
   }),
+  /**
+   * Auto-publish (design decision #53): a verified branch is being pushed to `remote`. `progress`
+   * is a plan's branch pushed after one verified task, before the plan ends.
+   */
+  z.object({
+    ...base,
+    type: z.literal("publish_start"),
+    branch: z.string(),
+    remote: z.string(),
+    progress: z.boolean(),
+  }),
+  /** What the publish did: pushed or not, the pull request, auto-merge, or why it failed. */
+  z.object({
+    ...base,
+    type: z.literal("publish_end"),
+    branch: z.string(),
+    remote: z.string(),
+    progress: z.boolean(),
+    pushed: z.boolean(),
+    prUrl: z.string().optional(),
+    autoMerge: z.string().optional(),
+    error: z.string().optional(),
+  }),
 ]);
 export type RunEvent = z.infer<typeof RunEvent>;

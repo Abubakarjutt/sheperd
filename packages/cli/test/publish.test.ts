@@ -12,15 +12,19 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { RunEvent } from "@rewire/core";
 import type { RunOutcome } from "@rewire/pipeline";
 import { afterAll, describe, expect, test } from "vitest";
 import {
   autoPublisher,
   type Exec,
   exec,
+  githubRepo,
   loadPublishSetting,
+  parsePublishArgs,
   publishCommand,
   publishOutcome,
+  publishProgress,
   savePublishSetting,
 } from "../src/publish.js";
 
@@ -195,10 +199,155 @@ describe("publishOutcome", () => {
   test("autoPublisher does nothing when publishing is off for the repo", async () => {
     const { repo, o } = setup();
     const store = join(tmp("rewire-pub-cfg-"), "publish.json");
-    expect(await autoPublisher(store, repo)(o)).toEqual(o);
+    expect(await autoPublisher(store, repo).outcome(o, () => {})).toEqual(o);
     writeFileSync(store, "not json");
-    const out = await autoPublisher(store, repo)(o);
+    const out = await autoPublisher(store, repo).outcome(o, () => {});
     expect(out.published?.error).toMatch(/cannot be read/);
     expect(readFileSync(store, "utf8")).toBe("not json");
+  });
+});
+
+/**
+ * Real git, except the push URL reads as a GitHub repo; gh answered from `answers` (by its first
+ * two args) and recorded.
+ */
+function fakeGitHub(
+  calls: Array<{ args: string[]; input?: string }>,
+  answers: Record<string, string>,
+): Exec {
+  return async (cmd, args, o) => {
+    if (cmd === "git" && args.includes("get-url")) {
+      return { ok: true, stdout: "git@github.com:o/r.git\n", stderr: "" };
+    }
+    if (cmd !== "gh") return exec(cmd, args, o);
+    calls.push({ args, ...(o.input !== undefined ? { input: o.input } : {}) });
+    const key = args[0] === "api" ? `api ${args.at(-1)}` : `${args[0]} ${args[1]}`;
+    const out = answers[key];
+    return out === undefined
+      ? { ok: false, stdout: "", stderr: `no answer for ${key}` }
+      : { ok: true, stdout: out, stderr: "" };
+  };
+}
+
+describe("githubRepo", () => {
+  test("names the repo gh should open the PR on, from any GitHub remote URL", () => {
+    expect(githubRepo("git@github.com:o/r.git")).toBe("o/r");
+    expect(githubRepo("https://github.com/o/r")).toBe("o/r");
+    expect(githubRepo("https://x:tok@github.com/o/r.git\n")).toBe("o/r");
+    expect(githubRepo("ssh://git@ghe.corp.com:22/team/app.git")).toBe("ghe.corp.com/team/app");
+    expect(githubRepo("/tmp/some/bare.git")).toBeUndefined();
+  });
+});
+
+describe("pull requests and auto-merge", () => {
+  const PR = "https://github.com/o/r/pull/9\n";
+
+  test("the PR is opened on the pushed repo; auto-merge goes on when the base requires checks", async () => {
+    const { repo, o } = setup();
+    const calls: Array<{ args: string[]; input?: string }> = [];
+    const events: RunEvent[] = [];
+    const out = await publishOutcome(
+      repo,
+      o,
+      { mode: "pr", remote: "origin", draft: false, autoMerge: "squash" },
+      fakeGitHub(calls, {
+        "pr create": PR,
+        "pr view": JSON.stringify({ baseRefName: "main" }),
+        "api repos/o/r/rules/branches/main": JSON.stringify([{ type: "required_status_checks" }]),
+        "pr merge": "",
+      }),
+      (e) => events.push(e),
+    );
+    expect(out.published).toMatchObject({ pushed: true, autoMerge: "on" });
+    const create = calls.find((c) => c.args[1] === "create")?.args ?? [];
+    expect(create[create.indexOf("--repo") + 1]).toBe("o/r");
+    expect(calls.find((c) => c.args[1] === "merge")?.args).toEqual([
+      "pr",
+      "merge",
+      "https://github.com/o/r/pull/9",
+      "--auto",
+      "--squash",
+    ]);
+    expect(events.map((e) => e.type)).toEqual(["publish_start", "publish_end"]);
+    // Recorded beside the run, for the audit trail.
+    const log = readFileSync(join(repo, ".rewire", "runs", "r1", "publish.jsonl"), "utf8");
+    expect(log.trim().split("\n")).toHaveLength(2);
+    expect(log).toContain('"autoMerge":"on"');
+  });
+
+  test("never auto-merges into a base that requires no checks: it would merge at once", async () => {
+    const { repo, o } = setup();
+    const calls: Array<{ args: string[]; input?: string }> = [];
+    const out = await publishOutcome(
+      repo,
+      o,
+      { mode: "pr", remote: "origin", draft: false, autoMerge: "squash" },
+      fakeGitHub(calls, {
+        "pr create": PR,
+        "pr view": JSON.stringify({ baseRefName: "main" }),
+        "api repos/o/r/rules/branches/main": "[]",
+        "api repos/o/r/branches/main": JSON.stringify({ protected: false }),
+      }),
+    );
+    expect(out.published?.prUrl).toBe("https://github.com/o/r/pull/9");
+    expect(out.published?.autoMerge).toMatch(/^not on: main requires no status checks/);
+    expect(calls.some((c) => c.args[1] === "merge")).toBe(false);
+  });
+
+  test("auto-merge needs a non-draft pull request; --merge-method needs --auto-merge", async () => {
+    const store = join(tmp("rewire-pub-cfg-"), "publish.json");
+    const { repo } = setup();
+    const io = { stdout: { write: () => true }, store };
+    await expect(
+      publishCommand({ action: "pr", repo, draft: true, autoMerge: "squash" }, io),
+    ).rejects.toMatchObject({ code: "usage" });
+    await expect(
+      publishCommand({ action: "push", repo, draft: false, autoMerge: "squash" }, io),
+    ).rejects.toMatchObject({ code: "usage" });
+    expect(() => parsePublishArgs(["pr", "--merge-method", "rebase"])).toThrow(/--auto-merge/);
+    expect(parsePublishArgs(["pr", "--auto-merge"])).toMatchObject({
+      action: "pr",
+      autoMerge: "squash",
+    });
+  });
+});
+
+describe("plan progress and publishing one run", () => {
+  test("a plan's branch is pushed as progress, with progress events", async () => {
+    const { repo, remote } = setup();
+    git(repo, "branch", "rewire/plan-p1");
+    const events: RunEvent[] = [];
+    await publishProgress(
+      repo,
+      "plan-p1",
+      "rewire/plan-p1",
+      { mode: "pr", remote: "origin", draft: false },
+      exec,
+      (e) => events.push(e),
+    );
+    expect(git(remote, "rev-parse", "rewire/plan-p1").trim()).toBe(
+      git(repo, "rev-parse", "rewire/plan-p1").trim(),
+    );
+    expect(events.at(-1)).toMatchObject({ type: "publish_end", progress: true, pushed: true });
+  });
+
+  test("rewire publish <run-id> pushes a verified run now, and refuses one that is not", async () => {
+    const store = join(tmp("rewire-pub-cfg-"), "publish.json");
+    const { repo, remote } = setup();
+    const events = join(repo, ".rewire", "runs", "r1", "events.jsonl");
+    const io = { stdout: { write: () => true }, store };
+    writeFileSync(events, `${JSON.stringify({ type: "run_end", status: "escalated" })}\n`);
+    await expect(publishCommand({ action: "r1", repo, draft: false }, io)).rejects.toMatchObject({
+      code: "not_verified",
+    });
+    writeFileSync(
+      events,
+      `${JSON.stringify({ type: "run_end", status: "verified", reportPath: "" })}\n`,
+    );
+    // Publishing is off here: a plain push to origin.
+    expect(await publishCommand({ action: "r1", repo, draft: false }, io)).toBe(0);
+    expect(git(remote, "rev-parse", "rewire/r1").trim()).toBe(
+      git(repo, "rev-parse", "rewire/r1").trim(),
+    );
   });
 });

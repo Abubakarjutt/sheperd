@@ -6,6 +6,7 @@ export type Command =
   | { kind: "plan"; path: string }
   | { kind: "continue"; answer: string }
   | { kind: "report" }
+  | { kind: "publish"; args: string[] }
   | { kind: "memory"; trust: boolean }
   | { kind: "remember"; text: string; global: boolean }
   | { kind: "forget"; id: string }
@@ -71,6 +72,12 @@ export const COMMAND_HELP: readonly CommandHelp[] = [
     name: "report",
     description: "show the last failed run's report; file it as a GitHub issue if you confirm",
     inRun: false,
+  },
+  {
+    name: "publish",
+    args: "[push|pr|off|<run-id>]",
+    description: "auto-publish verified runs here: push, or open PRs (--draft, --auto-merge)",
+    inRun: true,
   },
   { name: "skills", description: "list skills; review pending repo skills", inRun: true },
   {
@@ -220,6 +227,8 @@ export function parseCommand(line: string): Command | undefined {
       return args.length === 1 && /^[0-9a-f]{8}$/.test(args[0] as string)
         ? { kind: "forget", id: args[0] as string }
         : { kind: "error", message: "usage: /forget <id> (the 8-character id /memory shows)" };
+    case "/publish":
+      return { kind: "publish", args };
     case "/resume":
       return args[0] === undefined ? { kind: "resume" } : { kind: "resume", id: args[0] };
     case "/compact":

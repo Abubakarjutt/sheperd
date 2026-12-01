@@ -87,6 +87,8 @@ export type StartDeps = {
   /** Ink unmounted; also make sure raw mode is off and the cursor is shown. */
   restoreTerminal: () => void;
   doctor?: () => Promise<string>;
+  /** `/publish` (#53): runs `rewire publish` for the session's repo; see AppProps.publish. */
+  publish?: (args: string[]) => Promise<string>;
   /** Failure reports for `/report` (#47); see AppProps.reports. */
   reports?: NonNullable<TuiDeps["reports"]>;
   /** AGENTS.md memory (#50) for `/memory`, `/remember`, `/forget` and learning; see MemoryDep. */
@@ -404,6 +406,7 @@ export async function startInteractive(d: StartDeps): Promise<number> {
       skills: () => info,
       warnings: r.warnings,
       ...(d.doctor ? { doctor: d.doctor } : {}),
+      ...(d.publish ? { publish: d.publish } : {}),
       ...(d.reports ? { reports: d.reports } : {}),
       ...(d.memory ? { memory: d.memory } : {}),
       ...(d.loadPlan ? { loadPlan: d.loadPlan } : {}),

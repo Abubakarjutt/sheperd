@@ -253,9 +253,20 @@ describe("RunController auto-publish (#53)", () => {
       },
       policy: DEFAULT_POLICY,
       pipeline: async () => outcome({ status, branch: "rewire/r1" }),
-      publish: async (o) => {
-        calls.push(o);
-        return { ...o, published: { remote: "origin", pushed: true, prUrl: "https://x/pull/1" } };
+      publish: {
+        outcome: async (o) => {
+          calls.push(o);
+          return {
+            ...o,
+            published: {
+              remote: "origin",
+              pushed: true,
+              prUrl: "https://x/pull/1",
+              autoMerge: "on",
+            },
+          };
+        },
+        progress: async () => {},
       },
     });
 
@@ -266,6 +277,51 @@ describe("RunController auto-publish (#53)", () => {
     const msg = outcomeMessage(out);
     expect(msg).toContain("Pushed: rewire/r1 to origin");
     expect(msg).toContain("Pull request: https://x/pull/1");
+    expect(msg).toContain("Auto-merge: on");
+  });
+
+  test("a plan's progress pushes go to the publisher under the plan id, into the event stream", async () => {
+    const seen: Array<[string, string]> = [];
+    const c = new RunController({
+      repo: "/repo",
+      routing: ROUTING,
+      providers: () => {
+        throw new Error("unused");
+      },
+      policy: DEFAULT_POLICY,
+      planner: async (input) => {
+        input.emit({
+          type: "plan_start",
+          runId: "plan-x",
+          ts: ts(),
+          title: "P",
+          tasks: ["a"],
+          from: 0,
+        });
+        await input.onProgress?.("rewire/plan-x");
+        return outcome({ runId: "plan-x", branch: "rewire/plan-x", status: "escalated" });
+      },
+      publish: {
+        outcome: async (o) => o,
+        progress: async (planId, branch, emit) => {
+          seen.push([planId, branch]);
+          emit({
+            type: "publish_end",
+            runId: planId,
+            ts: ts(),
+            branch,
+            remote: "origin",
+            progress: true,
+            pushed: true,
+          });
+        },
+      },
+    });
+    const h = c.start("t", { checkpoints: NONE, plan: parsePlan("## Task 1: a\n\nDo a.\n") });
+    const events = await collect(h);
+    await h.done;
+    expect(seen).toEqual([["plan-x", "rewire/plan-x"]]);
+    expect(events.map((e) => e.type)).toContain("publish_end");
   });
 
   test("an escalated run is never published", async () => {
