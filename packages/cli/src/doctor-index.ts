@@ -12,7 +12,7 @@ export type IndexLine = { ok: boolean; detail: string; hint?: string };
 export const STORE_FILE = join(".rewire", "index", "index.json");
 
 const OLD_BINARY_HINT =
-  "the rewire-sandbox binary is older than this rewire (it has no check-paths, which decides what the code index may read): reinstall sheperd (npm i -g sheperd@next), rebuild it with cargo build -p rewire-sandbox, or point REWIRE_SANDBOX_BIN at a current build";
+  "the rewire-sandbox binary is older than this rewire (it has no check-paths, which decides what the code index may read): reinstall shepherd-ai (npm i -g shepherd-ai@next), rebuild it with cargo build -p rewire-sandbox, or point REWIRE_SANDBOX_BIN at a current build";
 
 /** `1.2 MB`, `340 kB`, `812 B`. */
 export function formatBytes(n: number): string {

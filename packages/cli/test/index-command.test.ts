@@ -166,7 +166,7 @@ describe.skipIf(!sandboxAvailable())("doctor index line", () => {
     const line = await indexLine(repo(), DEFAULT_POLICY, oldBinary());
     expect(line.ok).toBe(false);
     expect(line.detail).toContain("check-paths");
-    expect(line.hint).toMatch(/older than this rewire.*reinstall sheperd/);
+    expect(line.hint).toMatch(/older than this rewire.*reinstall shepherd-ai/);
   });
 
   test("a grammar that does not match its pin is ✗ index with the reinstall hint", async () => {
@@ -181,7 +181,7 @@ describe.skipIf(!sandboxAvailable())("doctor index line", () => {
     });
     expect(line.ok).toBe(false);
     expect(line.detail).toMatch(/tree-sitter-rust\.wasm sha256 [0-9a-f]+ does not match/);
-    expect(line.hint).toContain("reinstall sheperd");
+    expect(line.hint).toContain("reinstall shepherd-ai");
   });
 
   test("no sandbox binary: ✗ index", async () => {
@@ -196,6 +196,6 @@ describe.skipIf(!sandboxAvailable())("doctor index line", () => {
       cleanEnv({ REWIRE_SANDBOX_BIN: oldBinary() }),
     );
     expect(r.code).toBe(1);
-    expect(r.stdout).toMatch(/^✗ index — .*check-paths.* — .*reinstall sheperd/m);
+    expect(r.stdout).toMatch(/^✗ index — .*check-paths.* — .*reinstall shepherd-ai/m);
   });
 });

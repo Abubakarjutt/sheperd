@@ -34,7 +34,7 @@ const EXIT_NOT_FOUND = 127;
 /** The rewire source checkout (not the target repo): nearest ancestor with Cargo.toml and pnpm-workspace.yaml. */
 function rewireRepoRoot(): string | undefined {
   // The npm bundle is never a checkout: walking up from node_modules could land in whatever
-  // Rust + pnpm repo sheperd happens to be installed in, and take its target/ binary.
+  // Rust + pnpm repo shepherd-ai happens to be installed in, and take its target/ binary.
   if (BUNDLE_VERSION !== undefined) return undefined;
   let dir = dirname(fileURLToPath(import.meta.url));
   for (;;) {
@@ -61,10 +61,10 @@ function executableFile(p: string): { mtimeMs: number } | undefined {
 /** The npm platform packages that carry a prebuilt binary, keyed `<platform>-<arch>`. */
 const PLATFORM_PACKAGES = new Set(["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]);
 
-/** `sheperd-<platform>-<arch>`, or undefined when no prebuilt binary is published for the host. */
+/** `shepherd-ai-<platform>-<arch>`, or undefined when no prebuilt binary is published for the host. */
 export function platformPackageName(platform: string, arch: string): string | undefined {
   const key = `${platform}-${arch}`;
-  return PLATFORM_PACKAGES.has(key) ? `sheperd-${key}` : undefined;
+  return PLATFORM_PACKAGES.has(key) ? `shepherd-ai-${key}` : undefined;
 }
 
 export type FindBinaryOptions = {
@@ -73,7 +73,7 @@ export type FindBinaryOptions = {
   /** The rewire source checkout to look in; `null` skips it. Default: found from this module. */
   sourceRoot?: string | null;
   /**
-   * The installed sheperd package's root. Its platform package is looked for only in
+   * The installed shepherd-ai package's root. Its platform package is looked for only in
    * `<root>/node_modules/<name>` and, when the root sits in a node_modules directory, in the
    * hoisted sibling `<that node_modules>/<name>`; never via NODE_PATH or other global folders.
    * Default: the directory above this module's (dist/main.js in the bundle). `null` skips it.
@@ -97,7 +97,7 @@ export type SandboxBinary = { path: string; source: SandboxBinarySource; detail?
 
 const defaultPackageRoot = (): string => dirname(dirname(fileURLToPath(import.meta.url)));
 
-/** Where the platform package may be installed relative to the sheperd package root. */
+/** Where the platform package may be installed relative to the shepherd-ai package root. */
 function platformPackageDirs(packageRoot: string, name: string): string[] {
   const dirs = [join(packageRoot, "node_modules", name)];
   const parent = dirname(packageRoot);
@@ -115,7 +115,7 @@ const exists = (p: string): boolean => {
 };
 
 /**
- * The installed `sheperd-<platform>-<arch>` package's binary, or undefined when that package is
+ * The installed `shepherd-ai-<platform>-<arch>` package's binary, or undefined when that package is
  * not installed. An installed package that cannot supply a usable binary throws (#22): a broken,
  * mismatched or substituted install never falls through to whatever is on PATH.
  */
@@ -132,7 +132,7 @@ function platformPackageBinary(
     new RewireError(
       "binary_missing",
       `the installed ${name} package ${why}`,
-      `reinstall sheperd (npm i -g sheperd@${expectedVersion ?? "next"}) or set REWIRE_SANDBOX_BIN`,
+      `reinstall shepherd-ai (npm i -g shepherd-ai@${expectedVersion ?? "next"}) or set REWIRE_SANDBOX_BIN`,
     );
   let real: string;
   try {
@@ -149,17 +149,17 @@ function platformPackageBinary(
     throw broken(`has no readable package.json: ${e instanceof Error ? e.message : String(e)}`);
   }
   if (expectedVersion !== undefined && version !== expectedVersion) {
-    throw broken(`is version ${String(version)}, but sheperd is ${expectedVersion}`);
+    throw broken(`is version ${String(version)}, but shepherd-ai is ${expectedVersion}`);
   }
   const bin = join(real, "rewire-sandbox");
   if (!executableFile(bin)) throw broken(`has no executable regular file at ${bin}`);
   if (expectedSha256 !== undefined) {
     const want = expectedSha256[target];
     if (!want)
-      throw broken(`cannot be verified: this sheperd has no recorded sha256 for ${target}`);
+      throw broken(`cannot be verified: this shepherd-ai has no recorded sha256 for ${target}`);
     const got = createHash("sha256").update(readFileSync(bin)).digest("hex");
     if (got !== want) {
-      throw broken(`binary's sha256 does not match the one sheperd was built with (${got})`);
+      throw broken(`binary's sha256 does not match the one shepherd-ai was built with (${got})`);
     }
   }
   return bin;
@@ -168,8 +168,8 @@ function platformPackageBinary(
 /**
  * Where the rewire-sandbox binary is, in this order: `REWIRE_SANDBOX_BIN` (a missing file is an
  * error, never a fall-through); the newer of `target/release` and `target/debug` in the rewire
- * source checkout (never from the npm bundle); the installed `sheperd-<platform>-<arch>`
- * package next to the installed sheperd (version and, in the bundle, sha256 checked); the first absolute PATH entry that has it (relative entries are skipped, #25).
+ * source checkout (never from the npm bundle); the installed `shepherd-ai-<platform>-<arch>`
+ * package next to the installed shepherd-ai (version and, in the bundle, sha256 checked); the first absolute PATH entry that has it (relative entries are skipped, #25).
  * The run (preflight and every SandboxClient) and `rewire doctor` both use exactly this (I1).
  */
 export function locateSandboxBinary(opts: FindBinaryOptions = {}): SandboxBinary {
@@ -208,7 +208,7 @@ export function locateSandboxBinary(opts: FindBinaryOptions = {}): SandboxBinary
     const p = join(dir, "rewire-sandbox");
     if (executableFile(p)) return { path: p, source: "path" };
   }
-  const reinstall = name ? `reinstall sheperd so its optional ${name} package installs, ` : "";
+  const reinstall = name ? `reinstall shepherd-ai so its optional ${name} package installs, ` : "";
   throw new RewireError(
     "binary_missing",
     "rewire-sandbox binary not found",

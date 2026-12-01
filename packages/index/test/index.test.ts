@@ -166,13 +166,13 @@ describe("what gets indexed", () => {
     await expect(idx.refresh()).rejects.toMatchObject({ code: "binary_missing" });
   });
 
-  it("finds its grammars and queries under assets/index in the sheperd bundle", () => {
-    const url = pathToFileURL(join("/opt/sheperd/dist", "main.js")).href;
+  it("finds its grammars and queries under assets/index in the shepherd-ai bundle", () => {
+    const url = pathToFileURL(join("/opt/shepherd-ai/dist", "main.js")).href;
     expect(assetsFor(url, "0.1.0-beta.5")).toEqual({
-      grammarsDir: join("/opt/sheperd/assets/index/grammars"),
-      queriesDir: join("/opt/sheperd/assets/index/queries"),
+      grammarsDir: join("/opt/shepherd-ai/assets/index/grammars"),
+      queriesDir: join("/opt/shepherd-ai/assets/index/queries"),
     });
-    expect(assetsFor(url, undefined).grammarsDir).toBe(join("/opt/sheperd/grammars"));
+    expect(assetsFor(url, undefined).grammarsDir).toBe(join("/opt/shepherd-ai/grammars"));
   });
 
   it("indexes a hostile file in bounded time", async () => {

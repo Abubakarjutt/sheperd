@@ -5,7 +5,7 @@ import { expect, test } from "vitest";
 import { findSandboxBinary, locateSandboxBinary, platformPackageName } from "../src/index.js";
 import { tmp } from "./helpers.js";
 
-const NAME = "sheperd-darwin-arm64";
+const NAME = "shepherd-ai-darwin-arm64";
 const HOST = { platform: "darwin", arch: "arm64" } as const;
 const BINARY = "#!/bin/sh\nexit 0\n";
 const SHA = createHash("sha256").update(BINARY).digest("hex");
@@ -20,15 +20,15 @@ type Install = {
   binary?: "exe" | "plain" | "dir" | "none";
   version?: string;
   manifest?: boolean;
-  /** nested: <sheperd>/node_modules/<name>; sibling: <node_modules>/sheperd + <node_modules>/<name>. */
+  /** nested: <shepherd-ai>/node_modules/<name>; sibling: <node_modules>/shepherd-ai + <node_modules>/<name>. */
   layout?: "nested" | "sibling";
 };
 
-/** An installed sheperd (its package root) with this host's platform package next to it. */
+/** An installed shepherd-ai (its package root) with this host's platform package next to it. */
 function install(opts: Install = {}) {
   const top = tmp("rewire-npm-");
   const modules = join(top, "node_modules");
-  const packageRoot = join(modules, "sheperd");
+  const packageRoot = join(modules, "shepherd-ai");
   mkdirSync(packageRoot, { recursive: true });
   const pkg =
     (opts.layout ?? "nested") === "nested"
@@ -62,10 +62,10 @@ const base = (packageRoot: string) => ({
 });
 
 test("platformPackageName maps the four supported hosts and nothing else", () => {
-  expect(platformPackageName("darwin", "arm64")).toBe("sheperd-darwin-arm64");
-  expect(platformPackageName("darwin", "x64")).toBe("sheperd-darwin-x64");
-  expect(platformPackageName("linux", "x64")).toBe("sheperd-linux-x64");
-  expect(platformPackageName("linux", "arm64")).toBe("sheperd-linux-arm64");
+  expect(platformPackageName("darwin", "arm64")).toBe("shepherd-ai-darwin-arm64");
+  expect(platformPackageName("darwin", "x64")).toBe("shepherd-ai-darwin-x64");
+  expect(platformPackageName("linux", "x64")).toBe("shepherd-ai-linux-x64");
+  expect(platformPackageName("linux", "arm64")).toBe("shepherd-ai-linux-arm64");
   expect(platformPackageName("win32", "x64")).toBeUndefined();
   expect(platformPackageName("linux", "ia32")).toBeUndefined();
 });
@@ -103,7 +103,7 @@ test("REWIRE_SANDBOX_BIN and the checkout both win over the platform package", (
 
 test("no platform package installed falls through to PATH", () => {
   const path = onPath();
-  const packageRoot = join(tmp("rewire-empty-"), "node_modules", "sheperd");
+  const packageRoot = join(tmp("rewire-empty-"), "node_modules", "shepherd-ai");
   mkdirSync(packageRoot, { recursive: true });
   expect(locateSandboxBinary({ env: { PATH: path.dir }, ...base(packageRoot) })).toEqual({
     path: path.bin,
@@ -111,11 +111,11 @@ test("no platform package installed falls through to PATH", () => {
   });
 });
 
-// Only the installed sheperd's own node_modules and its hoisted siblings count: NODE_PATH,
+// Only the installed shepherd-ai's own node_modules and its hoisted siblings count: NODE_PATH,
 // ~/.node_modules and ancestor node_modules directories are never searched.
 test("a platform package elsewhere up the tree is not used", () => {
   const top = tmp("rewire-npm-");
-  const packageRoot = join(top, "app", "node_modules", "sheperd");
+  const packageRoot = join(top, "app", "node_modules", "shepherd-ai");
   mkdirSync(packageRoot, { recursive: true });
   const far = join(top, "node_modules", NAME);
   mkdirSync(far, { recursive: true });
@@ -196,13 +196,13 @@ test("without recorded hashes (running from source) the hash is not checked", ()
 });
 
 test("nothing found anywhere is the preflight binary_missing error, naming every place", () => {
-  const packageRoot = join(tmp("rewire-empty-"), "node_modules", "sheperd");
+  const packageRoot = join(tmp("rewire-empty-"), "node_modules", "shepherd-ai");
   mkdirSync(packageRoot, { recursive: true });
   expect(() => locateSandboxBinary({ env: { PATH: "" }, ...base(packageRoot) })).toThrow(
     expect.objectContaining({
       code: "binary_missing",
       message: "rewire-sandbox binary not found",
-      hint: expect.stringContaining("sheperd-darwin-arm64"),
+      hint: expect.stringContaining("shepherd-ai-darwin-arm64"),
     }),
   );
 });

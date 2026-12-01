@@ -93,7 +93,7 @@ export type Assets = { grammarsDir: string; queriesDir: string };
 
 /**
  * The package's `grammars/` and `queries/` for a module directly in its dist/ (`moduleUrl`):
- * the package directory from source, `assets/index/` next to dist/ in the sheperd bundle
+ * the package directory from source, `assets/index/` next to dist/ in the shepherd-ai bundle
  * (scripts/npm/build.mjs copies them there).
  */
 export function assetsFor(moduleUrl: string, bundleVersion = BUNDLE_VERSION): Assets {
@@ -148,7 +148,7 @@ function integrity(why: string): RewireError {
   return new RewireError(
     "binary_missing",
     `the code index grammar set ${why}`,
-    "reinstall sheperd; the Tree-sitter grammars must match the pinned SHA256SUMS",
+    "reinstall shepherd-ai; the Tree-sitter grammars must match the pinned SHA256SUMS",
   );
 }
 

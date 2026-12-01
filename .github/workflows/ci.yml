@@ -16,12 +16,12 @@ on:
     paths-ignore:
       - "**/*.md"
       - "docs/**"
-      - "npm/sheperd/package.json"
+      - "npm/shepherd-ai/package.json"
   pull_request:
     paths-ignore:
       - "**/*.md"
       - "docs/**"
-      - "npm/sheperd/package.json"
+      - "npm/shepherd-ai/package.json"
   workflow_dispatch:
 
 permissions:
@@ -71,8 +71,8 @@ jobs:
           pnpm -r --workspace-concurrency=1 --filter '!@rewire/pipeline' test
           pnpm -F @rewire/pipeline exec vitest run --exclude 'test/e2e/**'
 
-      # Packaging regressions are caught here, before a release: bundle sheperd, stage this
-      # host's sheperd-<os>-<arch> from a fresh remapped release build (before the bundle, which
+      # Packaging regressions are caught here, before a release: bundle shepherd-ai, stage this
+      # host's shepherd-ai-<os>-<arch> from a fresh remapped release build (before the bundle, which
       # records its sha256), check the pack file lists, install the tarballs into a project and
       # globally (offline) and run --help, doctor (must resolve the sandbox from the platform
       # package, and refuse a modified binary) and one verified faux run (proves the bundled
@@ -82,7 +82,7 @@ jobs:
         run: |
           node scripts/npm/build.mjs sandbox
           node scripts/npm/build.mjs platform
-          node scripts/npm/build.mjs sheperd
+          node scripts/npm/build.mjs shepherd-ai
           node scripts/npm/build.mjs pack
           node scripts/npm/smoke.mjs --faux-run
 
