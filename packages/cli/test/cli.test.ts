@@ -261,6 +261,34 @@ describe("interactive rendering", () => {
     expect(gate("pass")).toMatch(/^✓ tsc/);
     expect(gate("fail")).toMatch(/^✗ tsc/);
   });
+  test("plan lines: start, task, ruling, review", () => {
+    expect(
+      renderEvent({ ...base, type: "plan_start", title: "P", tasks: ["a", "b"], from: 1 }),
+    ).toBe("▶▶ plan P: 2 tasks, from task 2");
+    expect(
+      renderEvent({
+        ...base,
+        type: "plan_task_end",
+        index: 0,
+        taskRunId: "r1",
+        status: "verified",
+      }),
+    ).toBe("✓ task 1 verified (run r1)");
+    expect(
+      renderEvent({
+        ...base,
+        type: "plan_ruling",
+        index: 0,
+        question: "q",
+        ruling: "src/a.ts",
+        why: "one module",
+        cost: "a move",
+      }),
+    ).toBe("◆ ruling for task 1: src/a.ts (why: one module)");
+    expect(renderEvent({ ...base, type: "plan_review", round: 0, findings: 1 })).toBe(
+      "▶▶ whole-branch review 1: 1 upheld finding",
+    );
+  });
   test("escalation text is sanitized and one line", () => {
     const out = finalLine({
       runId: "r",
@@ -614,6 +642,18 @@ describe("process", () => {
     },
     60_000,
   );
+
+  test("plan without a file is a usage error; a file with no tasks is plan_invalid (#52)", async () => {
+    const r = await exec(["plan"], cleanEnv());
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("usage: rewire plan <file>");
+    const dir = tmp();
+    const file = join(dir, "notes.md");
+    writeFileSync(file, "# Notes\n\nNo tasks here.\n");
+    const bad = await exec(["plan", file, "--repo", dir], cleanEnv());
+    expect(bad.code).toBe(1);
+    expect(bad.stderr).toContain("plan_invalid");
+  });
 
   test("run without a task is a usage error", async () => {
     const r = await exec(["run"], cleanEnv());
