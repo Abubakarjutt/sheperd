@@ -2,7 +2,13 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { findSandboxBinary, locateSandboxBinary, platformPackageName } from "../src/index.js";
+import {
+  findSandboxBinary,
+  installChange,
+  installChangedError,
+  locateSandboxBinary,
+  platformPackageName,
+} from "../src/index.js";
 import { tmp } from "./helpers.js";
 
 const NAME = "shepherd-ai-darwin-arm64";
@@ -205,4 +211,21 @@ test("nothing found anywhere is the preflight binary_missing error, naming every
       hint: expect.stringContaining("shepherd-ai-darwin-arm64"),
     }),
   );
+});
+
+// A session open while its install is upgraded, renamed or removed: say so, not "sandbox missing".
+test("installChange: unchanged, upgraded, removed, and never from a source checkout", () => {
+  const root = tmp("rewire-install-");
+  writeFileSync(join(root, "package.json"), JSON.stringify({ version: "0.1.0-beta.7" }));
+  expect(installChange(root, "0.1.0-beta.7")).toBeUndefined();
+  expect(installChange(root, "0.1.0-beta.6")).toBe(
+    "rewire was upgraded from 0.1.0-beta.6 to 0.1.0-beta.7 while it was running",
+  );
+  expect(installChange(join(root, "gone"), "0.1.0-beta.6")).toBe(
+    "rewire 0.1.0-beta.6 was removed while it was running",
+  );
+  expect(installChange(join(root, "gone"), undefined)).toBeUndefined();
+  const e = installChangedError("rewire 0.1.0-beta.6 was removed while it was running");
+  expect(e.code).toBe("install_changed");
+  expect(e.message).toContain("quit rewire (Ctrl-C), start it again, then /resume");
 });

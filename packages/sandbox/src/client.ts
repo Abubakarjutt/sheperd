@@ -97,6 +97,38 @@ export type SandboxBinary = { path: string; source: SandboxBinarySource; detail?
 
 const defaultPackageRoot = (): string => dirname(dirname(fileURLToPath(import.meta.url)));
 
+/**
+ * Why the npm install this process runs from is no longer the one it started from (an upgrade, a
+ * rename or an uninstall while a session was open): its sandbox binary is then gone or another
+ * version's, and every tool call would fail. Undefined when unchanged, or from a source checkout.
+ */
+export function installChange(
+  packageRoot: string = defaultPackageRoot(),
+  version: string | undefined = BUNDLE_VERSION,
+): string | undefined {
+  if (version === undefined) return undefined;
+  let now: unknown;
+  try {
+    now = (
+      JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")) as { version?: unknown }
+    ).version;
+  } catch {
+    return `rewire ${version} was removed while it was running`;
+  }
+  return now === version
+    ? undefined
+    : `rewire was upgraded from ${version} to ${String(now)} while it was running`;
+}
+
+/** The error for a changed install (`install_changed`): what happened and what to do. */
+export function installChangedError(why: string): RewireError {
+  return new RewireError(
+    "install_changed",
+    `${why}, so this session cannot use the sandbox any more: quit rewire (Ctrl-C), start it again, then /resume to continue this conversation`,
+    "nothing is wrong with the project; only this running session is out of date",
+  );
+}
+
 /** Where the platform package may be installed relative to the shepherd-ai package root. */
 function platformPackageDirs(packageRoot: string, name: string): string[] {
   const dirs = [join(packageRoot, "node_modules", name)];
@@ -173,6 +205,19 @@ function platformPackageBinary(
  * The run (preflight and every SandboxClient) and `rewire doctor` both use exactly this (I1).
  */
 export function locateSandboxBinary(opts: FindBinaryOptions = {}): SandboxBinary {
+  try {
+    return locate(opts);
+  } catch (e) {
+    // The defaults only: a caller that names its own package root asks about that install.
+    const changed = opts.packageRoot === undefined ? installChange() : undefined;
+    if (changed !== undefined && e instanceof RewireError && e.code === "binary_missing") {
+      throw installChangedError(changed);
+    }
+    throw e;
+  }
+}
+
+function locate(opts: FindBinaryOptions): SandboxBinary {
   const env = opts.env ?? process.env;
   const override = env.REWIRE_SANDBOX_BIN;
   if (override) {
@@ -329,9 +374,14 @@ function run(
     child.stdout.on("data", collect("out", out));
     child.stderr.on("data", collect("err", err));
     child.on("error", (e) =>
-      settle(() =>
-        rej(new RewireError("sandbox_unavailable", `cannot run rewire-sandbox: ${e.message}`)),
-      ),
+      settle(() => {
+        const changed = installChange();
+        rej(
+          changed !== undefined
+            ? installChangedError(changed)
+            : new RewireError("sandbox_unavailable", `cannot run rewire-sandbox: ${e.message}`),
+        );
+      }),
     );
     child.on("close", (code, signal) => {
       closed = true;

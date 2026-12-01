@@ -1074,6 +1074,7 @@ Errors carry a stable code. The ones added with interactive mode and skills:
 | `context_overflow`                | A chat or agent-stage request would not fit the model's window even with old tool output cleared; not sent. |
 | `run_not_resumable`               | `--resume` named a run that cannot continue (verified, or escalated before its tests were frozen).          |
 | `plan_invalid`                    | A plan has no `## Task N: <title>` sections, an empty task, or more than 30 tasks.                          |
+| `install_changed`                 | rewire was upgraded, renamed or removed while a session was open: quit, start `rewire` again, `/resume`.    |
 | `plan_not_resumable`              | `--resume` named a plan that is not stopped at a question (verified, running, or unknown).                  |
 | `report_not_found`                | `rewire report` named a run with no failure report.                                                         |
 | `report_not_filed`                | `gh issue create` failed or `gh` is not installed; nothing was filed.                                       |
