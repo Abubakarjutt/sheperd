@@ -3,6 +3,7 @@ export * from "./claude-cloud.js";
 export * from "./family.js";
 export * from "./faux.js";
 export * from "./fitness.js";
+export * from "./instrument.js";
 export * from "./ollama.js";
 export * from "./openai.js";
 export * from "./openai-compatible.js";

@@ -1,5 +1,5 @@
 // Design adapted from pi-mono packages/agent/src/agent-loop.ts — MIT License, © 2025 Mario Zechner
-import { RewireError } from "@rewire/core";
+import { logEvent, RewireError, withLogContext } from "@rewire/core";
 import {
   type ChatMessage,
   type ChatResponse,
@@ -118,7 +118,12 @@ function validateHistory(history: ChatMessage[]): void {
   }
 }
 
-export async function runAgent(opts: RunAgentOptions): Promise<RunAgentResult> {
+/** One agent stage; everything it logs (#55) carries its stage name. */
+export function runAgent(opts: RunAgentOptions): Promise<RunAgentResult> {
+  return withLogContext({ stage: opts.stage }, () => runAgentImpl(opts));
+}
+
+async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
   const { provider, tools, hooks, signal } = opts;
   const history = opts.history ?? [];
   validateHistory(history);
@@ -282,7 +287,14 @@ export async function runAgent(opts: RunAgentOptions): Promise<RunAgentResult> {
             isError: true,
           };
         } else {
+          const t0 = Date.now();
           result = await runTool(call, tools, hooks, signal);
+          logEvent("tool_exec", {
+            tool: call.name,
+            ms: Date.now() - t0,
+            isError: result.isError,
+            resultChars: result.content.length,
+          });
         }
         const content = truncate(result.content);
         messages.push({ role: "tool", content, toolCallId: call.id });

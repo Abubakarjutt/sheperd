@@ -1,4 +1,5 @@
 export type { WebAccess } from "@rewire/tools";
+export * from "./abandoned.js";
 export * from "./context-budget.js";
 export * from "./failure-report.js";
 export * from "./fix-loop.js";

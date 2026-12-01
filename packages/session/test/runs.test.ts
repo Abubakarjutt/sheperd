@@ -2,11 +2,13 @@ import { execFileSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -342,6 +344,69 @@ describe("RunController auto-publish (#53)", () => {
     expect(msg).toContain("Run r1 verified.");
     expect(msg).toContain("Not published: git push failed: denied");
     expect(msg).toContain("git push origin rewire/r1");
+  });
+});
+
+describe("RunController /continue on a run stopped before its tests were frozen (#54)", () => {
+  test("runs the task again with the question and the answer, not a resume", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "rewire-restart-"));
+    try {
+      const dir = join(repo, ".rewire", "runs", "q1");
+      mkdirSync(dir, { recursive: true });
+      const t = "2026-12-01T00:00:00.000Z";
+      writeFileSync(
+        join(dir, "events.jsonl"),
+        [
+          { type: "run_start", runId: "q1", ts: t, task: "add a flag", repo },
+          {
+            type: "escalation",
+            runId: "q1",
+            ts: t,
+            reason: "clarification_required",
+            question: "Server or client?",
+          },
+          { type: "run_end", runId: "q1", ts: t, status: "escalated", reportPath: "" },
+        ]
+          .map((e) => `${JSON.stringify(e)}\n`)
+          .join(""),
+      );
+      const seen: RunPipelineInput[] = [];
+      const c = new RunController({
+        repo,
+        routing: ROUTING,
+        providers: () => {
+          throw new Error("unused");
+        },
+        policy: DEFAULT_POLICY,
+        pipeline: async (input) => {
+          seen.push(input);
+          return outcome();
+        },
+      });
+      await c.start("add a flag", { checkpoints: NONE, resume: { runId: "q1", answer: "client" } })
+        .done;
+      expect(seen[0]?.resume).toBeUndefined();
+      expect(seen[0]?.task).toContain("Server or client?");
+      expect(seen[0]?.task).toMatch(/requirement:\nclient$/);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("a stopped run's note says to answer with /continue", () => {
+    const msg = outcomeMessage(
+      outcome({
+        status: "escalated",
+        escalation: {
+          reason: "clarification_required",
+          tried: [],
+          unresolved: [],
+          hypothesis: "",
+          question: "Which?",
+        },
+      }),
+    );
+    expect(msg).toContain("/continue <your answer>");
   });
 });
 

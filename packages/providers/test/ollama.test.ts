@@ -1,8 +1,9 @@
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { startLogging, stopLogging } from "@rewire/core";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
@@ -10,6 +11,7 @@ import {
   createProvider,
   FITNESS_TEST_VERSION,
   getModelInfo,
+  instrumentProvider,
   MIN_OLLAMA_VERSION,
   normalizeOllamaHost,
   OLLAMA_IDLE_TIMEOUT_MS,
@@ -18,6 +20,7 @@ import {
   type OllamaTimeout,
   ollamaChatTimeoutMs,
   probeOllama,
+  resolveOllamaKeepAlive,
   resolveOllamaTimeout,
 } from "../src/index.js";
 import { openaiChunks, openaiSSE } from "./sse.js";
@@ -63,6 +66,7 @@ let base: string;
 let mock: Mock;
 let hits: Record<string, number>;
 let chatBodies: Record<string, unknown>[];
+let generateBodies: Record<string, unknown>[] = [];
 let cache: string;
 
 beforeEach(async () => {
@@ -76,6 +80,7 @@ beforeEach(async () => {
   };
   hits = {};
   chatBodies = [];
+  generateBodies = [];
   cache = join(await mkdtemp(join(tmpdir(), "rewire-fit-")), "cache");
   server = http.createServer((req, res) => {
     const path = req.url ?? "";
@@ -99,6 +104,10 @@ beforeEach(async () => {
           : json(mock.showStatus, { error: "boom" });
       }
       if (path === "/api/tags") return json(200, mock.tagsBody ?? { models: mock.models });
+      if (path === "/api/generate") {
+        generateBodies.push(JSON.parse(raw) as Record<string, unknown>);
+        return json(200, { done: true, done_reason: "load" });
+      }
       if (path === "/v1/chat/completions") {
         const body = JSON.parse(raw) as Record<string, unknown>;
         chatBodies.push(body);
@@ -857,5 +866,82 @@ describe("assertRoleFit", () => {
   test("too-old server is refused before any model check", async () => {
     mock.version = "0.3.0";
     await expect(fit("reviewer")).rejects.toMatchObject({ code: "ollama_too_old" });
+  });
+});
+
+describe("keep the model loaded between replies (#54)", () => {
+  test("after each reply, an empty /api/generate sets keep_alive; without the option, none", async () => {
+    const p = new OllamaProvider(base, undefined, { keepAlive: "20m" });
+    await p.chat({
+      model: "tiny:1b",
+      system: "s",
+      messages: [{ role: "user", content: "hi" }],
+      maxTokens: 10,
+    });
+    for (let i = 0; i < 50 && generateBodies.length === 0; i++)
+      await new Promise((r) => setTimeout(r, 10));
+    expect(generateBodies).toEqual([{ model: "tiny:1b", keep_alive: "20m" }]);
+    await new OllamaProvider(base).chat({
+      model: "tiny:1b",
+      system: "s",
+      messages: [{ role: "user", content: "hi" }],
+      maxTokens: 10,
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(generateBodies).toHaveLength(1);
+  });
+
+  test("REWIRE_OLLAMA_KEEP_ALIVE: 20m by default, off/0 disables, a bad value is refused", () => {
+    expect(resolveOllamaKeepAlive({})).toBe("20m");
+    expect(resolveOllamaKeepAlive({ REWIRE_OLLAMA_KEEP_ALIVE: "1h" })).toBe("1h");
+    expect(resolveOllamaKeepAlive({ REWIRE_OLLAMA_KEEP_ALIVE: "off" })).toBeUndefined();
+    expect(resolveOllamaKeepAlive({ REWIRE_OLLAMA_KEEP_ALIVE: "0" })).toBeUndefined();
+    expect(() => resolveOllamaKeepAlive({ REWIRE_OLLAMA_KEEP_ALIVE: "forever" })).toThrow(
+      expect.objectContaining({ code: "ollama_keep_alive_invalid" }),
+    );
+  });
+});
+
+describe("instrumentProvider (#55)", () => {
+  test("logs each call's model, time, tokens and stop reason, or its error, and passes it through", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rewire-ilog-"));
+    startLogging({ dir, env: {} });
+    try {
+      const p = instrumentProvider(new OllamaProvider(base), ref);
+      const res = await p.chat({
+        model: "tiny:1b",
+        system: "sys",
+        messages: [{ role: "user", content: "hello" }],
+        maxTokens: 10,
+      });
+      expect(res.stopReason).toBeDefined();
+      mock.chat = () => ({ __status: 500 });
+      await expect(
+        p.chat({
+          model: "tiny:1b",
+          system: "s",
+          messages: [{ role: "user", content: "x" }],
+          maxTokens: 10,
+        }),
+      ).rejects.toBeDefined();
+      const file = (await readdir(dir)).find((f) => f.endsWith(".jsonl")) as string;
+      const lines = (await readFile(join(dir, file), "utf8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      const calls = lines.filter((l) => l.kind === "model_call");
+      expect(calls[0]).toMatchObject({
+        provider: "ollama",
+        model: "tiny:1b",
+        ok: true,
+        promptChars: 8,
+        messages: 1,
+      });
+      expect(typeof calls[0].ms).toBe("number");
+      expect(calls[1]).toMatchObject({ ok: false });
+      expect(JSON.stringify(lines)).not.toContain("hello");
+    } finally {
+      stopLogging();
+    }
   });
 });

@@ -1,6 +1,7 @@
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  addLogContext,
   Contract,
   type Finding,
   fenceUntrusted,
@@ -10,6 +11,7 @@ import {
   type RunEvent,
   redact,
   renderPlan,
+  withLogContext,
 } from "@rewire/core";
 import { structured } from "@rewire/providers";
 import { assertCleanRepo, trustedGitOk } from "@rewire/sandbox";
@@ -339,7 +341,12 @@ function planReport(st: PlanState, escalation?: EscalationReport): string {
  * Run a plan, or continue a stopped one with the user's answer. Returns the plan's outcome:
  * `runId` is the plan's id, `branch` the plan branch, `reportPath` the plan report.
  */
-export async function runPlan(input: PlanInput): Promise<RunOutcome> {
+/** A plan run; everything it logs (#55) carries the plan's id, its tasks' too. */
+export function runPlan(input: PlanInput): Promise<RunOutcome> {
+  return withLogContext({}, () => runPlanImpl(input));
+}
+
+async function runPlanImpl(input: PlanInput): Promise<RunOutcome> {
   const repo = await realpath(input.repo);
   const pipeline = input.pipeline ?? runPipeline;
   const emit = input.emit;
@@ -382,6 +389,7 @@ export async function runPlan(input: PlanInput): Promise<RunOutcome> {
   const dir = planDir(repo, st.planId);
   const reportPath = join(dir, "report.md");
   const from = st.stopped?.at === "review" ? st.tasks.length : (st.stopped?.at ?? 0);
+  addLogContext({ planId: st.planId });
   emit({
     type: "plan_start",
     runId: st.planId,

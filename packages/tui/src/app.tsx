@@ -1,5 +1,13 @@
 import { homedir } from "node:os";
-import { type CheckpointKind, type Plan, RewireError, redact, renderPlan } from "@rewire/core";
+import {
+  type CheckpointKind,
+  fenceUntrusted,
+  logEvent,
+  type Plan,
+  RewireError,
+  redact,
+  renderPlan,
+} from "@rewire/core";
 import {
   type ChatEvent,
   type ChatSession,
@@ -22,6 +30,7 @@ import {
   age,
   allowedInRun,
   type Command,
+  confirmWord,
   DEFAULT_CHECKPOINTS,
   describeCheckpoints,
   HELP,
@@ -468,6 +477,12 @@ export function App(props: AppProps) {
   const [reportDraft, setReportDraft] = useState<{ title: string; body: string } | undefined>(
     undefined,
   );
+  // The pending y/n questions and their handlers, for `submit` (kept current every render).
+  const runResults = useRef<string[]>([]);
+  const proposalRef = useRef<{ task: string; plan?: Plan } | undefined>(undefined);
+  const reportDraftRef = useRef<{ title: string; body: string } | undefined>(undefined);
+  const onProposalRef = useRef<(yes: boolean, setAside?: boolean) => void>(() => {});
+  const onReportRef = useRef<(yes: boolean, setAside?: boolean) => void>(() => {});
   const note = useCallback(
     (text: string, error = false) => add({ kind: "note", text, ...(error ? { error } : {}) }),
     [add],
@@ -507,6 +522,9 @@ export function App(props: AppProps) {
   const onRunDone = useCallback(
     (outcome: RunDone) => {
       add({ kind: "note", text: outcomeMessage(outcome) });
+      // The chat model learns how the run ended with the next message (#54): it used to have no
+      // idea, so "is it done?" got a guess.
+      runResults.current.push(outcomeMessage(outcome));
       // `/continue` resumes the last escalated run (#45); a verified one leaves nothing to resume.
       const task = runTask.current;
       lastEscalated.current =
@@ -620,7 +638,13 @@ export function App(props: AppProps) {
         liveRef.current = newLive(pickVerb(), Date.now());
         setLive(liveRef.current);
         try {
-          const turn = await sessionRef.current.send(text, ac.signal);
+          // Runs that ended since the last message, as data (never instructions).
+          const results = runResults.current.splice(0);
+          const forModel =
+            results.length === 0
+              ? text
+              : `${fenceUntrusted("untrusted_run_result", results.join("\n\n"))}\n\n${text}`;
+          const turn = await sessionRef.current.send(forModel, ac.signal);
           learn(text);
           const { rest, streamed } = endLive();
           // Streamed text is the turn's text (its last part is the final answer): shown once.
@@ -844,6 +868,10 @@ export function App(props: AppProps) {
 
   const runCommand = useCallback(
     (c: Command) => {
+      // Which commands get used, and which fail to parse (#55): the name only, never arguments.
+      logEvent("ui_command", {
+        command: c.kind === "unknown" ? `unknown:${c.name.slice(0, 20)}` : c.kind,
+      });
       switch (c.kind) {
         case "run":
           return startRun(c.task);
@@ -1001,6 +1029,15 @@ export function App(props: AppProps) {
     (line: string) => {
       if (inFlight.current) return;
       add({ kind: "user", text: line });
+      // A pending y/n question takes a whole line: yes/no words answer it; anything else sets it
+      // aside (said so) and goes on as a normal line.
+      if (proposalRef.current !== undefined || reportDraftRef.current !== undefined) {
+        const answer = confirmWord(line);
+        const isProposal = proposalRef.current !== undefined;
+        const decide = isProposal ? onProposalRef.current : onReportRef.current;
+        if (answer !== undefined) return decide(answer === "yes");
+        decide(false, true);
+      }
       const cmd = parseCommand(line);
       const clarify = clarifyRef.current;
       if (runRef.current) {
@@ -1019,11 +1056,16 @@ export function App(props: AppProps) {
   );
 
   const onProposal = useCallback(
-    (yes: boolean) => {
+    (yes: boolean, setAside = false) => {
       const p = proposal;
       setProposal(undefined);
       if (p === undefined) return;
+      logEvent("ui_proposal", {
+        kind: p.plan ? "plan" : "run",
+        answer: yes ? "yes" : setAside ? "set_aside" : "no",
+      });
       if (yes) startRun(p.task, undefined, p.plan);
+      else if (setAside) note("not run: the proposal was set aside (ask again, or /run the task)");
       else note("not run");
     },
     [proposal, startRun, note],
@@ -1044,7 +1086,7 @@ export function App(props: AppProps) {
   );
 
   const onReport = useCallback(
-    (yes: boolean) => {
+    (yes: boolean, _setAside = false) => {
       const draft = reportDraft;
       setReportDraft(undefined);
       if (!draft || !reports) return;
@@ -1057,6 +1099,11 @@ export function App(props: AppProps) {
     },
     [reportDraft, reports, note, add],
   );
+
+  proposalRef.current = proposal;
+  reportDraftRef.current = reportDraft;
+  onProposalRef.current = onProposal;
+  onReportRef.current = onReport;
 
   const onTrust = useCallback(
     (trusted: boolean) => {
@@ -1093,14 +1140,7 @@ export function App(props: AppProps) {
   // The /skills list gives way to a run's prompt (checkpoint or clarification), which also closes
   // it (`onPending`); it is read-only during a run.
   const skillsListOpen = listSkills !== undefined && !checkpointOpen && clarify === undefined;
-  const inputOff =
-    proposal !== undefined ||
-    reportDraft !== undefined ||
-    trustOpen ||
-    checkpointOpen ||
-    contextOpen ||
-    pickerOpen ||
-    skillsListOpen;
+  const inputOff = trustOpen || checkpointOpen || contextOpen || pickerOpen || skillsListOpen;
   const mode =
     run !== undefined && pending?.kind === "checkpoint"
       ? `checkpoint: ${pending.checkpoint.kind}`
@@ -1124,15 +1164,11 @@ export function App(props: AppProps) {
         ) : null}
       </Box>
       {proposal !== undefined ? (
-        <ProposalCard
-          onAnswer={onProposal}
-          {...(proposal.plan ? { planTasks: proposal.plan.tasks.length } : {})}
-        />
+        <ProposalCard {...(proposal.plan ? { planTasks: proposal.plan.tasks.length } : {})} />
       ) : null}
       {reportDraft !== undefined && reports ? (
         <ConfirmCard
-          question={`File the report above as an issue on ${reports.issueRepo} with your gh login? [y/n]`}
-          onAnswer={onReport}
+          question={`File the report above as an issue on ${reports.issueRepo} with your gh login? Type y and Enter to file it, n to skip.`}
         />
       ) : null}
       {trustOpen && trustSkills ? (

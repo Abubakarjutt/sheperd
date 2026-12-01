@@ -1,6 +1,7 @@
 import { basename } from "node:path";
-import { RewireError } from "@rewire/core";
+import { RewireError, trackedRewireFiles, trackedRewireWarning } from "@rewire/core";
 import type { Role, RoleRouting } from "@rewire/pipeline";
+import { abandonedLines, markAbandonedRuns } from "@rewire/pipeline";
 import { type ModelRef, modelFamily } from "@rewire/providers";
 import type {
   ChatEvent,
@@ -198,6 +199,11 @@ export async function startInteractive(d: StartDeps): Promise<number> {
     const resolveNow = async (): Promise<Resolved> => {
       const { skills: found, problems } = await d.discover();
       const warnings = problems.map(problemLine);
+      // Transcripts committed before rewire ignored its own folder (#54): say how to untrack them.
+      const tracked = trackedRewireWarning(await trackedRewireFiles(d.repo));
+      if (tracked) warnings.push(tracked);
+      // Runs whose rewire process ended without ending them (#55), reported once each.
+      warnings.push(...abandonedLines(await markAbandonedRuns(d.repo)));
       let trusted = false;
       let trustUnreadable = false;
       if (found.some((s) => s.source === "repo")) {

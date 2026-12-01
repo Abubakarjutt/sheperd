@@ -1,4 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { DEFAULT_POLICY } from "@rewire/policy";
 import { expect, test } from "vitest";
@@ -173,4 +180,28 @@ test("checkPaths decides many paths in one binary run, as checkPath does", async
   for (const [i, p] of paths.entries())
     expect(got[i]?.allowed).toBe((await c.checkPath("read", p)).allowed);
   expect(await c.checkPaths("read", [])).toEqual([]);
+});
+
+test("with tmpdirInScratch, a command gets the scratch dir as TMPDIR and can write there (#54)", async () => {
+  const root = tmp();
+  const scratch = tmp("rewire-scratch-");
+  const c = new SandboxClient(profileFor("chat", root, DEFAULT_POLICY, scratch), undefined, {
+    tmpdirInScratch: true,
+  });
+  const r = await c.exec(["sh", "-c", 'printf %s "$TMPDIR" && echo x > "$TMPDIR/probe"'], {
+    timeoutMs: 20_000,
+  });
+  expect(r.exitCode).toBe(0);
+  expect(realpathSync(r.stdout)).toBe(realpathSync(scratch));
+  expect(readFileSync(join(scratch, "probe"), "utf8")).toBe("x\n");
+});
+
+test("without it (the gates), the scratch dir is not TMPDIR, so it stays as the gates leave it", async () => {
+  const { scratch, c } = setup("verify");
+  // biome-ignore lint/suspicious/noTemplateCurlyInString: a shell parameter expansion
+  const r = await c.exec(["sh", "-c", 'printf %s "${TMPDIR:-unset}"'], { timeoutMs: 20_000 });
+  expect(r.stdout).not.toBe(scratch);
+  expect(r.stdout === "unset" || !realpathSync(r.stdout).startsWith(realpathSync(scratch))).toBe(
+    true,
+  );
 });

@@ -1,4 +1,4 @@
-import { RewireError } from "@rewire/core";
+import { logEvent, RewireError } from "@rewire/core";
 import OpenAI from "openai";
 import { Agent, fetch as undiciFetch } from "undici";
 import { z } from "zod";
@@ -382,17 +382,52 @@ async function* touching<T>(it: AsyncIterable<T>, touch: () => void): AsyncGener
 export type OllamaProviderOptions = {
   /** Test seam: the streamed-reply idle timeout (default `OLLAMA_IDLE_TIMEOUT_MS`). */
   idleTimeoutMs?: number;
+  /**
+   * How long Ollama keeps the model loaded after each reply (`resolveOllamaKeepAlive`), or
+   * undefined to leave Ollama's own default (5 minutes).
+   */
+  keepAlive?: string;
 };
+
+/**
+ * How long Ollama should keep a model loaded after each of rewire's replies (#54). Ollama's
+ * OpenAI-compatible endpoint has no `keep_alive`, so every reply sets its default (5 minutes): a
+ * pause longer than that inside a run (tools, a slow gate, the user reading a checkpoint) unloads
+ * the model, and the next call re-reads the whole prompt from scratch, many minutes on a local
+ * machine. rewire therefore extends it after each reply with an empty native `/api/generate`
+ * (it loads nothing new and computes nothing). `REWIRE_OLLAMA_KEEP_ALIVE` sets it (an Ollama
+ * duration such as `20m`, `1h`); `off` or `0` leaves Ollama's default. Default `20m`.
+ */
+export const OLLAMA_KEEP_ALIVE_ENV = "REWIRE_OLLAMA_KEEP_ALIVE";
+export const DEFAULT_OLLAMA_KEEP_ALIVE = "20m";
+
+export function resolveOllamaKeepAlive(
+  env: Record<string, string | undefined>,
+): string | undefined {
+  const raw = (env[OLLAMA_KEEP_ALIVE_ENV] ?? "").trim().toLowerCase();
+  if (raw === "") return DEFAULT_OLLAMA_KEEP_ALIVE;
+  if (raw === "off" || raw === "0") return undefined;
+  if (!/^\d{1,6}(ms|s|m|h)?$/.test(raw)) {
+    throw new RewireError(
+      "ollama_keep_alive_invalid",
+      `${OLLAMA_KEEP_ALIVE_ENV}="${raw}" is not a duration`,
+      `e.g. ${OLLAMA_KEEP_ALIVE_ENV}=20m, 1h, or off`,
+    );
+  }
+  return raw;
+}
 
 export class OllamaProvider implements Provider {
   private readonly client: OpenAI;
   private readonly idleTimeoutMs: number;
+  private readonly keepAlive: string | undefined;
   constructor(
     private readonly baseUrl: string = DEFAULT_OLLAMA_HOST,
     private readonly timeout: OllamaTimeout = { ms: DEFAULT_CHAT_TIMEOUT_MS, source: "default" },
     opts: OllamaProviderOptions = {},
   ) {
     this.idleTimeoutMs = opts.idleTimeoutMs ?? OLLAMA_IDLE_TIMEOUT_MS;
+    this.keepAlive = opts.keepAlive;
     this.client = new OpenAI({
       baseURL: `${baseUrl}/v1`,
       apiKey: "ollama",
@@ -477,8 +512,32 @@ export class OllamaProvider implements Provider {
       throw providerError("ollama", err);
     } finally {
       clearTimeout(handle);
+      this.extendKeepAlive(req.model);
     }
     return fromOpenAIResponse(resp as Parameters<typeof fromOpenAIResponse>[0], "ollama");
+  }
+
+  /** Fire and forget: keep `model` loaded for `keepAlive` after this reply (see above). */
+  private extendKeepAlive(model: string): void {
+    const keepAlive = this.keepAlive;
+    if (keepAlive === undefined) return;
+    const started = Date.now();
+    fetch(`${this.baseUrl}/api/generate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, keep_alive: keepAlive }),
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    }).then(
+      (res) =>
+        logEvent("ollama_keep_alive", {
+          model,
+          keepAlive,
+          ok: res.ok,
+          status: res.status,
+          ms: Date.now() - started,
+        }),
+      (e: unknown) => logEvent("ollama_keep_alive", { model, keepAlive, ok: false, error: e }),
+    );
   }
 
   private timedOut(

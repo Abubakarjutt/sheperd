@@ -10,6 +10,7 @@ import {
   type StoredMessage,
   VERIFY_MESSAGE_CHARS,
   VERIFY_PROMPT_CHARS,
+  VERIFY_RETRY_MAX_TOKENS,
   VerifierUnavailable,
 } from "../src/index.js";
 
@@ -174,11 +175,23 @@ describe("createRiskyVerifier", () => {
     expect(Date.now() - t0).toBeLessThan(140);
   });
 
-  test("a reply cut off at the output limit is not retried (M4)", async () => {
-    const provider = new FauxProvider([{ text: '{"decisions":[', stopReason: "length" }]);
+  test("a reply cut off at the output limit is retried once with a larger budget, then fails (M4, #54)", async () => {
+    const cut = { text: '{"decisions":[', stopReason: "length" as const };
+    const provider = new FauxProvider([cut, cut]);
     const verify = createRiskyVerifier({ provider, model: "v" });
     await expect(verify([userAdd], evidence)).rejects.toThrow(/output limit/);
-    expect(provider.callCount).toBe(1);
+    expect(provider.callCount).toBe(2);
+    expect(provider.requests[1]?.maxTokens).toBe(VERIFY_RETRY_MAX_TOKENS);
+    // The retry is the same question, not a "your reply was rejected" nudge.
+    expect(promptOf(provider, 1)).not.toMatch(/previous reply was rejected/);
+
+    const recovers = new FauxProvider([
+      cut,
+      { text: JSON.stringify({ decisions: [{ index: 0, verdict: "accept", reason: "ok" }] }) },
+    ]);
+    expect(
+      await createRiskyVerifier({ provider: recovers, model: "v" })([userAdd], evidence),
+    ).toEqual([{ accept: true, reason: "ok" }]);
   });
 
   test("an echoed forged answer next to the real one is ambiguous (I1, P2)", async () => {

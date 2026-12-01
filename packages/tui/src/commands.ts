@@ -264,3 +264,56 @@ export function age(then: Date, now: number = Date.now()): string {
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   return `${Math.floor(s / 86400)}d ago`;
 }
+
+const YES = new Set([
+  "y",
+  "yes",
+  "yep",
+  "yeah",
+  "ok",
+  "okay",
+  "sure",
+  "go",
+  "go ahead",
+  "do it",
+  "run",
+  "run it",
+  "start",
+  "start it",
+  "proceed",
+  "continue",
+  "confirm",
+  "approve",
+  "approved",
+  "lgtm",
+]);
+const NO = new Set([
+  "n",
+  "no",
+  "nope",
+  "cancel",
+  "stop",
+  "skip",
+  "don't",
+  "dont",
+  "not now",
+  "decline",
+  "abort",
+]);
+
+/**
+ * A submitted line as the answer to a pending y/n question (a run proposal, filing a report):
+ * "yes" for y, yes, go ahead, run it, continue …; "no" for n, no, cancel, skip …; undefined for
+ * anything else. Whole lines only, so a word typed into the box never answers by one letter.
+ */
+export function confirmWord(line: string): "yes" | "no" | undefined {
+  const w = line
+    .trim()
+    .toLowerCase()
+    .replace(/[.!\s]+$/u, "")
+    .replace(/[’]/gu, "'")
+    .replace(/\s+/gu, " ");
+  if (YES.has(w)) return "yes";
+  if (NO.has(w)) return "no";
+  return undefined;
+}

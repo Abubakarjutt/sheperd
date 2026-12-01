@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { COMMAND_HELP, DEFAULT_CHECKPOINTS, literalText, parseCommand } from "../src/commands.js";
+import {
+  COMMAND_HELP,
+  confirmWord,
+  DEFAULT_CHECKPOINTS,
+  literalText,
+  parseCommand,
+} from "../src/commands.js";
 
 describe("parseCommand", () => {
   it("is undefined for plain text and for a // escape", () => {
@@ -71,5 +77,17 @@ describe("command table", () => {
     expect(COMMAND_HELP.find((c) => c.name === "model")?.description).toBe(
       "choose the model for each role",
     );
+  });
+});
+
+describe("confirmWord", () => {
+  it("answers only on a whole yes/no line, never on a letter inside a word", () => {
+    for (const y of ["y", "Yes", "go ahead", "Go ahead!", "continue", "run it", "ok"]) {
+      expect(confirmWord(y)).toBe("yes");
+    }
+    for (const n of ["n", "No.", "cancel", "not now", "skip"]) expect(confirmWord(n)).toBe("no");
+    for (const x of ["continue with tests first", "can you change it", "nonsense"]) {
+      expect(confirmWord(x)).toBeUndefined();
+    }
   });
 });

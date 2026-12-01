@@ -124,20 +124,21 @@ describe("Markdown constructs", () => {
     expect(f.split("https://example.com").length).toBe(2);
   });
 
-  it("renders fenced code in a round box with the language label", () => {
+  it("renders fenced code between rules, with the language label and nothing beside the lines", () => {
     const f = plain(frame("```ts\nconst a = 1;\n```", 40));
-    expect(f).toContain("╭");
-    expect(f).toContain("╰");
+    expect(f).toContain("─");
     expect(f).toContain("ts");
-    expect(f).toContain("const a = 1;");
+    // A copied line is the code alone: no border character or indent before it.
+    expect(f.split("\n")).toContain("const a = 1;");
+    expect(f).not.toMatch(/[│╭╰]/);
     expect(f).not.toContain("```");
     expectFits(f, 40);
   });
 
   it("keeps code indentation", () => {
     const f = plain(frame("```\nif (x) {\n    y();\n}\n```", 40));
-    expect(f).toContain("│ if (x) {");
-    expect(f).toContain("│     y();");
+    expect(f.split("\n")).toContain("if (x) {");
+    expect(f.split("\n")).toContain("    y();");
   });
 
   it("renders a table as aligned columns with a header rule", () => {

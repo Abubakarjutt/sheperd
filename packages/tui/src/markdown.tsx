@@ -240,7 +240,7 @@ function fenceClosed(raw: string): boolean {
   return last.length >= open[1].length && [...last].every((c) => c === ch);
 }
 
-/** A fenced code block: dim round box, dim language label, highlighted lines cut to fit. */
+/** A fenced code block: dim rules above and below, dim language label, highlighted lines cut to fit. */
 const CodeBlock = memo(function CodeBlock({
   code,
   lang,
@@ -256,9 +256,10 @@ const CodeBlock = memo(function CodeBlock({
     () => highlight(leaf(code), plain ? undefined : lang || undefined),
     [code, lang, plain],
   );
-  // Box: 2 border columns + 2 padding columns. Below 6 columns there is no box.
+  // A rule above and below, nothing at the sides: a terminal selection of the lines copies the
+  // code alone (side borders were once copied into a user's .gitignore). Below 6 columns, no rules.
   const boxed = width >= 6;
-  const inner = boxed ? width - 4 : width;
+  const inner = width;
   const cut = useMemo(() => lines.map((l) => truncateSegments(l, inner)), [lines, inner]);
   const label = lang ? fit(leaf(lang), inner) : "";
   return (
@@ -266,7 +267,9 @@ const CodeBlock = memo(function CodeBlock({
       flexDirection="column"
       width={width}
       flexShrink={0}
-      {...(boxed ? { borderStyle: "round", borderDimColor: true, paddingX: 1 } : {})}
+      {...(boxed
+        ? { borderStyle: "single", borderDimColor: true, borderLeft: false, borderRight: false }
+        : {})}
     >
       {label ? <Text dimColor>{label}</Text> : null}
       {cut.map((segs, i) => (

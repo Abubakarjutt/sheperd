@@ -316,16 +316,15 @@ describe("/report (#47)", () => {
     for (let i = 0; i < 50 && !(v.lastFrame() ?? "").includes("/report shows it"); i++)
       await tick(20);
     await enter(v.stdin, "/report");
-    for (let i = 0; i < 50 && !(v.lastFrame() ?? "").includes("[y/n]"); i++) await tick(20);
+    for (let i = 0; i < 50 && !(v.lastFrame() ?? "").includes("Type y and Enter"); i++)
+      await tick(20);
     expect(read).toHaveBeenCalledWith("r9");
     const frame = v.lastFrame() ?? "";
     expect(frame).toContain("Title: [run failure] x in implementer");
-    expect(frame).toContain("File the report above as an issue on o/r with your gh login? [y/n]");
+    expect(frame).toContain("File the report above as an issue on o/r with your gh login?");
     expect(file).not.toHaveBeenCalled();
-    for (let i = 0; i < 20 && file.mock.calls.length === 0; i++) {
-      v.stdin.write("y");
-      await tick(40);
-    }
+    await enter(v.stdin, "y");
+    for (let i = 0; i < 20 && file.mock.calls.length === 0; i++) await tick(40);
     expect(file).toHaveBeenCalledWith("[run failure] x in implementer", "## What failed");
     for (let i = 0; i < 50 && !(v.lastFrame() ?? "").includes("filed: "); i++) await tick(20);
     expect(v.lastFrame()).toContain("filed: https://github.com/o/r/issues/7");
@@ -399,8 +398,9 @@ describe("proposal card", () => {
     await enter(v.stdin, "please rename foo");
     const f = v.lastFrame() ?? "";
     expect(f).toContain("rename foo to bar");
-    expect(f).toContain("Run the task above as a gated task? [y/n]");
-    v.stdin.write("y");
+    expect(f).toContain("Run the task above as a gated task?");
+    // A word that merely contains "n" never declines: "continue" is a yes.
+    await enter(v.stdin, "continue");
     await tick(80);
     expect(start).toHaveBeenCalledWith("rename foo to bar", {
       checkpoints: new Set(["contract", "tests"]),
@@ -420,7 +420,7 @@ describe("proposal card", () => {
       await tick(20);
     const lines = (v.lastFrame() ?? "").split("\n");
     expect(lines.filter((l) => l.includes("piece 79: do a thing"))).toHaveLength(1);
-    const q = lines.findIndex((l) => l.includes("Run the task above as a gated task? [y/n]"));
+    const q = lines.findIndex((l) => l.includes("Run the task above as a gated task?"));
     expect(lines[q - 1]).toMatch(/^╭─+╮$/);
     expect(lines[q + 1]).toMatch(/^╰─+╯$/);
     // The task is above the card, not inside it.
@@ -448,7 +448,7 @@ describe("proposal card", () => {
       i < 20 && (v.lastFrame() ?? "").includes("Run the task above as a gated task?");
       i++
     ) {
-      v.stdin.write("n");
+      await enter(v.stdin, "n");
       await tick(80);
     }
     expect(start).not.toHaveBeenCalled();
@@ -489,7 +489,10 @@ describe("during a run", () => {
     finish({ status: "verified", runId: "r", branch: "b", reportPath: "p" });
     await tick(100);
     await enter(v.stdin, "after");
-    expect(sent).toEqual(["after"]);
+    // The chat model is told how the run ended (#54), fenced as data, before the user's words.
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatch(/^<untrusted_run_result id="[0-9a-f-]+">\nRun r /);
+    expect(sent[0]).toMatch(/<\/untrusted_run_result id="[0-9a-f-]+">\n\nafter$/);
   });
 
   it("a clarify prompt shows its questions and takes one typed answer per question", async () => {

@@ -493,6 +493,26 @@ test("assertion libraries and type-only imports do not count as code under test"
   expect(referencesCodeUnderTest(`import { a } from "left-pad";`, "test/a.test.ts", g)).toBe(true);
 });
 
+test("a dynamic import with a bundler-hint comment counts as code under test (#54, seen live)", () => {
+  const g = DEFAULT_POLICY.testGlobs;
+  for (const src of [
+    `const mod = await import(\n  /* @vite-ignore */ "../../../lib/a2ui/extraction-submit.ts"\n).catch(() => ({}));`,
+    `const m = await import(/* webpackIgnore: true */ /* x */ "../../../src/new.js");`,
+    `const m = await import(\n  // a note\n  "../../../src/new.js");`,
+    `const m = require(/* hint */ "../../../src/new.js");`,
+  ]) {
+    expect(referencesCodeUnderTest(src, "tests/unit/a2ui/x.test.ts", g), src).toBe(true);
+  }
+  // A commented-out import is still no reference.
+  expect(
+    referencesCodeUnderTest(
+      `import type { T } from "../src/a.js";\n// see /* "../src/a.js" */`,
+      "test/a.test.ts",
+      g,
+    ),
+  ).toBe(false);
+});
+
 test("prompt forbids inventing dynamic-import locations", () => {
   const prompt = readFileSync(join(here, "../prompts/test-writer.md"), "utf8");
   expect(prompt).toMatch(/Never invent a (?:location|path)/);

@@ -1,5 +1,4 @@
-import { Box, useInput } from "ink";
-import { useRef } from "react";
+import { Box } from "ink";
 import { fit } from "./fit.js";
 import { Safe } from "./safe.js";
 import { theme } from "./theme.js";
@@ -11,35 +10,24 @@ import { useColumns } from "./use-columns.js";
  * length, so the live region always fits the terminal.
  */
 export function ProposalCard({
-  onAnswer,
   planTasks,
 }: {
-  onAnswer: (run: boolean) => void;
-  /** Set for a `propose_plan`: its task count (design decision #52). */
-  planTasks?: number;
+  /** Set for a `propose_plan` (#52). */ planTasks?: number;
 }) {
   const question =
     planTasks === undefined
-      ? "Run the task above as a gated task? [y/n]"
-      : `Approve the plan above: ${planTasks} gated task${planTasks === 1 ? "" : "s"}, run without pausing, then a whole-branch review? [y/n]`;
-  return <ConfirmCard question={question} onAnswer={onAnswer} />;
+      ? "Run the task above as a gated task? Type y (or go ahead) and Enter; n to skip."
+      : `Approve the plan above: ${planTasks} gated task${planTasks === 1 ? "" : "s"}, run without pausing, then a whole-branch review? Type y and Enter to approve, n to skip.`;
+  return <ConfirmCard question={question} />;
 }
 
-/** One bordered question about what is printed above it; `y` or `n`, answered once. */
-export function ConfirmCard({
-  question,
-  onAnswer,
-}: {
-  question: string;
-  onAnswer: (yes: boolean) => void;
-}) {
+/**
+ * One bordered question about what is printed above it. It is answered by a whole line typed
+ * into the input box (`confirmWord`), never by a single keypress: a stray "n" in a typed word
+ * once declined a run.
+ */
+export function ConfirmCard({ question }: { question: string }) {
   const cols = useColumns();
-  const done = useRef(false);
-  useInput((input) => {
-    if (done.current || (input !== "y" && input !== "n")) return;
-    done.current = true;
-    onAnswer(input === "y");
-  });
   return (
     <Box flexDirection="column" borderStyle="round" borderColor={theme.busy}>
       <Safe wrap="truncate" color={theme.busy}>

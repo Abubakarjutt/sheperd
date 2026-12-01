@@ -59,7 +59,13 @@ const ASSERTION_HEADER: Record<TsPack["testRunner"], RegExp> = {
 };
 // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping ANSI escapes
 const ANSI = /\u001b\[[0-9;]*m/g;
-const IMPORT_SPEC = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)["']([^"']+)["']/g;
+/**
+ * An import's specifier. Comments may sit before it inside `import(` or `require(` (bundler hints
+ * such as `/* @vite-ignore *\/`, which the dynamic import of a not-yet-existing module often
+ * carries): a live run's correct test was once rejected as referencing no code because of one.
+ */
+const IMPORT_SPEC =
+  /(?:\bfrom\s*|\bimport\s*\(\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)\s*)*|\bimport\s+|\brequire\s*\(\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)\s*)*)["']([^"']+)["']/g;
 const TYPE_IMPORT = /\bimport\s+type\b[^;"']*?from\s*["'][^"']+["']/g;
 const BUILTINS = new Set(builtinModules.map((m) => m.replace(/^node:/, "")));
 /** Test runners and assertion libraries never count as code under test. */

@@ -1,6 +1,7 @@
 import {
   type CheckpointDecision,
   type CheckpointKind,
+  logEvent,
   type Plan,
   RewireError,
   type RunEvent,
@@ -13,6 +14,7 @@ import {
   type RoleRouting,
   type RunOutcome,
   type RunPipelineInput,
+  restartWithAnswer,
   runPipeline,
   runPlan,
 } from "@rewire/pipeline";
@@ -81,6 +83,15 @@ export type Publisher = {
   outcome(o: RunOutcome, emit: (e: RunEvent) => void): Promise<RunOutcome>;
   progress(planId: string, branch: string, emit: (e: RunEvent) => void): Promise<void>;
 };
+
+/** Escalations a `/continue` answer resumes (the user's answer is what the run lacked). */
+const RESUMABLE = new Set([
+  "clarification_required",
+  "no_progress",
+  "budget",
+  "dispute",
+  "stopped_by_user",
+]);
 
 /** A plan's id (design decision #52): `/continue` on one resumes the plan, not a single run. */
 export const isPlanId = (id: string): boolean => id.startsWith("plan-");
@@ -259,9 +270,18 @@ export class RunController {
 
     const done = (async (): Promise<RunOutcome> => {
       try {
-        const outcome = await Promise.resolve().then(() =>
-          opts.plan || resumePlan ? asPlan() : pipeline(input),
-        );
+        const outcome = await Promise.resolve().then(async () => {
+          if (opts.plan || resumePlan) return asPlan();
+          // A run that stopped before its tests were frozen runs again with the answer (#54).
+          const restart = opts.resume
+            ? await restartWithAnswer(this.opts.repo, opts.resume.runId, opts.resume.answer)
+            : undefined;
+          if (restart) {
+            const { resume: _resume, ...fresh } = input;
+            return pipeline({ ...fresh, task: restart.task });
+          }
+          return pipeline(input);
+        });
         if (outcome.status !== "verified" || !this.opts.publish || ac.signal.aborted) {
           return outcome;
         }
@@ -280,6 +300,17 @@ export class RunController {
       pending: () => slot?.prompt,
       answer: (p, value) => {
         if (slot === undefined || slot.prompt !== p) return false;
+        // The user's decision at a pause (#55): which prompt, and what they chose (never text).
+        logEvent("run_prompt_answer", {
+          runId,
+          prompt: p.kind === "checkpoint" ? p.checkpoint.kind : "clarify",
+          answer:
+            p.kind === "clarify"
+              ? value === null
+                ? "skipped"
+                : "answered"
+              : ((value as CheckpointDecision | null)?.action ?? "none"),
+        });
         const fits =
           p.kind === "clarify"
             ? value === null || (Array.isArray(value) && value.every((a) => typeof a === "string"))
@@ -332,11 +363,27 @@ export function outcomeMessage(o: RunOutcome): string {
   const id = o.runId ? ` ${o.runId}` : "";
   const report = o.reportPath ? `Report: ${o.reportPath}` : "Report: none (no report was written)";
   if (o.status === "verified") {
-    return [`Run${id} verified.`, `Branch: ${o.branch}`, ...publishLines(o), report].join("\n");
+    return [
+      `Run${id} verified.`,
+      `The task is done: committed to ${o.branch} (your checkout is unchanged; merge it when you have read the report).`,
+      `Branch: ${o.branch}`,
+      ...publishLines(o),
+      report,
+    ].join("\n");
   }
   const esc = o.escalation;
-  const lines = [`Run${id} escalated (${esc?.reason ?? "unknown"}).`];
+  const lines = [
+    `Run${id} escalated (${esc?.reason ?? "unknown"}).`,
+    `The task is NOT done: the run stopped${esc?.reason === "interrupted" ? " because you interrupted it" : " before a verified result"}, and nothing reached your branch.`,
+  ];
   if (esc?.question) lines.push(`Question: ${esc.question}`);
+  // The run keeps its work and its question (#45): an answer resumes it; re-running the same task
+  // starts over and meets the same question (#54, seen live).
+  if (esc?.question && o.runId && RESUMABLE.has(esc.reason)) {
+    lines.push(
+      "Answer it with /continue <your answer>; running the same task again would ask the same question.",
+    );
+  }
   // With no report, the error text (already redacted and capped) exists only here.
   const detail = esc?.details?.[0];
   if (!o.reportPath && detail) lines.push(`Error: ${detail}`);

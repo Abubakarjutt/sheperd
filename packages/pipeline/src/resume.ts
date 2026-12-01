@@ -104,3 +104,48 @@ export function resumeFeedback(r: Resumable, answer: string): string {
   const asked = r.question.trim() === "" ? "" : `It asked: ${r.question.trim()}\n`;
   return `This run continues run ${r.runId}, which escalated (${r.reason}) with these frozen tests and contract.\n${asked}The user answered, and this is a requirement:\n${answer.trim()}`;
 }
+
+/**
+ * A run that escalated before its tests were frozen (the spec stage asked a question) has nothing
+ * to resume: `/continue` on it runs the task again with the user's answer as a requirement, so
+ * the new spec stage has what the old one lacked (#54: seen live, re-proposing the same task
+ * only met the same question). Returns that task, or undefined when the run is not such a run
+ * (it can be resumed, or it did not escalate, or it is not a run of this repo).
+ */
+export async function restartWithAnswer(
+  repo: string,
+  runId: string,
+  answer: string,
+): Promise<{ task: string; question: string } | undefined> {
+  if (!RUN_ID.test(runId)) return undefined;
+  const dir = join(repo, ".rewire", "runs", runId);
+  let text: string;
+  try {
+    text = await readFile(join(dir, "events.jsonl"), "utf8");
+  } catch {
+    return undefined;
+  }
+  try {
+    await readFile(join(dir, "manifest.json"), "utf8");
+    return undefined; // frozen tests exist: a real resume
+  } catch {}
+  let task: string | undefined;
+  let question = "";
+  let ended: string | undefined;
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") continue;
+    const e = RunEvent.safeParse(JSON.parse(line));
+    if (!e.success) continue;
+    if (e.data.type === "run_start") task = e.data.task;
+    if (e.data.type === "escalation") question = e.data.question;
+    if (e.data.type === "run_end") ended = e.data.status;
+  }
+  if (task === undefined || ended !== "escalated") return undefined;
+  const asked = question
+    ? `It stopped with this question:\n${question}\n`
+    : "It stopped with a question.\n";
+  return {
+    question,
+    task: `${task}\n\nThis task ran before (run ${runId}). ${asked}The user answered, and this is a requirement:\n${answer.trim()}`,
+  };
+}

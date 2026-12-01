@@ -144,9 +144,9 @@ A sample session (colours left out):
   (Enter; the agent proposes the task)
 ╭──────────────────────────────────────────╮
 │ add a --json flag to the export command  │
-│ Run this as a gated task? [y/n]          │
+│ Run this as a gated task? Type y + Enter │
 ╰──────────────────────────────────────────╯
-  (press y)
+  (type y, yes or go ahead, then Enter)
 ╭──────────────────────────────────────────────────────────────╮
 │ ✓ Spec       contract ready                                  │
 │ ○ Tests                                                      │
@@ -913,7 +913,11 @@ A run proposed in the chat (`propose_run`) goes through the run's own preflight 
 asked: no uncommitted changes, the sandbox binary, every role's model, a TypeScript project. A run
 that could not start is not proposed; the chat tells you why instead, naming the files that block
 it (a run starts from your last commit, so it would not see uncommitted ones). The task is printed
-once above a one-line `Run the task above as a gated task? [y/n]`.
+once above a one-line `Run the task above as a gated task?`. You answer by typing a line and
+pressing Enter: `y`, `yes`, `go ahead`, `run it`, `continue` and the like run it; `n`, `no`,
+`cancel`, `skip` decline it; anything else sets the proposal aside (said so) and goes to the chat
+as a message. A single keypress never answers, so a word you type cannot decline the run by
+containing an "n" (it once did). Filing a failure report (`/report`) is answered the same way.
 
 ### Staying on its feet
 
@@ -940,8 +944,10 @@ on a new branch that starts at the old run's frozen-tests commit. It re-checks e
 against the old manifest, skips the spec, the test writer and both approvals (you already gave
 them for this contract and these tests), and gives the implementer your answer in every round.
 The gates, the review, a fresh fix-round budget and every check before the commit are those of
-any run. A run that escalated before its tests were frozen, or that was verified, cannot be
-resumed (`run_not_resumable`).
+any run. A run that escalated before its tests were frozen (the spec stage asked a question) has
+nothing to resume: `/continue` (or `--resume`) runs its task again with the question and your
+answer added as a requirement, so the new spec stage has what the old one lacked. A verified run
+cannot be resumed (`run_not_resumable`).
 
 ### Plans: many runs, approved once
 
@@ -1008,6 +1014,7 @@ rewire plan <file> [--repo <path>] [--models <file>] [--headless] [--no-web] [--
 rewire plan --resume <plan-id> --answer <text> [--repo <path>] [--models <file>] [--headless]
 rewire index [--repo <path>] [--rebuild]   # build or refresh the code index (see "Code navigation")
 rewire report <run-id> [--repo <path>]     # show a failed run's report; file it as an issue on your yes
+rewire logs [--days n] [--path]            # summarise the diagnostics log (see "Diagnostics log")
 rewire publish [status|push|pr|off|<id>]   # push verified runs, open and auto-merge PRs (see "Publishing verified runs")
 rewire skills [list|search|on|off|install] # find, install and turn on skills per project (see "Skills")
 rewire memory [show|trust|remember|forget] # the AGENTS.md notes (see "Memory: AGENTS.md")
@@ -1081,6 +1088,46 @@ rewire report <run-id>   # prints the exact issue; files it with your gh login a
 
 In the TUI, `/report` does the same for the last failed run. Filing needs the GitHub CLI (`gh`)
 logged in; without a terminal, `rewire report` only prints.
+
+### Diagnostics log
+
+rewire logs what it does, so its behaviour can be studied and improved: one JSON line per event in
+`$XDG_STATE_HOME/rewire/logs/<YYYY-MM-DD>.jsonl` (default `~/.local/state`, UTC dates), outside
+every repository, kept 30 days, at most 200 MB a day. `rewire logs [--days n]` summarises it;
+`rewire logs --path` prints where it is; `REWIRE_LOG=off` turns it off.
+
+It records:
+
+- **Every process:** its command, flags (names only), version and platform; how it ended (exit
+  code, a signal such as a closed terminal, or a crash with its stack).
+- **Every model call:** provider and model, time, time to first output (the prompt-reading time),
+  input and output tokens, stop reason, error code; tagged with the run, stage, plan or chat session
+  it belongs to.
+- **Runs and plans:** every run event, each run's duration and outcome, and runs whose process
+  ended without ending them.
+- **Tools and the sandbox:** each tool call's time and result size, each sandboxed command's time
+  and exit code.
+- **The chat and the TUI:** each turn's time and how it ended, compactions, web requests, which
+  slash commands are used, how proposals and checkpoints are answered.
+- **Ollama keep-alive** requests and **publishing**.
+
+It never records prompts, replies, file contents or tool output; the few short texts it keeps (an
+error message, a tool's one-line summary) are capped and pass through the same secret redaction as
+everything else.
+
+### Your data stays out of git
+
+`.rewire/` holds chat transcripts, run logs and worktrees. The first time rewire uses a repository
+it writes `.rewire/.gitignore` (`*`), so `git add -A` can never commit them; an existing file is
+left alone. If files under `.rewire/` were committed before (one user's transcripts reached a public
+repository that way), rewire warns at start: untrack them with `git rm -r --cached .rewire`.
+
+### Runs that stopped without finishing
+
+A run records its process when it starts. When rewire next starts in the repository it finds runs
+whose process ended without ending them (a forced quit, a closed terminal, a crash), marks each
+with a `run_abandoned` event, and says so once, with the commands that remove the worktree and
+branch left behind.
 
 ### Exit codes
 
@@ -1237,6 +1284,13 @@ With one model family, the reviewers and the implementer share training blind sp
 review is weaker than a cross-family one. Rewire still runs, and marks the evidence report
 `independence: same-family` so you can discount it. Ollama models must support tool calling;
 rewire checks this.
+
+rewire keeps the model loaded between its calls. Ollama unloads a model after 5 idle minutes, and
+its OpenAI-compatible endpoint cannot ask for longer, so after each reply rewire sends an empty
+native request that only sets how long the model stays loaded (`REWIRE_OLLAMA_KEEP_ALIVE`, default
+`20m`; `off` leaves Ollama's default). Without it, a pause inside a run (a slow tool, a gate, you
+reading a checkpoint) unloaded the model, and the next call re-read the whole prompt from scratch:
+seen live, six minutes for a 37k-token prompt on a 27B local model.
 
 Each Ollama reply may take up to 900 seconds, the reply timeout. A larger local model on modest
 hardware can need more. Set it in either of two places (whole seconds, 1 to 86400):
@@ -1461,6 +1515,9 @@ as independent; set `family` when you know it does.
 | `OLLAMA_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`                    | Web search backends, first set wins in this order (see "Web access"). `web_fetch` needs no key.                    |
 | `OLLAMA_HOST`                                                          | Where Ollama is found (default `http://127.0.0.1:11434`).                                                          |
 | `REWIRE_OLLAMA_TIMEOUT_S`                                              | Ollama reply timeout, whole seconds 1 to 86400 (default 900). Wins over `[providers.ollama] timeout_s`.            |
+| `REWIRE_OLLAMA_KEEP_ALIVE`                                             | How long Ollama keeps a model loaded after each reply (default `20m`; `off` leaves Ollama's 5 minutes).            |
+| `REWIRE_LOG`                                                           | `off` turns the diagnostics log off (see "Diagnostics log").                                                       |
+| `XDG_STATE_HOME`                                                       | Where the diagnostics log lives: `rewire/logs/` under it (default `~/.local/state`).                               |
 | `REWIRE_SANDBOX_BIN`                                                   | Use this sandbox binary (a missing file is an error, never a fall-through).                                        |
 | `XDG_CONFIG_HOME`                                                      | Where the default `rewire/models.toml` is looked up (default `~/.config`).                                         |
 

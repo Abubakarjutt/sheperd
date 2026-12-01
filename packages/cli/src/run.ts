@@ -4,18 +4,28 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { Readable, Writable } from "node:stream";
-import { type Plan, parsePlan, RewireError, type RunEvent } from "@rewire/core";
+import {
+  type Plan,
+  parsePlan,
+  RewireError,
+  type RunEvent,
+  trackedRewireFiles,
+  trackedRewireWarning,
+} from "@rewire/core";
 import { loadMemory, memoryPaths, renderNotes } from "@rewire/memory";
 import {
+  abandonedLines,
   defaultCompactionConfig,
   defaultWebConfig,
   loadModelsFile,
   loadResumable,
   type ModelsFile,
+  markAbandonedRuns,
   ROLES,
   type RoleRouting,
   type RunOutcome,
   resolveRouting,
+  restartWithAnswer,
   runPipeline,
   runPlan,
   type WebAccess,
@@ -24,6 +34,7 @@ import { loadPolicy, mergeTightenOnly, type Policy } from "@rewire/policy";
 import {
   createProvider,
   FauxProvider,
+  instrumentProvider,
   type ModelRef,
   type OllamaTimeout,
   type Provider,
@@ -207,7 +218,7 @@ export function providerFactory(
         p = new FauxProvider(faux.scripts[ref.model] ?? []);
         fauxByModel.set(ref.model, p);
       }
-      return p;
+      return instrumentProvider(p, ref);
     }
     if (faux !== undefined) {
       throw new RewireError(
@@ -215,7 +226,8 @@ export function providerFactory(
         `faux mode never uses a real provider (asked for ${ref.provider})`,
       );
     }
-    return createProvider(ref, env, settings);
+    // Every model call is logged (#55): duration, tokens, stop reason, error code.
+    return instrumentProvider(createProvider(ref, env, settings), ref);
   };
 }
 
@@ -299,7 +311,7 @@ async function askInteractive(
 async function resumeOption(
   o: RunOptions,
   repo: string,
-): Promise<{ task: string; resume: { runId: string; answer: string } } | undefined> {
+): Promise<{ task: string; resume?: { runId: string; answer: string } } | undefined> {
   if (o.resume === undefined) {
     if (o.answer !== undefined) throw new RewireError("usage", "--answer needs --resume <run-id>");
     return undefined;
@@ -316,7 +328,11 @@ async function resumeOption(
   }
   // A plan (#52) is checked when it resumes: runPlan refuses one that is not stopped.
   if (o.resume.startsWith("plan-")) return { task: "", resume: { runId: o.resume, answer } };
-  const old = await loadResumable(await realpath(repo), o.resume);
+  const real = await realpath(repo);
+  // Stopped before its tests were frozen (a spec-stage question): run the task again, answered.
+  const restart = await restartWithAnswer(real, o.resume, answer);
+  if (restart) return { task: restart.task };
+  const old = await loadResumable(real, o.resume);
   return { task: old.task, resume: { runId: old.runId, answer } };
 }
 
@@ -360,10 +376,13 @@ export async function runCommand(
 ): Promise<number> {
   const repo = resolve(io.cwd, o.repo ?? ".");
   const resume = await resumeOption(o, repo);
-  const planResume = resume?.resume.runId.startsWith("plan-") ? resume.resume : undefined;
+  const planResume = resume?.resume?.runId.startsWith("plan-") ? resume.resume : undefined;
   const plan = o.planFile !== undefined ? await readPlanFile(o, io.cwd) : undefined;
   const task = resume ? resume.task : plan ? "" : await readTask(o, io.cwd);
   const policy = await runPolicy(repo, o.noWeb === true);
+  const tracked = trackedRewireWarning(await trackedRewireFiles(repo));
+  if (tracked) io.stderr.write(`${tracked}\n`);
+  for (const l of abandonedLines(await markAbandonedRuns(repo))) io.stderr.write(`note: ${l}\n`);
 
   const fauxPath = io.env.REWIRE_FAUX_SCRIPT;
   const faux = fauxPath ? loadFauxScript(fauxPath) : undefined;
@@ -428,7 +447,7 @@ export async function runCommand(
           ...shared,
           task,
           ask: o.headless ? async () => null : (qs) => askInteractive(qs, io, signal, onInterrupt),
-          ...(resume ? { resume: resume.resume } : {}),
+          ...(resume?.resume ? { resume: resume.resume } : {}),
         });
 
   if (publish && outcome.status === "verified" && !signal.aborted) {

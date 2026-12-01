@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BUNDLE_SANDBOX_SHA256, BUNDLE_VERSION, RewireError } from "@rewire/core";
+import { BUNDLE_SANDBOX_SHA256, BUNDLE_VERSION, logEvent, RewireError } from "@rewire/core";
 import type { CapabilityProfile } from "./profiles.js";
 
 export type CheckResult = { allowed: true } | { allowed: false; canonical: string; rule: string };
@@ -315,9 +315,10 @@ function run(
   limits: { watchdogMs: number; maxOutputBytes: number; killGraceMs: number },
   args: string[],
   stdin?: string | Buffer,
+  env?: NodeJS.ProcessEnv,
 ): Promise<Raw> {
   return new Promise((res, rej) => {
-    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"], ...(env ? { env } : {}) });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     const size = { out: 0, err: 0 };
@@ -448,6 +449,12 @@ export type ClientOptions = {
   killGraceMs?: number;
   /** Per-stream output cap (default 16 MiB). */
   maxOutputBytes?: number;
+  /**
+   * Give exec'd commands `TMPDIR` = the profile's scratch dir (#54). For the chat: macOS tools
+   * that cache in a temp dir (git's xcrun shim) otherwise print errors on every command. Off by
+   * default, so the gates' scratch dirs stay exactly what the gates put there.
+   */
+  tmpdirInScratch?: boolean;
 };
 
 function inside(dir: string, root: string): boolean {
@@ -459,6 +466,7 @@ export class SandboxClient {
   private readonly profile: CapabilityProfile;
   private readonly watchdogMs: number;
   private readonly execGraceMs: number;
+  private readonly tmpdirInScratch: boolean;
   private readonly maxOutputBytes: number;
   private readonly killGraceMs: number;
   private readonly dir: string;
@@ -470,6 +478,7 @@ export class SandboxClient {
     this.execGraceMs = opts.execGraceMs ?? EXEC_GRACE_MS;
     this.killGraceMs = opts.killGraceMs ?? KILL_GRACE_MS;
     this.maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT;
+    this.tmpdirInScratch = opts.tmpdirInScratch === true;
     this.bin = binPath ?? findSandboxBinary();
     this.dir = mkdtempSync(join(tmpdir(), "rewire-profile-"));
     registerProfileDir(this.dir);
@@ -604,7 +613,24 @@ export class SandboxClient {
     const args = ["exec", "--profile", this.profilePath, "--timeout-ms", String(opts.timeoutMs)];
     if (cwd !== undefined) args.push("--cwd", cwd);
     args.push("--", ...argv);
-    const r = await run(this.bin, this.limits(opts.timeoutMs + this.execGraceMs), args);
+    // With `tmpdirInScratch`, TMPDIR points into the profile's own scratch (the binary passes
+    // TMPDIR only when it is inside an extraWrite dir).
+    const scratch = this.tmpdirInScratch ? this.profile.extraWrite[0] : undefined;
+    const env = scratch === undefined ? undefined : { ...process.env, TMPDIR: scratch };
+    const started = Date.now();
+    const r = await run(
+      this.bin,
+      this.limits(opts.timeoutMs + this.execGraceMs),
+      args,
+      undefined,
+      env,
+    );
+    logEvent("sandbox_exec", {
+      command: basename(argv[0] ?? ""),
+      ms: Date.now() - started,
+      code: r.code,
+      ...(r.code === EXIT_TIMEOUT ? { timedOut: true } : {}),
+    });
     if (r.code === null) throw unavailable("exec", r);
     if (r.code === EXIT_NOT_FOUND && r.stderr.trim().startsWith("command not found: ")) {
       throw new RewireError("binary_missing", r.stderr.trim());

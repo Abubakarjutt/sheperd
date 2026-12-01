@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { RewireError } from "@rewire/core";
+import { BUNDLE_VERSION, logEvent, RewireError, startLogging } from "@rewire/core";
 import { CALIBRATE_USAGE, calibrateCommand } from "./calibrate.js";
 import { runDoctor } from "./doctor.js";
 import { INDEX_USAGE, indexCommand } from "./index-command.js";
 import { isInteractive, tuiRequiresTty } from "./interactive.js";
+import { LOGS_USAGE, logsCommand } from "./logs-command.js";
 import { MEMORY_USAGE, memoryCommand } from "./memory-command.js";
 import { effectivePlatform, isSupported, PLATFORM_MESSAGE } from "./platform.js";
 import { PUBLISH_USAGE, parsePublishArgs, publishCommand, publishStorePath } from "./publish.js";
@@ -30,6 +31,7 @@ const USAGE = `usage:
   rewire publish [status|push|pr|off|<run-id>] [--remote <name>] [--base <branch>] [--draft] [--auto-merge] [--repo <path>]
   rewire skills [list|search <words>|on <name>|off <name>|install <source>] [--repo <path>]
   rewire memory [show|trust|remember [--global] <note>|forget <id>] [--repo <path>]
+  rewire logs [--days <n>] [--path]   (a summary of rewire's diagnostics log)
   rewire calibrate <provider:model> [--max <tokens>] [--yes] [--models <file>] [--fresh]
 `;
 
@@ -57,6 +59,7 @@ async function main(argv: string[]): Promise<number> {
   if (command === "skills") return await skills(rest);
   if (command === "memory") return await memory(rest);
   if (command === "publish") return await publish(rest);
+  if (command === "logs") return await logs(rest);
   if (command !== "run" && command !== "plan" && command !== "doctor") {
     process.stderr.write(`unknown command: ${JSON.stringify(command.slice(0, 40))}\n${USAGE}`);
     return 1;
@@ -307,6 +310,36 @@ async function memory(args: string[]): Promise<number> {
   }
 }
 
+/** `rewire logs` (#55): a summary of the diagnostics log. */
+async function logs(args: string[]): Promise<number> {
+  try {
+    const { values, positionals } = parseArgs({
+      args,
+      allowPositionals: true,
+      options: {
+        days: { type: "string" },
+        path: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+    if (values.help === true) {
+      process.stdout.write(LOGS_USAGE);
+      return 0;
+    }
+    if (positionals.length > 0) {
+      process.stderr.write(LOGS_USAGE);
+      return 1;
+    }
+    return await logsCommand(
+      { days: values.days, path: values.path === true },
+      { stdout: process.stdout, env: process.env },
+    );
+  } catch (e) {
+    process.stderr.write(`${formatError(e)}\n${LOGS_USAGE}`);
+    return 1;
+  }
+}
+
 /** `rewire publish …` (#53): auto-publish verified runs, or publish one now. */
 async function publish(args: string[]): Promise<number> {
   if (args.includes("--help") || args.includes("-h")) {
@@ -416,12 +449,60 @@ async function chat(args: string[]): Promise<number> {
   }
 }
 
+/**
+ * The diagnostics log (#55): this process's start, its end (exit code, how long it ran), a signal
+ * that ended it, and any crash, so a run that stopped without a trace can be explained. Flags are
+ * logged by name only; a task's text never is.
+ */
+function startProcessLog(argv: string[]): void {
+  const started = Date.now();
+  // The test suite's CLI processes never write to the user's own log.
+  if (process.env.VITEST !== undefined && process.env.REWIRE_LOG !== "on") return;
+  if (
+    !startLogging({
+      base: {
+        version: BUNDLE_VERSION ?? "source",
+        command: argv[0] ?? "(tui)",
+      },
+    })
+  ) {
+    return;
+  }
+  logEvent("process_start", {
+    flags: argv.filter((a) => a.startsWith("--")).map((a) => a.split("=")[0]),
+    platform: process.platform,
+    arch: process.arch,
+    node: process.version,
+    cwd: process.cwd(),
+    tty: process.stdout.isTTY === true,
+  });
+  process.on("exit", (code) => logEvent("process_exit", { code, uptimeMs: Date.now() - started }));
+  // A monitor never changes Node's own crash handling: the process still prints and exits.
+  process.on("uncaughtExceptionMonitor", (err, origin) =>
+    logEvent("process_crash", {
+      origin,
+      error: err,
+      stack: err instanceof Error ? (err.stack ?? "").split("\n").slice(0, 12).join("\n") : "",
+    }),
+  );
+  // A closed terminal (SIGHUP) or a kill (SIGTERM) ends the process with no exit event: record
+  // it, then let the signal do what it would have done.
+  for (const sig of ["SIGHUP", "SIGTERM"] as const) {
+    process.once(sig, () => {
+      logEvent("process_signal", { signal: sig, uptimeMs: Date.now() - started });
+      process.kill(process.pid, sig);
+    });
+  }
+}
+
+startProcessLog(process.argv.slice(2));
 main(process.argv.slice(2)).then(
   async (code) => {
     await drain();
     process.exit(code);
   },
   async (e) => {
+    logEvent("process_error", { error: e });
     process.stderr.write(`${formatError(e)}\n`);
     await drain();
     process.exit(1);

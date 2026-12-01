@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import {
   assetRoot,
   fenceUntrusted,
+  logEvent,
   type Plan,
   parsePlan,
   RewireError,
@@ -13,6 +14,8 @@ import {
   redact,
   renderPlan,
   sanitizeTerminal,
+  timed,
+  withLogContext,
 } from "@rewire/core";
 import { type AgentTool, type RunAgentResult, runAgent, type ToolResult } from "@rewire/loop";
 import { type CompactionConfig, compactionLimitOverride, type RoleRouting } from "@rewire/pipeline";
@@ -843,7 +846,21 @@ export class ChatSession {
   }
 
   send(text: string, signal?: AbortSignal): Promise<ChatTurn> {
-    const run = this.queue.then(() => this.turn(text, signal));
+    // Each turn is logged (#55) with its session, length and how it ended; never its text.
+    const run = this.queue.then(() =>
+      withLogContext({ session: this.sid ?? "new" }, () =>
+        timed(
+          "chat_turn",
+          { model: this.opts.model.model, userChars: text.length },
+          () => this.turn(text, signal),
+          (t) => ({
+            replyChars: t.text.length,
+            ...(t.endedBy ? { endedBy: t.endedBy } : {}),
+            ...(t.proposal ? { proposal: t.proposal.plan ? "plan" : "run" } : {}),
+          }),
+        ),
+      ),
+    );
     this.queue = run.catch(() => {});
     return run;
   }
@@ -869,6 +886,11 @@ export class ChatSession {
   }
 
   private emit(e: ChatEvent): void {
+    // The diagnostics log (#55) keeps what explains a session's behaviour: compactions, web
+    // requests, skills and truncation warnings; never streamed text or tool output.
+    if (e.type !== "assistant_delta" && e.type !== "assistant_text" && e.type !== "tool_result") {
+      logEvent("chat_event", e as unknown as Record<string, unknown>);
+    }
     try {
       this.opts.emit(e);
     } catch {
@@ -1631,7 +1653,12 @@ export class ChatSession {
     const root = await realpath(resolve(this.opts.repo));
     const scratch = await realpath(await mkdtemp(join(tmpdir(), "rewire-chat-")));
     try {
-      const client = new SandboxClient(profileFor("chat", root, this.opts.policy, scratch));
+      // TMPDIR in the session's scratch (#54): git's xcrun shim needs a writable cache dir.
+      const client = new SandboxClient(
+        profileFor("chat", root, this.opts.policy, scratch),
+        undefined,
+        { tmpdirInScratch: true },
+      );
       this.sandbox = { client, scratch };
       return client;
     } catch (e) {

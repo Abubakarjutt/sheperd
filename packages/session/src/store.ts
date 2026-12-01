@@ -12,7 +12,7 @@ import {
   unlink,
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { FENCE_ID, newRunId, RewireError, redact } from "@rewire/core";
+import { FENCE_ID, newRunId, RewireError, redact, writeRewireIgnore } from "@rewire/core";
 import type { ChatMessage } from "@rewire/providers";
 import { z } from "zod";
 import { cutMessage, retainable, type Truncation } from "./compactor.js";
@@ -480,6 +480,7 @@ export class SessionStore {
     const rewire = join(root, ".rewire");
     const sessions = join(rewire, "sessions");
     if (!(await realDir(rewire, create))) return undefined;
+    await writeRewireIgnore(rewire);
     if (!(await realDir(sessions, create, 0o700))) return undefined;
     if ((await realpath(sessions)) !== sessions) {
       throw unsafe(`${sessions} resolves outside the repo`);

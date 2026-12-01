@@ -11,19 +11,24 @@ import {
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import {
+  addLogContext,
   CheckpointDecision,
   type CheckpointKind,
   type Contract,
+  ensureRewireDir,
   type Finding,
   type FrozenTestManifest,
   type GateResult,
+  logEvent,
   MAX_REVISIONS,
   newRunId,
   RewireError,
   RunEvent,
   redact,
   stripControls,
+  timed,
   type Verdict,
+  withLogContext,
 } from "@rewire/core";
 import {
   auditGate,
@@ -71,6 +76,7 @@ import {
 import type { SkillSet } from "@rewire/skills";
 import { type CodeAccess, type WebAccess, worktreeCodeIndex } from "@rewire/tools";
 import { z } from "zod";
+import { writeRunProcess } from "./abandoned.js";
 import { commitDiff } from "./commit-diff.js";
 import { stageContext } from "./context-budget.js";
 import {
@@ -307,6 +313,7 @@ class EventLog {
     }
     if (this.started) this.append(`${line}\n`);
     else this.buffered.push(`${line}\n`);
+    logEvent("run_event", clean as unknown as Record<string, unknown>);
     try {
       const r: unknown = this.observer(clean);
       Promise.resolve(r).catch(() => this.observerFailed());
@@ -399,9 +406,27 @@ const errClip = (e: unknown): string =>
  * bugs (non-RewireError errors outside the review step) propagate. The worktree is kept on every
  * escalation and removed after a verified run (the branch stays).
  */
-export async function runPipeline(input: RunPipelineInput): Promise<RunOutcome> {
+/** One gated run; everything it logs (#55) carries its run id. */
+export function runPipeline(input: RunPipelineInput): Promise<RunOutcome> {
+  return withLogContext({}, () =>
+    timed(
+      "run",
+      { repo: input.repo, resumed: input.resume !== undefined },
+      () => runPipelineImpl(input),
+      (o) => ({
+        runId: o.runId,
+        status: o.status,
+        ...(o.escalation ? { reason: o.escalation.reason } : {}),
+      }),
+    ),
+  );
+}
+
+async function runPipelineImpl(input: RunPipelineInput): Promise<RunOutcome> {
   const runId = newRunId();
+  addLogContext({ runId });
   const repo = await realpath(input.repo);
+  await ensureRewireDir(repo);
   const runDir = join(repo, ".rewire", "runs", runId);
   const reportPath = join(runDir, "report.md");
   const log = new EventLog(join(runDir, "events.jsonl"), input.emit);
@@ -930,6 +955,7 @@ async function execute(ctx: Ctx): Promise<void> {
   // missing (a test clientFactory supplies its own clients).
   if (!input.seams?.clientFactory) findSandboxBinary();
   await mkdir(ctx.runDir, { recursive: true });
+  await writeRunProcess(ctx.runDir);
   log.start();
   await checkModelsAndPack(repo, routing, input.ollamaTimeout);
   checkAbort(ctx);

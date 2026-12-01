@@ -1263,7 +1263,11 @@ describe.skipIf(!sandboxAvailable())("ChatSession code navigation", () => {
     const { session } = await setup(p, { repo });
     await session.send("outline it");
     await sharedCodeIndex(repo, DEFAULT_POLICY).close();
-    // non-vacuous: the index store is in the repo, untracked and not ignored
+    // rewire now ignores its own folder (#54): with that file it is clean in any case.
+    expect(existsSync(join(repo, ".rewire", ".gitignore"))).toBe(true);
+    expect(git(repo, "status", "--porcelain")).not.toContain(".rewire/");
+    // non-vacuous: without it, the index store is in the repo, untracked and not ignored
+    rmSync(join(repo, ".rewire", ".gitignore"));
     expect(existsSync(join(repo, ".rewire", "index"))).toBe(true);
     expect(git(repo, "status", "--porcelain")).toContain(".rewire/");
     await expect(assertCleanRepo(repo)).resolves.toMatchObject({ branch: "main" });

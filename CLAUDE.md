@@ -53,6 +53,7 @@ Package dependency direction, from bottom to top: `core`, then `web`, `policy` a
 - **`core`**: zod schemas (contract, criteria with `kind: change | preserve`, events), `RewireError(code, message, hint)`, run ids, secret redaction, and `fenceUntrusted()`.
   - Errors are identified by a stable snake_case `code` (e.g. `preserve_fails_now`, `ollama_request_dropped`). Tests and docs refer to codes, so treat them as API.
   - Anything model-written or user-written that goes into another model's prompt is fenced as data with `fenceUntrusted`.
+  - The diagnostics log (`logging.ts`, design decision #55): `logEvent(kind, fields)` from anywhere, metadata only (never prompts, replies, file contents), context via `withLogContext`; written only after the CLI's `startLogging`, to `$XDG_STATE_HOME/rewire/logs/`. Model calls are logged by `instrumentProvider` (providers), runs/stages/tools/sandbox/chat/TUI at their own seams. `ensureRewireDir` / `writeRewireIgnore` keep `.rewire/` out of git (#54).
 - **`pipeline`**: `orchestrator.ts` `runPipeline()` drives the stages.
   1. **spec** (`stages/spec.ts`): task → contract. Ambiguity escalates with `clarification_required` in headless mode. A contract with no `change` criterion is refused.
   2. **test-writer**: writes tests, then runs the red check against the unchanged repo. `change` tests must fail on an assertion and `preserve` tests must pass. Every test must assert, and the harness probes that the runner enforces this.

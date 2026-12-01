@@ -104,6 +104,17 @@ export const RunEvent = z.discriminatedUnion("type", [
     reason: z.string(),
     question: z.string(),
   }),
+  /**
+   * Written later, by the next rewire to start in the repo (#55): this run never ended, because
+   * its process did (a forced quit, a closed terminal, a crash). `lastEventTs` is when it was
+   * last heard from; `pid` is the process that ran it, when known.
+   */
+  z.object({
+    ...base,
+    type: z.literal("run_abandoned"),
+    lastEventTs: z.string(),
+    pid: z.number().int().optional(),
+  }),
   z.object({
     ...base,
     type: z.literal("run_end"),
