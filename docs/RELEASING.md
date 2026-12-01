@@ -157,7 +157,7 @@ points at that first release and a plain `npm i -g shepherd-ai` installs the bet
 release:
 
 ```sh
-npm view shepherd-ai dist-tags                        # see where latest and next point
+npm view shepherd-ai dist-tags                    # see where latest and next point
 npm dist-tag add shepherd-ai@0.1.0-beta.7 latest  # promote a release (or move latest back)
 ```
 
