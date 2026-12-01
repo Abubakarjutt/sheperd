@@ -114,7 +114,9 @@ const gitOk = (cwd: string, args: string[]): Promise<string> => trustedGitOk(cwd
 
 /**
  * Artifacts rewire itself writes into the target repo (runs, worktrees, cache, the TUI's chat
- * sessions and the code index's store); never "uncommitted changes".
+ * sessions and the code index's store); never "uncommitted changes". The root AGENTS.md is here
+ * too (design decision #50): rewire learns into it between commits, and a run reads it from this
+ * checkout, not from the commit it starts at, so an uncommitted edit is seen and never blocks.
  */
 const RUN_ARTIFACTS = [
   ".rewire/runs",
@@ -122,7 +124,37 @@ const RUN_ARTIFACTS = [
   ".rewire/cache",
   ".rewire/sessions",
   ".rewire/index",
+  "AGENTS.md",
 ].map((p) => `:(exclude,top)${p}`);
+
+/** Paths listed in a `dirty_tree` message before `+N more`. */
+const DIRTY_SHOWN = 8;
+
+/**
+ * `lib/env.ts (modified), lib/a2ui/ (untracked), +3 more` from `git status --porcelain`: which
+ * changes block the run, so the user does not have to go and look.
+ */
+export function dirtyList(porcelain: string): string {
+  const entries = porcelain
+    .split("\n")
+    .filter((l) => l.length > 3)
+    .map((l) => {
+      const code = l.slice(0, 2);
+      const what =
+        code === "??"
+          ? "untracked"
+          : code.includes("D")
+            ? "deleted"
+            : code.includes("R")
+              ? "renamed"
+              : code.includes("A")
+                ? "added"
+                : "modified";
+      return `${l.slice(3)} (${what})`;
+    });
+  const more = entries.length > DIRTY_SHOWN ? `, +${entries.length - DIRTY_SHOWN} more` : "";
+  return `${entries.slice(0, DIRTY_SHOWN).join(", ")}${more}`;
+}
 
 export async function assertCleanRepo(repo: string): Promise<{ head: string; branch: string }> {
   const top = await git(repo, ["rev-parse", "--show-toplevel"]);
@@ -146,8 +178,8 @@ export async function assertCleanRepo(repo: string): Promise<{ head: string; bra
   if (status.trim() !== "") {
     throw new RewireError(
       "dirty_tree",
-      "working tree has uncommitted or untracked changes",
-      "commit or stash them first",
+      `working tree has uncommitted or untracked changes: ${dirtyList(status)}`,
+      "a run starts from your last commit and would not see them: commit them (or stash what the task does not need), then run again",
     );
   }
   const head = (await gitOk(repo, ["rev-parse", "HEAD"])).trim();
@@ -185,13 +217,18 @@ async function ensureExcluded(repo: string): Promise<void> {
 export async function createWorktree(
   repo: string,
   runId: string,
+  /** The commit the run's branch starts at: HEAD, or a resumed run's frozen-tests commit. */
+  start = "HEAD",
 ): Promise<{ path: string; branch: string }> {
   validateRunId(runId);
+  if (!/^(HEAD|[0-9a-f]{40})$/.test(start)) {
+    throw new RewireError("worktree_start_invalid", `not a commit id: ${start}`);
+  }
   const branch = `rewire/${runId}`;
   const path = join(repo, ".rewire", "worktrees", runId);
   await ensureExcluded(repo);
   await mkdir(dirname(path), { recursive: true });
-  await gitOk(repo, ["worktree", "add", "-b", branch, path, "HEAD"]);
+  await gitOk(repo, ["worktree", "add", "-b", branch, path, start]);
   return { path, branch };
 }
 

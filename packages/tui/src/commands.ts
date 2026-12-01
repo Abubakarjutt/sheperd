@@ -3,6 +3,11 @@ import type { CheckpointKind } from "@rewire/core";
 /** A parsed slash command. `error` is a usage problem to show; `unknown` names the command. */
 export type Command =
   | { kind: "run"; task: string }
+  | { kind: "continue"; answer: string }
+  | { kind: "report" }
+  | { kind: "memory"; trust: boolean }
+  | { kind: "remember"; text: string; global: boolean }
+  | { kind: "forget"; id: string }
   | { kind: "skills" }
   | { kind: "checkpoints"; set?: Set<CheckpointKind> }
   | { kind: "model" }
@@ -47,7 +52,39 @@ export const COMMAND_HELP: readonly CommandHelp[] = [
     description: "start a gated run directly",
     inRun: false,
   },
+  {
+    name: "continue",
+    args: "<answer>",
+    argsRequired: true,
+    description: "resume the last escalated run with your answer (same frozen tests)",
+    inRun: false,
+  },
+  {
+    name: "report",
+    description: "show the last failed run's report; file it as a GitHub issue if you confirm",
+    inRun: false,
+  },
   { name: "skills", description: "list skills; review pending repo skills", inRun: true },
+  {
+    name: "memory",
+    args: "[trust]",
+    description: "show what rewire knows from AGENTS.md; trust approves this repo's file",
+    inRun: true,
+  },
+  {
+    name: "remember",
+    args: "[--global] <note>",
+    argsRequired: true,
+    description: "add a note to this project's AGENTS.md (--global: every project)",
+    inRun: false,
+  },
+  {
+    name: "forget",
+    args: "<id>",
+    argsRequired: true,
+    description: "remove a learned note by its id (see /memory)",
+    inRun: false,
+  },
   {
     name: "checkpoints",
     args: "[contract] [tests] [commit] | off",
@@ -149,14 +186,35 @@ export function parseCommand(line: string): Command | undefined {
       return rest === ""
         ? { kind: "error", message: "usage: /run <task>" }
         : { kind: "run", task: rest };
+    case "/continue":
+      return rest === ""
+        ? { kind: "error", message: "usage: /continue <your answer to the run's question>" }
+        : { kind: "continue", answer: rest };
     case "/checkpoints":
       return checkpoints(args);
+    case "/memory":
+      if (rest === "") return { kind: "memory", trust: false };
+      return rest === "trust"
+        ? { kind: "memory", trust: true }
+        : { kind: "error", message: "usage: /memory [trust]" };
+    case "/remember": {
+      const global = args[0] === "--global";
+      const text = global ? rest.slice("--global".length).trim() : rest;
+      return text === ""
+        ? { kind: "error", message: "usage: /remember [--global] <note>" }
+        : { kind: "remember", text, global };
+    }
+    case "/forget":
+      return args.length === 1 && /^[0-9a-f]{8}$/.test(args[0] as string)
+        ? { kind: "forget", id: args[0] as string }
+        : { kind: "error", message: "usage: /forget <id> (the 8-character id /memory shows)" };
     case "/resume":
       return args[0] === undefined ? { kind: "resume" } : { kind: "resume", id: args[0] };
     case "/compact":
       return rest === "" ? { kind: "compact" } : { kind: "compact", focus: rest };
     case "/models":
       return { kind: "model" };
+    case "/report":
     case "/context":
     case "/skills":
     case "/model":

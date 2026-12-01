@@ -63,6 +63,9 @@ importers:
       '@rewire/index':
         specifier: workspace:*
         version: link:../index
+      '@rewire/memory':
+        specifier: workspace:*
+        version: link:../memory
       '@rewire/pipeline':
         specifier: workspace:*
         version: link:../pipeline
@@ -141,6 +144,21 @@ importers:
       '@rewire/providers':
         specifier: workspace:*
         version: link:../providers
+
+  packages/memory:
+    dependencies:
+      '@rewire/core':
+        specifier: workspace:*
+        version: link:../core
+      '@rewire/providers':
+        specifier: workspace:*
+        version: link:../providers
+      '@rewire/skills':
+        specifier: workspace:*
+        version: link:../skills
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
 
   packages/pack-typescript:
     dependencies:

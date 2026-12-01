@@ -30,8 +30,9 @@ import {
   type TokenEstimator,
   type ToolCall,
   type ToolSpec,
+  USABLE_WINDOW_SHARE,
 } from "@rewire/providers";
-import { profileFor, SandboxClient } from "@rewire/sandbox";
+import { assertCleanRepo, profileFor, SandboxClient } from "@rewire/sandbox";
 import { type SkillSet, skillIndex, skillTool } from "@rewire/skills";
 import {
   CODE_NOTICE,
@@ -372,8 +373,6 @@ export const RECENT_TITLE = "Your recent messages, verbatim, oldest first:";
 /** After the record, when the recent conversation is kept: what the messages that follow are. */
 export const RECENT_NOTE =
   "The conversation continues below with its most recent part, verbatim: the user's messages and your replies, without the earlier tool calls and their results (search those with recall).";
-/** Share of the loaded window a request may fill: the rest is room for the reply and estimate error. */
-const USABLE_WINDOW_SHARE = 0.85;
 /** A time to first token over this many times the meter's estimate is taken as a model load. */
 const RELOAD_FACTOR = 5;
 /** The smallest retained budget: the latest reply, cut to this many tokens. */
@@ -423,6 +422,16 @@ export type ChatSessionOptions = {
   model: ModelRef;
   provider: Provider;
   policy: Policy;
+  /**
+   * The run's preflight (`preflight` from @rewire/pipeline with the current routing), run by
+   * `propose_run` before the user is asked (#44). Unset: only the clean-tree check.
+   */
+  preflight?: () => Promise<void>;
+  /**
+   * The AGENTS.md notes (`renderNotes` from @rewire/memory, design decision #50), read before each
+   * turn: a note learned mid-session applies from the next message. "" or unset: none.
+   */
+  notes?: () => string;
   /**
    * Served through one `skill` tool per ChatSession. The session does NOT own the set: the
    * caller disposes it (`disposeSkillSet`) when the TUI exits. Its root is never writable here.
@@ -859,7 +868,10 @@ export class ChatSession {
       const code = this.codeIndex() ? `\n\n${CODE_NOTICE}` : "";
       this.systemText = `${chatPrompt()}${web}${code}\n\n${skillIndex(this.opts.skills)}`;
     }
-    return this.systemText;
+    // The notes change only when rewire learns or the user edits a file, so the prompt's bytes
+    // (and a server's prefix cache) stay the same from turn to turn otherwise.
+    const notes = this.opts.notes?.() ?? "";
+    return notes === "" ? this.systemText : `${this.systemText}\n\n${notes}`;
   }
 
   /** The repo's code index, or undefined when the code tools are off. */
@@ -1629,6 +1641,8 @@ export class ChatSession {
 
     let proposal: { task: string } | undefined;
     const end = new AbortController();
+    const repo = this.opts.repo;
+    const runPreflight = this.opts.preflight ?? (async () => void (await assertCleanRepo(repo)));
     const propose: AgentTool = {
       spec: PROPOSE_SPEC,
       async execute(args) {
@@ -1647,6 +1661,18 @@ export class ChatSession {
         }
         if (proposal !== undefined) {
           return { content: "a run was already proposed in this turn", isError: true };
+        }
+        // The run's own preflight, before the user is asked (#44): a run that cannot start
+        // (uncommitted changes it would not see, a missing binary, an unfit model) is explained
+        // now instead of failing on `y`.
+        try {
+          await runPreflight();
+        } catch (e) {
+          if (!(e instanceof RewireError)) throw e;
+          return {
+            content: `Not proposed: the run cannot start. ${e.code}: ${e.message}.${e.hint ? ` ${e.hint}.` : ""} Tell the user why, with these details, and propose the run again once it is fixed.`,
+            isError: true,
+          };
         }
         // Redacted like the turn text: the card shows it redacted and the run gets the same string.
         proposal = { task: redact(task) };

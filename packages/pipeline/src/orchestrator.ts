@@ -71,6 +71,13 @@ import type { SkillSet } from "@rewire/skills";
 import { type CodeAccess, type WebAccess, worktreeCodeIndex } from "@rewire/tools";
 import { z } from "zod";
 import { commitDiff } from "./commit-diff.js";
+import { stageContext } from "./context-budget.js";
+import {
+  FAILURE_REPORT_FILE,
+  failureReport,
+  renderFailureReport,
+  wantsFailureReport,
+} from "./failure-report.js";
 import { type EscalationReport, FixLoopController, type RoundState, score } from "./fix-loop.js";
 import {
   linkNodeModules,
@@ -84,6 +91,8 @@ import {
   renderReport,
   type SkillUse,
 } from "./report.js";
+import { loadResumable, resumeFeedback } from "./resume.js";
+import { retrying } from "./retry.js";
 import { ROLES, type Role, type RoleRouting } from "./routing.js";
 import { endRunSkills } from "./skills.js";
 import { runImplementerStage } from "./stages/implementer.js";
@@ -100,6 +109,8 @@ export type PipelineSeams = {
   implementerMaxTurns?: number;
   /** Default 60 s. */
   hypothesisTimeoutMs?: number;
+  /** Pauses before each model-call retry (#43); default `RETRY_DELAYS_MS`. `[]` turns retries off. */
+  retryDelays?: readonly number[];
 };
 
 /** What a run shows the user at an approval checkpoint. */
@@ -134,6 +145,11 @@ export type RunPipelineInput = {
   /** Claude skills for the author stages (spec, test-writer, implementer) only. The caller owns the set. */
   skills?: SkillSet;
   /**
+   * The AGENTS.md notes (`renderNotes` from @rewire/memory, design decision #50) for the author
+   * stages only, read by the caller from the repo's checkout when the run starts.
+   */
+  agentsNotes?: string;
+  /**
    * Web access (`web_search`, `web_fetch`) for the spec and implementer agents only, when policy
    * has web on. Never the test-writer, reviewers or verifier. Unset: no stage has web tools.
    * `faux` does not turn it off: a caller running a faux self-test must leave this unset (the
@@ -147,6 +163,11 @@ export type RunPipelineInput = {
   checkpoint?: (cp: Checkpoint) => Promise<CheckpointDecision>;
   /** Which checkpoints call `checkpoint`. Default: contract and tests (commit is off). */
   checkpointKinds?: readonly CheckpointKind[];
+  /**
+   * Continue escalated run `runId` with the user's `answer` to its question (#45): its contract
+   * and frozen tests, re-checked; no spec, test writer or checkpoints. `task` is then the old task.
+   */
+  resume?: { runId: string; answer: string };
 };
 
 export type RunOutcome = {
@@ -156,6 +177,8 @@ export type RunOutcome = {
   worktree: string;
   reportPath: string;
   escalation?: EscalationReport;
+  /** The failure report's path (#47), when the run escalated for a reason that is a failure. */
+  failureReport?: string;
 };
 
 /** Every gate the policy can name, by name. Policy order decides the run order. */
@@ -363,7 +386,20 @@ export async function runPipeline(input: RunPipelineInput): Promise<RunOutcome> 
   const log = new EventLog(join(runDir, "events.jsonl"), input.emit);
   const usage: Partial<Record<Role, Usage>> = {};
   const providerFor = (role: Role): Provider => {
-    const inner = input.providers(input.routing[role]);
+    // Transient model failures are retried, not escalated (#43); each retry is logged.
+    const inner = retrying(input.providers(input.routing[role]), {
+      ...(input.seams?.retryDelays ? { delays: input.seams.retryDelays } : {}),
+      onRetry: (r) =>
+        log.emit({
+          type: "model_retry",
+          runId,
+          ts: new Date().toISOString(),
+          role,
+          attempt: r.attempt,
+          code: r.code,
+          delayMs: r.delayMs,
+        }),
+    });
     return {
       async chat(req) {
         const res = await inner.chat(req);
@@ -451,6 +487,7 @@ export async function runPipeline(input: RunPipelineInput): Promise<RunOutcome> 
   await writeFile(reportPath, renderReport(reportData(ctx, status, worktreeKept, escalation)));
   log.emit({ type: "run_end", runId, ts: new Date().toISOString(), status, reportPath });
   await log.flush();
+  const failure = escalation ? await writeFailureReport(ctx, escalation) : undefined;
 
   return {
     runId,
@@ -459,7 +496,39 @@ export async function runPipeline(input: RunPipelineInput): Promise<RunOutcome> 
     worktree: st.worktree,
     reportPath,
     ...(escalation ? { escalation } : {}),
+    ...(failure ? { failureReport: failure } : {}),
   };
+}
+
+/**
+ * The run's failure report (#47), next to report.md, when the escalation is a failure and not
+ * the user's choice: a draft only, never sent from here. Undefined when none was written; a
+ * problem writing it never changes the run's outcome.
+ */
+async function writeFailureReport(ctx: Ctx, esc: EscalationReport): Promise<string | undefined> {
+  if (!wantsFailureReport(esc)) return undefined;
+  try {
+    const raw = await readFile(join(ctx.runDir, "events.jsonl"), "utf8");
+    const events = raw
+      .split("\n")
+      .filter((l) => l.trim() !== "")
+      .flatMap((l) => {
+        const e = RunEvent.safeParse(JSON.parse(l));
+        return e.success ? [e.data] : [];
+      });
+    const report = failureReport({
+      runId: ctx.runId,
+      escalation: esc,
+      events,
+      routing: ctx.input.routing,
+      stage: ctx.st.stage,
+    });
+    const path = join(ctx.runDir, FAILURE_REPORT_FILE);
+    await writeFile(path, renderFailureReport(report));
+    return path;
+  } catch {
+    return undefined;
+  }
 }
 
 function reportData(
@@ -789,6 +858,40 @@ const tamperedResults = (gates: Gate[]): GateResult[] =>
     durationMs: 0,
   }));
 
+/** Every role's model passes its smoke test (Ollama; cached per digest), and the repo has a language pack. */
+async function checkModelsAndPack(
+  repo: string,
+  routing: RoleRouting,
+  ollamaTimeout: OllamaTimeout | undefined,
+): Promise<void> {
+  for (const role of ROLES) {
+    await assertRoleFit(
+      routing[role],
+      role,
+      join(repo, ".rewire", "cache"),
+      ollamaTimeout ? { ollamaTimeout } : {},
+    );
+  }
+  await detectTsPack(repo);
+}
+
+/**
+ * A run's preflight without the run (design decision #44): the same checks, in the same order,
+ * that fail a run before its first stage (a clean tree, the sandbox binary, every role's model,
+ * a language pack), so the chat can explain a run that cannot start before the user confirms it.
+ * Throws the RewireError the run would escalate with.
+ */
+export async function preflight(o: {
+  repo: string;
+  routing: RoleRouting;
+  ollamaTimeout?: OllamaTimeout;
+}): Promise<void> {
+  const repo = await realpath(o.repo);
+  await assertCleanRepo(repo);
+  findSandboxBinary();
+  await checkModelsAndPack(repo, o.routing, o.ollamaTimeout);
+}
+
 async function execute(ctx: Ctx): Promise<void> {
   const { input, runId, repo, st, log } = ctx;
   const { policy, routing, signal } = input;
@@ -798,25 +901,20 @@ async function execute(ctx: Ctx): Promise<void> {
     : {};
 
   checkAbort(ctx);
-  const { head } = await assertCleanRepo(repo);
+  const clean = await assertCleanRepo(repo);
+  // A resumed run (#45) starts from the old run's frozen tests; its diffs are against the old base.
+  const prior = input.resume ? await loadResumable(repo, input.resume.runId) : undefined;
+  const head = prior?.base ?? clean.head;
   // I1: every stage needs the sandbox; fail in preflight, before any model call, when it is
   // missing (a test clientFactory supplies its own clients).
   if (!input.seams?.clientFactory) findSandboxBinary();
   await mkdir(ctx.runDir, { recursive: true });
   log.start();
-  for (const role of ROLES) {
-    await assertRoleFit(
-      routing[role],
-      role,
-      join(repo, ".rewire", "cache"),
-      input.ollamaTimeout ? { ollamaTimeout: input.ollamaTimeout } : {},
-    );
-  }
-  await detectTsPack(repo);
+  await checkModelsAndPack(repo, routing, input.ollamaTimeout);
   checkAbort(ctx);
 
   st.stage = "worktree";
-  const wt = await createWorktree(repo, runId);
+  const wt = await createWorktree(repo, runId, prior?.frozenCommit);
   st.worktree = wt.path;
   st.branch = wt.branch;
   const worktree = wt.path;
@@ -837,95 +935,136 @@ async function execute(ctx: Ctx): Promise<void> {
   });
   checkAbort(ctx);
 
-  const notes: string[] = [];
   let contract: Contract;
-  for (;;) {
-    st.stage = "spec";
-    contract = await runSpecStage({
-      task: input.task,
+  let manifest: FrozenTestManifest;
+  let frozenCommit: string;
+  let feedback: string | undefined;
+  // A resumed run's answer goes to the implementer in every round, before that round's fixes.
+  let resumeNote: string | undefined;
+  if (prior) {
+    st.stage = "resume";
+    contract = prior.contract;
+    manifest = prior.manifest;
+    frozenCommit = prior.frozenCommit;
+    st.contract = contract;
+    st.manifest = manifest;
+    await writeFile(join(ctx.runDir, "contract.json"), redact(JSON.stringify(contract, null, 2)));
+    await writeFile(join(ctx.runDir, "manifest.json"), redact(JSON.stringify(manifest, null, 2)));
+    const at = (await trustedGitOk(worktree, ["rev-parse", "HEAD"], sig)).trim();
+    const frozen = await verifyFrozen(worktree, manifest);
+    if (at !== frozenCommit || !frozen.ok) {
+      throw new Escalation(
+        "stage_error",
+        [],
+        [
+          `the resumed worktree is not run ${prior.runId}'s frozen tests`,
+          ...frozen.mismatches.map((m) => `frozen test ${m.path}: ${m.reason}`),
+        ],
+      );
+    }
+    log.emit({
+      type: "run_resumed",
+      runId,
+      ts: new Date().toISOString(),
+      from: prior.runId,
+      reason: prior.reason,
+    });
+    st.tried.push(`resumed run ${prior.runId} (${prior.reason}) with the user's answer`);
+    resumeNote = resumeFeedback(prior, (input.resume as { answer: string }).answer);
+  } else {
+    const notes: string[] = [];
+    for (;;) {
+      st.stage = "spec";
+      contract = await runSpecStage({
+        context: stageContext(routing.spec, input.ollamaTimeout?.ms),
+        task: input.task,
+        worktree,
+        model: routing.spec,
+        provider: ctx.providerFor("spec"),
+        ask: input.ask,
+        emit: log.emit,
+        runId,
+        policy,
+        ...(notes.length > 0 ? { reviewerNotes: [...notes] } : {}),
+        ...(input.skills ? { skills: input.skills } : {}),
+        ...(input.agentsNotes ? { agentsNotes: input.agentsNotes } : {}),
+        ...(input.web ? { web: input.web } : {}),
+        ...codeFor("spec"),
+        ...sig,
+        ...clientFactory,
+      });
+      st.contract = contract;
+      await writeFile(join(ctx.runDir, "contract.json"), redact(JSON.stringify(contract, null, 2)));
+      checkAbort(ctx);
+      if (!checkpointOn(ctx, "contract")) break;
+      const d = await awaitCheckpoint(ctx, { kind: "contract", contract });
+      if (d.action === "revise" && notes.length >= MAX_REVISIONS) {
+        // A revise past the limit is treated as stop, and recorded as what happens.
+        recordCheckpoint(ctx, "contract", { action: "stop", note: d.note });
+        throw stoppedByUser("contract", d.note, `revision limit of ${MAX_REVISIONS} reached`);
+      }
+      recordCheckpoint(ctx, "contract", d);
+      if (d.action === "approve") break;
+      if (d.action === "stop") throw stoppedByUser("contract", d.note);
+      notes.push(d.note);
+      st.tried.push(`contract checkpoint: revision ${notes.length} requested`);
+    }
+
+    st.stage = "test-writer";
+    manifest = await runTestWriterStage({
+      context: stageContext(routing["test-writer"], input.ollamaTimeout?.ms),
+      contract,
       worktree,
-      model: routing.spec,
-      provider: ctx.providerFor("spec"),
-      ask: input.ask,
+      baseRef: head,
+      model: routing["test-writer"],
+      provider: ctx.providerFor("test-writer"),
+      pack,
       emit: log.emit,
       runId,
       policy,
-      ...(notes.length > 0 ? { reviewerNotes: [...notes] } : {}),
+      gateGuard: preGate(worktree, st, sig),
       ...(input.skills ? { skills: input.skills } : {}),
-      ...(input.web ? { web: input.web } : {}),
-      ...codeFor("spec"),
+      ...(input.agentsNotes ? { agentsNotes: input.agentsNotes } : {}),
+      ...codeFor("test-writer"),
       ...sig,
       ...clientFactory,
     });
-    st.contract = contract;
-    await writeFile(join(ctx.runDir, "contract.json"), redact(JSON.stringify(contract, null, 2)));
+    st.manifest = manifest;
+    await writeFile(join(ctx.runDir, "manifest.json"), redact(JSON.stringify(manifest, null, 2)));
     checkAbort(ctx);
-    if (!checkpointOn(ctx, "contract")) break;
-    const d = await awaitCheckpoint(ctx, { kind: "contract", contract });
-    if (d.action === "revise" && notes.length >= MAX_REVISIONS) {
-      // A revise past the limit is treated as stop, and recorded as what happens.
-      recordCheckpoint(ctx, "contract", { action: "stop", note: d.note });
-      throw stoppedByUser("contract", d.note, `revision limit of ${MAX_REVISIONS} reached`);
+    if (checkpointOn(ctx, "tests")) {
+      const files = await frozenFiles(worktree, manifest);
+      const d = await checkpointDecision(ctx, { kind: "tests", manifest, files });
+      if (d.action !== "approve")
+        throw stoppedByUser("tests", d.action === "stop" ? d.note : undefined);
     }
-    recordCheckpoint(ctx, "contract", d);
-    if (d.action === "approve") break;
-    if (d.action === "stop") throw stoppedByUser("contract", d.note);
-    notes.push(d.note);
-    st.tried.push(`contract checkpoint: revision ${notes.length} requested`);
-  }
 
-  st.stage = "test-writer";
-  const manifest = await runTestWriterStage({
-    contract,
-    worktree,
-    baseRef: head,
-    model: routing["test-writer"],
-    provider: ctx.providerFor("test-writer"),
-    pack,
-    emit: log.emit,
-    runId,
-    policy,
-    gateGuard: preGate(worktree, st, sig),
-    ...(input.skills ? { skills: input.skills } : {}),
-    ...codeFor("test-writer"),
-    ...sig,
-    ...clientFactory,
-  });
-  st.manifest = manifest;
-  await writeFile(join(ctx.runDir, "manifest.json"), redact(JSON.stringify(manifest, null, 2)));
-  checkAbort(ctx);
-  if (checkpointOn(ctx, "tests")) {
-    const files = await frozenFiles(worktree, manifest);
-    const d = await checkpointDecision(ctx, { kind: "tests", manifest, files });
-    if (d.action !== "approve")
-      throw stoppedByUser("tests", d.action === "stop" ? d.note : undefined);
+    st.stage = "freeze";
+    const paths = manifest.files.map((f) => `:(literal)${f.path}`);
+    await trustedGitOk(worktree, ["add", "--", ...paths], sig);
+    await trustedGitOk(
+      worktree,
+      [
+        ...ident,
+        "commit",
+        "--no-verify",
+        "-q",
+        "-m",
+        "rewire: frozen acceptance tests",
+        "-m",
+        `Rewire-Run: ${runId}`,
+      ],
+      sig,
+    );
+    frozenCommit = (await trustedGitOk(worktree, ["rev-parse", "HEAD"], sig)).trim();
   }
-
-  st.stage = "freeze";
-  const paths = manifest.files.map((f) => `:(literal)${f.path}`);
-  await trustedGitOk(worktree, ["add", "--", ...paths], sig);
-  await trustedGitOk(
-    worktree,
-    [
-      ...ident,
-      "commit",
-      "--no-verify",
-      "-q",
-      "-m",
-      "rewire: frozen acceptance tests",
-      "-m",
-      `Rewire-Run: ${runId}`,
-    ],
-    sig,
-  );
-  const frozenCommit = (await trustedGitOk(worktree, ["rev-parse", "HEAD"], sig)).trim();
 
   const controller = new FixLoopController(policy);
-  let feedback: string | undefined;
   for (let round = 1; ; round++) {
     checkAbort(ctx);
     st.stage = "implementer";
     const impl = await runImplementerStage({
+      context: stageContext(routing.implementer, input.ollamaTimeout?.ms),
       contract,
       manifest,
       worktree,
@@ -936,10 +1075,13 @@ async function execute(ctx: Ctx): Promise<void> {
       emit: log.emit,
       runId,
       policy,
-      ...(feedback !== undefined ? { feedback } : {}),
+      ...(feedback !== undefined || resumeNote !== undefined
+        ? { feedback: [resumeNote, feedback].filter((f) => f !== undefined).join("\n\n") }
+        : {}),
       ...(input.seams?.implementerMaxTurns ? { maxTurns: input.seams.implementerMaxTurns } : {}),
       gateGuard: preGate(worktree, st, sig),
       ...(input.skills ? { skills: input.skills } : {}),
+      ...(input.agentsNotes ? { agentsNotes: input.agentsNotes } : {}),
       ...(input.web ? { web: input.web } : {}),
       ...codeFor("implementer"),
       ...sig,

@@ -30,3 +30,20 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 --------------------------------------------------------------------------------
+
+This product includes text from third-party skill repositories:
+
+--------------------------------------------------------------------------------
+Skill catalog (packages/skills/src/catalog-data.ts)
+The catalog lists skills rewire can install on request; it ships no skill files.
+Its descriptions are excerpts of each skill's SKILL.md, under that skill's licence:
+- github.com/anthropics/skills: Apache License 2.0, by Anthropic
+  (each skill's LICENSE.txt; http://www.apache.org/licenses/LICENSE-2.0)
+- github.com/openai/skills: Apache License 2.0, by OpenAI, except:
+  - notion-* skills: MIT License, Copyright 2025 Notion Labs, Inc.
+  - vercel-deploy: MIT License, Copyright (c) 2026 Vercel
+  The MIT License's permission notice is reproduced above (pi-mono).
+The Figma skills (github.com/openai/skills, skills/.curated/figma*) are under the
+Figma Developer Terms (https://www.figma.com/legal/developer-terms/); the catalog
+uses rewire's own summaries for them, not their text.
+--------------------------------------------------------------------------------

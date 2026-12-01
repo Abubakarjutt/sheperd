@@ -37,6 +37,29 @@ export type ContextWindowOptions = {
 export const DEFAULT_CONTEXT_WINDOW = 32_768;
 
 /**
+ * Share of the window a request may fill: the rest is room for the reply and the estimate's
+ * error. Past the loaded window a server cuts the prompt from the front (Ollama does), which
+ * drops the system prompt first.
+ */
+export const USABLE_WINDOW_SHARE = 0.85;
+/** The formula's knee: at and below 32K the window share decides; above it the limit grows as W^0.6. */
+const FORMULA_KNEE = 32768;
+const FORMULA_GROWTH = 0.6;
+
+/**
+ * floor1k(min(0.85·W, 32768·(W/32768)^0.6)): how much of a window is worth filling before old
+ * context is compacted (chat) or cleared (an agent stage). Bigger windows get more, but less than
+ * proportionally: long prompts are slower to read and models use them less well.
+ */
+export function formulaLimit(window: number): number {
+  const v = Math.min(
+    USABLE_WINDOW_SHARE * window,
+    FORMULA_KNEE * (window / FORMULA_KNEE) ** FORMULA_GROWTH,
+  );
+  return Math.floor(v / 1000) * 1000;
+}
+
+/**
  * Cap on a provisional Ollama `model`-source window. Ollama's server picks the runtime context
  * per model and per VRAM tier (or from OLLAMA_CONTEXT_LENGTH), often well below the trained
  * maximum in model_info: models advertising 262144 have been seen to load at 131072, and small

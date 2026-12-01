@@ -38,7 +38,7 @@ import {
   WEB_NOTICE,
   type WebAccess,
 } from "@rewire/tools";
-import { afterAll, describe, expect, test } from "vitest";
+import { afterAll, describe, expect, test, vi } from "vitest";
 import {
   type ChatEvent,
   ChatSession,
@@ -120,6 +120,8 @@ async function setup(
     policy?: Policy;
     web?: WebAccess;
     codeIndex?: false;
+    preflight?: () => Promise<void>;
+    notes?: () => string;
   } = {},
 ) {
   const repo = o.repo ?? makeRepo();
@@ -136,6 +138,8 @@ async function setup(
     emit: (e: ChatEvent) => events.push(e),
     ...(o.web ? { web: o.web } : {}),
     ...(o.codeIndex === false ? { codeIndex: false as const } : {}),
+    ...(o.preflight ? { preflight: o.preflight } : {}),
+    ...(o.notes ? { notes: o.notes } : {}),
     ...(o.sessionId !== undefined ? { sessionId: o.sessionId } : {}),
     ...(o.maxTurns !== undefined ? { maxTurns: o.maxTurns } : {}),
   };
@@ -222,6 +226,39 @@ describe.skipIf(!sandboxAvailable())("ChatSession", () => {
     expect(next.proposal).toBeUndefined();
     expect(next.endedBy).toBeUndefined();
     expect(next.text).toBe("next");
+  });
+
+  test("propose_run in a dirty repo is not proposed: the model learns which files block the run", async () => {
+    const p = new FauxProvider([call("propose_run", { task: "wire it up" }), text("commit first")]);
+    const { repo, session } = await setup(p);
+    writeFileSync(join(repo, "src", "math.ts"), `${MATH}// edit\n`);
+    mkdirSync(join(repo, "lib", "a2ui"), { recursive: true });
+    writeFileSync(join(repo, "lib", "a2ui", "x.ts"), "export {};\n");
+    const turn = await session.send("wire it up");
+    expect(turn.proposal).toBeUndefined();
+    expect(turn.text).toBe("commit first");
+    const result = p.requests[1]?.messages.find((m) => m.role === "tool");
+    expect(result?.content).toMatch(/^Not proposed: the run cannot start\. dirty_tree: /);
+    expect(result?.content).toContain("src/math.ts (modified)");
+    expect(result?.content).toContain("lib/ (untracked)");
+  });
+
+  test("propose_run runs the given preflight: an unfit model is explained, nothing is proposed (#44)", async () => {
+    const p = new FauxProvider([call("propose_run", { task: "wire it up" }), text("noted")]);
+    const preflight = vi.fn(async () => {
+      throw new RewireError(
+        "model_unfit",
+        "qwen lacks tool calling, required for role implementer",
+      );
+    });
+    const { session } = await setup(p, { preflight });
+    const turn = await session.send("wire it up");
+    expect(preflight).toHaveBeenCalledTimes(1);
+    expect(turn.proposal).toBeUndefined();
+    const result = p.requests[1]?.messages.find((m) => m.role === "tool");
+    expect(result?.content).toBe(
+      "Not proposed: the run cannot start. model_unfit: qwen lacks tool calling, required for role implementer. Tell the user why, with these details, and propose the run again once it is fixed.",
+    );
   });
 
   test("a turn cut by the turn limit says so and is stored with the limit note", async () => {
@@ -323,6 +360,19 @@ describe.skipIf(!sandboxAvailable())("ChatSession", () => {
     const result = p.requests[1]?.messages.find((m) => m.role === "tool");
     expect(result?.content).toContain("Write the test first.");
     expect(events).toContainEqual({ type: "skill_loaded", name: "tdd" });
+  });
+
+  test("AGENTS.md notes end the system prompt, read per turn: a change applies from the next turn (#50)", async () => {
+    const p = new FauxProvider([text("one"), text("two")]);
+    let notes = "";
+    const { session } = await setup(p, { notes: () => notes });
+    await session.send("hello");
+    const before = p.requests[0]?.system ?? "";
+    notes = "NOTES: use pnpm";
+    await session.send("again");
+    const after = p.requests[1]?.system ?? "";
+    expect(before).not.toContain("NOTES");
+    expect(after).toBe(`${before}\n\nNOTES: use pnpm`);
   });
 
   test("the system prompt and the record preface say only [user …] items speak for the user (final review I1)", async () => {

@@ -1,4 +1,5 @@
 import type { RunEvent } from "@rewire/core";
+import { kTokens } from "./status-line.js";
 
 export const STAGES = ["Spec", "Tests", "Implement", "Gates", "Review", "Commit"] as const;
 export type StageName = (typeof STAGES)[number];
@@ -97,6 +98,18 @@ function settleGates(s: BoardState): BoardState {
  * commit is `run_end` or an approved `commit` checkpoint, and `escalation` fails the stage that
  * was running. Criteria counts come from the checkpoint payload (`withCheckpoint`).
  */
+/** `cleared 3 earlier tool outputs to fit the context (27k limit)`, or `… loaded window (27k usable)`. */
+export function runClearedDetail(e: Extract<RunEvent, { type: "context_cleared" }>): string {
+  const n = `${e.cleared} earlier tool output${e.cleared === 1 ? "" : "s"}`;
+  const why =
+    e.reason === "limit"
+      ? `to fit the context (${kTokens(e.limit)} limit)`
+      : e.reason === "reading_time"
+        ? `to fit this model's prompt-reading time (${kTokens(e.limit)} tokens)`
+        : `to fit the model's loaded window (${kTokens(e.limit)} usable)`;
+  return `cleared ${n} ${why}`;
+}
+
 export function reduceBoard(state: BoardState, e: RunEvent): BoardState {
   switch (e.type) {
     case "stage_start": {
@@ -147,6 +160,11 @@ export function reduceBoard(state: BoardState, e: RunEvent): BoardState {
       if (!name || state.rows[name].status !== "running") return state;
       const mark = e.isError ? "✗ " : "";
       return set(state, name, { detail: `${mark}${e.tool}: ${e.summary}` });
+    }
+    case "context_cleared": {
+      const name = STAGE_ROW[e.stage];
+      if (!name || state.rows[name].status !== "running") return state;
+      return set(state, name, { detail: runClearedDetail(e) });
     }
     case "gate_result": {
       const gates = { ...state.gates, [e.result.gate]: e.result.status };

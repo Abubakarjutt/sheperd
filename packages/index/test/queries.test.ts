@@ -384,6 +384,41 @@ describe("code_search", () => {
     expect(r.hits.map((h) => h.kind === "text" && h.path)).toEqual(["README.md"]);
   });
 
+  it("keeps text hits when rg's only errors are refused paths (exit 2)", async () => {
+    const idx = await indexed(FIXTURE);
+    const run = (stderr: string) => ({
+      async exec(): Promise<ExecResult> {
+        return {
+          exitCode: 2,
+          stdout: "./README.md\u00002:retry budget explained here\n",
+          stderr,
+          timedOut: false,
+        };
+      },
+    });
+    const denied = "rg: ./.env.example: Operation not permitted (os error 1)\n";
+    const ok = await codeSearch(idx, "retry budget", { text: { client: run(denied), rg: "rg" } });
+    expect(ok.textError).toBeUndefined();
+    expect(ok.hits.map((h) => h.kind === "text" && h.path)).toEqual(["README.md"]);
+    const other = `${denied}rg: ./big.bin: Input/output error (os error 5)\n`;
+    const bad = await codeSearch(idx, "retry budget", { text: { client: run(other), rg: "rg" } });
+    expect(bad.textError).toBe("rg failed (exit code 2)");
+  });
+
+  it("text search works in the sandbox when .gitignore whitelists a denied .env file", async () => {
+    const idx = await indexed({
+      ...FIXTURE,
+      ".gitignore": ".env\n.env.*\n!.env.example\n",
+      ".env.example": "retry budget=SECRET_EXAMPLE\n",
+    });
+    const client = new SandboxClient(profileFor("chat", idx.root, DEFAULT_POLICY, tmp()));
+    clients.push(client);
+    const r = await codeSearch(idx, "retry budget", { text: { client, rg: "rg" } });
+    expect(r.textError).toBeUndefined();
+    expect(r.hits.map((h) => h.kind === "text" && h.path)).toEqual(["README.md"]);
+    expect(JSON.stringify(r)).not.toContain("SECRET_EXAMPLE");
+  });
+
   it("reports a missing ripgrep instead of failing", async () => {
     const idx = await indexed(FIXTURE);
     const fake = {

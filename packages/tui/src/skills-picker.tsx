@@ -1,8 +1,8 @@
-import type { Skill } from "@rewire/skills";
+import type { Skill, SkillHit, StagedSkill } from "@rewire/skills";
 import { Box, useInput } from "ink";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { fit, fitStart } from "./fit.js";
-import { ListPicker, type ListPickerItem } from "./list-picker.js";
+import { ListPicker, type ListPickerItem, moveSelection } from "./list-picker.js";
 import { Safe } from "./safe.js";
 import { theme } from "./theme.js";
 import { listSkillFiles, SHADOWED_LABEL, type SkillFile } from "./trust-prompt.js";
@@ -55,8 +55,38 @@ export function skillRows(info: SkillsListInfo, trustedLater: boolean): SkillRow
   );
 }
 
+/**
+ * What `/skills` can do beyond listing (design decision #48), injected by the CLI: search the
+ * skills here and the catalog, turn one on or off for this project, and install one from the
+ * catalog. Each change rebuilds the session on the new set (the conversation continues).
+ */
+export type SkillsControlDep = {
+  /** Names on for this project now. */
+  on(): ReadonlySet<string>;
+  search(query: string): SkillHit[];
+  /** Turn a skill on or off for this project; the app installs `session` when given. */
+  toggle(name: string, on: boolean): Promise<SkillsChange>;
+  /** Fetch and check a catalog skill; nothing is installed yet. */
+  stage(id: string): Promise<StagedSkill>;
+  /** Install what `stage` returned, off, then turn it on for this project. */
+  install(staged: StagedSkill): Promise<SkillsChange>;
+  /** The user said no: remove the staged files. */
+  discard(staged: StagedSkill): Promise<void>;
+};
+
+/** The outcome of a toggle or install; `session` is the rebuilt chat session (opaque here). */
+export type SkillsChange =
+  | { ok: true; note: string; session?: unknown }
+  | { ok: false; reason: string };
+
 export type SkillsPickerProps = {
   skills: SkillsListInfo;
+  /** With it, the list is a search that turns skills on and off and installs from the catalog. */
+  control?: SkillsControlDep;
+  /** A toggle or install finished (the app installs the new session). */
+  onChange?: (c: SkillsChange) => void;
+  /** Read-only (during a run): search and details only. */
+  readOnly?: boolean;
   /** A trust was given this session: pending skills load after `/clear`. */
   trustedLater: boolean;
   /** Show the "Review pending repo skills" row (pending repo skills, no run, not yet trusted). */
@@ -78,7 +108,12 @@ export type SkillsPickerProps = {
  * source, path, the files on disk now), Esc goes back, and Esc in the list closes. With
  * `canReview`, a first row opens the repo-skills trust prompt.
  */
-export function SkillsPicker({
+export function SkillsPicker(props: SkillsPickerProps) {
+  if (props.control) return <SkillSearch {...props} control={props.control} />;
+  return <SkillsList {...props} />;
+}
+
+function SkillsList({
   skills,
   trustedLater,
   canReview,
@@ -207,6 +242,224 @@ function SkillDetail({
       {line("files on disk now:")}
       {fileLines}
       {line("Esc back", theme.dim)}
+    </Box>
+  );
+}
+
+/** Rows of the search view shown at once. */
+export const SEARCH_ROWS = 10;
+export const SEARCH_TITLE = "Skills: type to search · Enter on/off or install · Tab details · Esc";
+
+type Busy = { text: string } | undefined;
+type Confirm = { staged: StagedSkill } | undefined;
+
+/** A search row's label and detail. */
+export function hitRow(h: SkillHit): ListPickerItem {
+  if (h.kind === "here") {
+    return {
+      label: `${h.on ? "●" : "○"} ${h.skill.name}`,
+      detail: `${h.skill.source} · ${h.on ? "on" : "off"} · ${h.skill.description}`,
+    };
+  }
+  return {
+    label: `+ ${h.entry.id}`,
+    detail: `install · ${h.entry.license} · ${h.entry.description}`,
+  };
+}
+
+/**
+ * `/skills` with a control: a search over the skills here and the catalog. Printable keys type
+ * the query, Backspace deletes, ↑/↓ move, Enter turns a skill on or off (or stages a catalog skill
+ * and asks before installing it, showing its licence and files), Tab shows a skill's details, Esc
+ * clears the query, then closes. A review row leads to the trust prompt when a repo skill that
+ * is on waits for trust.
+ */
+function SkillSearch({
+  skills,
+  control,
+  onChange,
+  readOnly = false,
+  trustedLater,
+  canReview,
+  onReview,
+  onClose,
+  listFiles = listSkillFiles,
+  isActive = true,
+}: SkillsPickerProps & { control: SkillsControlDep }) {
+  const cols = useColumns();
+  const avail = Math.max(1, cols - 2);
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState(0);
+  const [busy, setBusy] = useState<Busy>(undefined);
+  const [confirm, setConfirm] = useState<Confirm>(undefined);
+  const [detail, setDetail] = useState<SkillRow | undefined>(undefined);
+  const [message, setMessage] = useState<string | undefined>(undefined);
+  const live = useRef(true);
+  useEffect(
+    () => () => {
+      live.current = false;
+    },
+    [],
+  );
+  const review = canReview && skills.pendingRepo.length > 0 && !readOnly;
+  const hits = control.search(query);
+  const items: ListPickerItem[] = [
+    ...(review
+      ? [{ label: REVIEW_ROW, detail: `${skills.pendingRepo.length} on, waiting for your trust` }]
+      : []),
+    ...hits.map(hitRow),
+  ];
+  const sel = items.length === 0 ? 0 : Math.min(selected, items.length - 1);
+  const done = (c: SkillsChange): void => {
+    if (!live.current) return;
+    setBusy(undefined);
+    setMessage(c.ok ? c.note : c.reason);
+    onChange?.(c);
+  };
+  const act = (): void => {
+    if (review && sel === 0) {
+      onReview();
+      return;
+    }
+    const h = hits[review ? sel - 1 : sel];
+    if (!h || readOnly) return;
+    if (h.kind === "here") {
+      setBusy({ text: `turning ${h.skill.name} ${h.on ? "off" : "on"}…` });
+      control
+        .toggle(h.skill.name, !h.on)
+        .then(done, (e: unknown) =>
+          done({ ok: false, reason: String((e as Error)?.message ?? e) }),
+        );
+      return;
+    }
+    setBusy({ text: `fetching ${h.entry.id} from github.com/${h.entry.repo}…` });
+    control.stage(h.entry.id).then(
+      (staged) => {
+        if (!live.current) return void control.discard(staged);
+        setBusy(undefined);
+        setConfirm({ staged });
+      },
+      (e: unknown) => done({ ok: false, reason: String((e as Error)?.message ?? e) }),
+    );
+  };
+  const answer = (yes: boolean): void => {
+    const c = confirm;
+    setConfirm(undefined);
+    if (!c) return;
+    if (!yes) {
+      void control.discard(c.staged);
+      setMessage("not installed");
+      return;
+    }
+    setBusy({ text: `installing ${c.staged.name}…` });
+    control
+      .install(c.staged)
+      .then(done, (e: unknown) => done({ ok: false, reason: String((e as Error)?.message ?? e) }));
+  };
+  useInput(
+    (input, key) => {
+      if (busy) return;
+      if (confirm) {
+        if (input === "y" || input === "n") answer(input === "y");
+        else if (key.escape) answer(false);
+        return;
+      }
+      if (key.escape) {
+        if (query !== "") {
+          setQuery("");
+          setSelected(0);
+        } else onClose();
+        return;
+      }
+      if (key.upArrow) return setSelected(moveSelection(items.length, sel, -1));
+      if (key.downArrow) return setSelected(moveSelection(items.length, sel, 1));
+      if (key.return) return act();
+      if (key.tab) {
+        const h = hits[review ? sel - 1 : sel];
+        if (h?.kind === "here") {
+          setDetail({ skill: h.skill, state: h.on ? SKILL_STATE.active : "off", active: h.on });
+        }
+        return;
+      }
+      if (key.backspace || key.delete) {
+        setQuery((q) => q.slice(0, -1));
+        setSelected(0);
+        return;
+      }
+      if (input && !key.ctrl && !key.meta && /^[\x20-\x7e]+$/.test(input)) {
+        setQuery((q) => (q + input).slice(0, 60));
+        setSelected(0);
+        setMessage(undefined);
+      }
+    },
+    { isActive: isActive && detail === undefined },
+  );
+  if (detail !== undefined) {
+    return (
+      <SkillDetail
+        row={detail}
+        listFiles={listFiles}
+        onBack={() => setDetail(undefined)}
+        isActive={isActive}
+      />
+    );
+  }
+  const line = (text: string, color?: string): ReactNode => (
+    <Safe wrap="truncate" color={color}>
+      {fit(text, avail)}
+    </Safe>
+  );
+  if (confirm) {
+    const st = confirm.staged;
+    return (
+      <Box flexDirection="column" paddingX={1}>
+        {line(`Install ${st.name}?`)}
+        {line(`  ${st.description}`, theme.dim)}
+        {line(
+          `  from github.com/${st.catalog?.repo ?? ""}/${st.catalog?.path ?? ""}${st.commit ? ` @ ${st.commit.slice(0, 12)}` : ""}`,
+          theme.dim,
+        )}
+        {line(`  licence: ${st.license}${st.catalog ? ` (${st.catalog.license})` : ""}`)}
+        {line(
+          `  ${st.files.length} files, ${Math.round(st.bytes / 1024)} KiB; installed into your skills, then turned on here`,
+          theme.dim,
+        )}
+        {st.catalog?.terms
+          ? line(
+              `  terms: installing it means you accept ${st.catalog.terms}${st.catalog.beta ? " (beta)" : ""}`,
+              theme.busy,
+            )
+          : null}
+        {line("Install and turn on? [y/n]", theme.busy)}
+      </Box>
+    );
+  }
+  const on = control.on().size;
+  return (
+    <Box flexDirection="column">
+      <Box paddingX={1}>
+        {line(
+          `Search: ${query}▏  (${on} on for this project${trustedLater ? "; trusted, applies on /clear" : ""})`,
+        )}
+      </Box>
+      <ListPicker
+        title={SEARCH_TITLE}
+        items={items}
+        selected={sel}
+        onMove={setSelected}
+        onSelect={() => {}}
+        onCancel={() => {}}
+        rows={SEARCH_ROWS}
+        isActive={false}
+        {...(busy
+          ? { footer: busy.text }
+          : message
+            ? { footer: message }
+            : readOnly
+              ? { footer: "read-only during a run" }
+              : {})}
+      />
+      {items.length === 0 ? <Box paddingX={1}>{line("no skill matches", theme.dim)}</Box> : null}
     </Box>
   );
 }

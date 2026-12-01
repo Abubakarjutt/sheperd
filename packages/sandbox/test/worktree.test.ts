@@ -1,13 +1,30 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { assertCleanRepo, createWorktree, removeWorktree, trustedGitOk } from "../src/index.js";
+import {
+  assertCleanRepo,
+  createWorktree,
+  dirtyList,
+  removeWorktree,
+  trustedGitOk,
+} from "../src/index.js";
 import { git, makeRepo, tmp } from "./helpers.js";
 
 test("refuses_dirty_tree", async () => {
   const dir = makeRepo();
   writeFileSync(join(dir, "new.txt"), "x");
-  await expect(assertCleanRepo(dir)).rejects.toMatchObject({ code: "dirty_tree" });
+  await expect(assertCleanRepo(dir)).rejects.toMatchObject({
+    code: "dirty_tree",
+    message: "working tree has uncommitted or untracked changes: new.txt (untracked)",
+  });
+});
+
+test("dirtyList names each change, then +N more", () => {
+  expect(dirtyList(" M lib/env.ts\n?? lib/a2ui/\nD  old.ts\nR  a.ts -> b.ts\nA  n.ts\n")).toBe(
+    "lib/env.ts (modified), lib/a2ui/ (untracked), old.ts (deleted), a.ts -> b.ts (renamed), n.ts (added)",
+  );
+  const many = Array.from({ length: 11 }, (_, i) => ` M f${i}.ts`).join("\n");
+  expect(dirtyList(many)).toMatch(/f7\.ts \(modified\), \+3 more$/);
 });
 
 test("refuses_non_repo", async () => {
@@ -73,6 +90,15 @@ test("run artifacts under .rewire/runs, worktrees and cache do not make the repo
   await expect(assertCleanRepo(dir)).resolves.toMatchObject({ branch: "main" });
   // Anything else under .rewire (policy) still counts.
   writeFileSync(join(dir, ".rewire", "policy.toml"), "maxFixRounds = 1\n");
+  await expect(assertCleanRepo(dir)).rejects.toMatchObject({ code: "dirty_tree" });
+});
+
+test("an uncommitted root AGENTS.md does not make the repo dirty; a nested one does (#50)", async () => {
+  const dir = makeRepo();
+  writeFileSync(join(dir, "AGENTS.md"), "- Use pnpm.\n");
+  await expect(assertCleanRepo(dir)).resolves.toMatchObject({ branch: "main" });
+  mkdirSync(join(dir, "docs"));
+  writeFileSync(join(dir, "docs", "AGENTS.md"), "x\n");
   await expect(assertCleanRepo(dir)).rejects.toMatchObject({ code: "dirty_tree" });
 });
 

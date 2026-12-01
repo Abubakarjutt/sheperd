@@ -5,13 +5,22 @@ import { Safe } from "./safe.js";
 import { theme } from "./theme.js";
 import { useColumns } from "./use-columns.js";
 
-/** The chat agent's `propose_run`: shows the task and asks once. `y` accepts, `n` dismisses. */
-export function ProposalCard({
-  task,
+/**
+ * The chat agent's `propose_run`: asks once about the task printed just above it in the
+ * transcript (a `proposal` entry). `y` accepts, `n` dismisses. One line, whatever the task's
+ * length, so the live region always fits the terminal.
+ */
+export function ProposalCard({ onAnswer }: { onAnswer: (run: boolean) => void }) {
+  return <ConfirmCard question="Run the task above as a gated task? [y/n]" onAnswer={onAnswer} />;
+}
+
+/** One bordered question about what is printed above it; `y` or `n`, answered once. */
+export function ConfirmCard({
+  question,
   onAnswer,
 }: {
-  task: string;
-  onAnswer: (run: boolean) => void;
+  question: string;
+  onAnswer: (yes: boolean) => void;
 }) {
   const cols = useColumns();
   const done = useRef(false);
@@ -22,9 +31,8 @@ export function ProposalCard({
   });
   return (
     <Box flexDirection="column" borderStyle="round" borderColor={theme.busy}>
-      <Safe>{task}</Safe>
       <Safe wrap="truncate" color={theme.busy}>
-        {fit("Run this as a gated task? [y/n]", Math.max(1, cols - 2))}
+        {fit(question, Math.max(1, cols - 2))}
       </Safe>
     </Box>
   );

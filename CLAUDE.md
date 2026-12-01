@@ -21,7 +21,7 @@ pnpm -r --workspace-concurrency=1 test    # = pnpm test; CI runs tests serially
 pnpm biome check .                        # = pnpm lint (biome is both linter and formatter)
 ```
 
-CI (`.github/workflows/ci.yml`) runs exactly these commands on Ubuntu and macOS, then runs the npm package smoke test (`scripts/npm/build.mjs`, `scripts/npm/smoke.mjs`).
+CI runs these commands on Ubuntu and macOS, split across machines (design decision #49): `.github/workflows/ci.yml` has, per OS, a `packages` job (cargo tests, every package's tests except the pipeline's `test/e2e/` files, then the npm package smoke test with `scripts/npm/build.mjs` and `scripts/npm/smoke.mjs`) and five `e2e` jobs (`vitest run test/e2e --shard=k/5`), all set up by `.github/actions/setup`; `.github/workflows/lint.yml` runs `biome check`. Changes to Markdown, `docs/` or `npm/sheperd/package.json` alone run lint only. The pipeline's end-to-end tests live in `packages/pipeline/test/e2e/` (shared helpers in `helpers.ts`); shards are balanced by file count, so add a new test to the lightest file, or add a file and raise `E2E_SHARDS` and the matrix's `e2e` parts together.
 
 Single package, file or test:
 
@@ -48,7 +48,7 @@ The system tools the gates need at runtime are git, ripgrep, semgrep and gitleak
 
 ## Architecture
 
-Package dependency direction, from bottom to top: `core`, then `web`, `policy` and `providers`, then `sandbox`, `pack-typescript`, `loop` and `skills`, then `index`, then `gates` and `tools`, then `reviewers`, then `pipeline`, then `session`, then `tui`, then `cli`.
+Package dependency direction, from bottom to top: `core`, then `web`, `policy` and `providers`, then `sandbox`, `pack-typescript`, `loop` and `skills`, then `memory` and `index`, then `gates` and `tools`, then `reviewers`, then `pipeline`, then `session`, then `tui`, then `cli`.
 
 - **`core`**: zod schemas (contract, criteria with `kind: change | preserve`, events), `RewireError(code, message, hint)`, run ids, secret redaction, and `fenceUntrusted()`.
   - Errors are identified by a stable snake_case `code` (e.g. `preserve_fails_now`, `ollama_request_dropped`). Tests and docs refer to codes, so treat them as API.
@@ -90,8 +90,12 @@ Package dependency direction, from bottom to top: `core`, then `web`, `policy` a
   - `web.ts` `createWebTools` gives `web_search` and `web_fetch` to the chat, spec and implementer only (never the test-writer, reviewers or verifiers; design decision #38). It is the one sink for web text: `stripControls`, `redact`, an `untrusted_web` fence, policy filtering of result URLs, and a `web_request` audit event per call. Policy also covers the search service's host, and the literal values of configured search keys are refused outgoing and redacted incoming. Its `summary` hook keeps raw arguments out of `tool_call` events, its `storedArguments` hook keeps a refused call's arguments out of the history, and its display-only `ToolResult.preview` lines feed the TUI (`● WebSearch("…")`, `● Fetch(host/path)`). With policy web off (`webOffReason`) there are no tools and the prompts are byte-identical. Faux mode gets no web access.
 - **`reviewers`**: security, spec-compliance and silent-failure reviewers, plus a verifier that tries to refute findings. Findings must cite evidence.
 - **`skills`**: discovers, validates, trusts, hashes and snapshots `SKILL.md` skills.
-  - User skills load automatically (`~/.claude/skills`, `$XDG_CONFIG_HOME/rewire/skills`). Repo skills need trust pinned to a sha256 in `$XDG_CONFIG_HOME/rewire/trusted-skills.json`.
+  - Skills are off by default (design decision #48): one loads only when the user turned it on for the project, in their own `$XDG_CONFIG_HOME/rewire/projects.json` (`activation.ts`). They are found in `~/.claude/skills`, `$XDG_CONFIG_HOME/rewire/skills` and the repo's `.claude/skills`; a repo skill that is on also needs trust pinned to a sha256 in `$XDG_CONFIG_HOME/rewire/trusted-skills.json`.
+  - `catalog-data.ts` lists the official Anthropic and OpenAI skills (regenerate with `scripts/skills-catalog.mjs`); `install.ts` installs from the catalog, GitHub or a local dir after the user confirms; `search.ts` backs `/skills` and `rewire skills`.
   - Skills reach only the chat, spec, test-writer and implementer. Reviewers and the verifier never get them (design decision #30).
+- **`memory`**: the AGENTS.md notes (design decision #50). `$XDG_CONFIG_HOME/rewire/AGENTS.md` (the user's) and `<repo>/AGENTS.md`, which is used only at a sha256 the user approved (`trusted-agents.json`, the skills trust store's format).
+  - `agents-file.ts` parses and renders the file; rewire edits only the `<!-- rewire:learned -->` section and refuses notes that would loosen verification (`loosensVerification`). `store.ts` reads (symlinks only inside the folder), writes atomically under a lock in the config dir, and re-pins after its own edits; it never writes into an unapproved file. `notes.ts` renders the fenced prompt block; `learn.ts` turns a user message into add/remove ops (cue-gated, structured call).
+  - Only the user's own words are learned from (chat messages, `/continue` answers; the CLI's `memory-control.ts`). Notes reach the chat, spec, test-writer and implementer, never reviewers or the verifier. The root `AGENTS.md` is a protected path and is excluded from `dirty_tree`.
 - **`session`**: the chat agent (`read`, `grep`, `find`, `bash` under the sandbox `chat` profile, no writes), session persistence in `.rewire/sessions/`, and the controller that runs one gated pipeline at a time.
   - The chat model is the author model (`routing.spec`).
   - Chat context compaction (design decision #34): a code-checked structured record (`record.ts`, `compactor.ts`, `verify-ops.ts`) replaces old turns past the limit from `trigger.ts`, a read-only `recall` tool searches the full history, and the pipeline never compacts. Only `[user …]` items carry the user's authority; `inferred` items are never instructions. Nothing rendered is stored: a resume rebuilds the context from the stored record, fence id and render budget.
@@ -106,6 +110,7 @@ Package dependency direction, from bottom to top: `core`, then `web`, `policy` a
   - `doctor`'s `index` line (`doctor-index.ts`) checks three things: the grammars and runtime verify and load, the located sandbox binary has `check-paths`, and the store's size and age. An old platform binary gives `✗ index`.
   - `doctor` prints a `web` line (`doctor-web.ts`): the search backend and the env var name it found, never a value, plus the policy state.
   - `run --no-web` adds `[web] enabled = false` as the run-layer policy; the bench passes it on every run.
+  - `run --no-memory` leaves the AGENTS.md notes out (the bench passes it too); `rewire memory [show|trust|remember|forget]` (`memory-command.ts`) and the TUI's `/memory`, `/remember`, `/forget` go through `MemoryControl` (`memory-control.ts`).
   - Exit codes: 0 only when verified, 1 for usage or prerequisite errors, 2 when the run escalates, 130 on a forced quit.
   - `--headless` writes events to stdout and the summary to stderr.
   - `rewire calibrate <model> [--max] [--yes] [--fresh]` measures a model's effective context with planted-fact probes (`calibrate.ts`). It is resumable, never automatic, and needs `--yes` on paid providers. Its exit codes differ from `run`: 0 when complete, 130 on the first Ctrl-C (it stops after the recorded lengths) as well as on a forced quit, and 1 on `calibration_failed` (including the paid gate without `--yes`).

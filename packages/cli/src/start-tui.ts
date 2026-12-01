@@ -9,13 +9,22 @@ import type {
   RunHandle,
   SessionSummary,
 } from "@rewire/session";
-import { resolveSkills, type Skill, type SkillProblem, type SkillSet } from "@rewire/skills";
+import {
+  resolveSkills,
+  type Skill,
+  type SkillProblem,
+  type SkillSet,
+  type StagedSkill,
+  searchSkills,
+} from "@rewire/skills";
 // Type-only: the TUI (Ink, React) is loaded by the caller, only on the interactive path.
 import type {
   InterruptTarget,
   ModelsInfo,
   RoutingControlDep,
   RoutingPick,
+  SkillsChange,
+  SkillsControlDep,
   SkillsInfo,
   TuiDeps,
 } from "@rewire/tui";
@@ -47,6 +56,17 @@ export type StartDeps = {
   createSkillSet: (active: Skill[]) => SkillSet;
   disposeSkillSet: (set: SkillSet) => Promise<void>;
   /**
+   * Skills on for this project (#48), and the means to change them. Unset: the old rule (every
+   * user skill, every trusted repo skill) and no search or install in `/skills`.
+   */
+  skillActivation?: {
+    names: () => Promise<Set<string>>;
+    set: (name: string, on: boolean) => Promise<Set<string>>;
+    stage: (id: string) => Promise<StagedSkill>;
+    install: (staged: StagedSkill) => Promise<{ dir: string }>;
+    discard: (staged: StagedSkill) => Promise<void>;
+  };
+  /**
    * A new (or, with `sessionId`, resumed) ChatSession, on the one SessionStore. `routing`, when
    * given, is a pick's candidate routing (not yet committed): build on it instead of the current.
    */
@@ -67,6 +87,10 @@ export type StartDeps = {
   /** Ink unmounted; also make sure raw mode is off and the cursor is shown. */
   restoreTerminal: () => void;
   doctor?: () => Promise<string>;
+  /** Failure reports for `/report` (#47); see AppProps.reports. */
+  reports?: NonNullable<TuiDeps["reports"]>;
+  /** AGENTS.md memory (#50) for `/memory`, `/remember`, `/forget` and learning; see MemoryDep. */
+  memory?: NonNullable<TuiDeps["memory"]>;
   /** The routing text for `/model` (re-read on each use when a getter). */
   routing?: string | (() => string);
   /**
@@ -164,6 +188,8 @@ export async function startInteractive(d: StartDeps): Promise<number> {
     if (exiting !== undefined) close(exiting);
   };
 
+  /** The names on for this project as last read (`/skills` searches against them). */
+  let onNames = new Set<string>();
   try {
     const resolveNow = async (): Promise<Resolved> => {
       const { skills: found, problems } = await d.discover();
@@ -180,7 +206,9 @@ export async function startInteractive(d: StartDeps): Promise<number> {
           warnings.push(`repo skills not loaded: ${e.code} ${e.message}`);
         }
       }
-      return { found, ...resolveSkills(found, trusted), warnings, trustUnreadable };
+      const on = d.skillActivation ? await d.skillActivation.names() : undefined;
+      if (on !== undefined) onNames = on;
+      return { found, ...resolveSkills(found, trusted, on), warnings, trustUnreadable };
     };
 
     let r = await resolveNow();
@@ -194,7 +222,8 @@ export async function startInteractive(d: StartDeps): Promise<number> {
       });
       closeUi = undefined;
       if (answer === undefined || exiting !== undefined) return exiting ?? 0;
-      if (answer) r = { ...r, ...resolveSkills(r.found, true) };
+      if (answer)
+        r = { ...r, ...resolveSkills(r.found, true, d.skillActivation ? onNames : undefined) };
     }
 
     let set = d.createSkillSet(r.active);
@@ -285,6 +314,34 @@ export async function startInteractive(d: StartDeps): Promise<number> {
       return p;
     };
 
+    const act = d.skillActivation;
+    /** A change to the active skills: refused while busy, else applied by rebuilding the session. */
+    const rebuildOn = async (what: string): Promise<SkillsChange> => {
+      if (activeRun || target?.activity() === "run") {
+        return { ok: false, reason: `${what}; it applies to the next session (a run is active)` };
+      }
+      if (target?.activity() === "turn" || building.size > 0) {
+        return { ok: false, reason: `${what}; it applies after /clear (the chat is busy)` };
+      }
+      const next = await fresh(current.id());
+      return { ok: true, note: `${what} (${onNames.size} on for this project)`, session: next };
+    };
+    const skillsControl: SkillsControlDep | undefined = act && {
+      on: () => onNames,
+      search: (q) => searchSkills(q, info.found, onNames),
+      toggle: async (name, on) => {
+        onNames = await act.set(name, on);
+        return rebuildOn(`${name} is ${on ? "on" : "off"}`);
+      },
+      stage: (id) => act.stage(id),
+      discard: (staged) => act.discard(staged),
+      install: async (staged) => {
+        await act.install(staged);
+        onNames = await act.set(staged.name, true);
+        return rebuildOn(`installed ${staged.name} and turned it on`);
+      },
+    };
+
     const rc = d.routingControl;
     const routingControl: RoutingControlDep | undefined = rc && {
       current: () => rc.current(),
@@ -345,6 +402,9 @@ export async function startInteractive(d: StartDeps): Promise<number> {
       skills: () => info,
       warnings: r.warnings,
       ...(d.doctor ? { doctor: d.doctor } : {}),
+      ...(d.reports ? { reports: d.reports } : {}),
+      ...(d.memory ? { memory: d.memory } : {}),
+      ...(skillsControl ? { skillsControl } : {}),
       ...(d.routing !== undefined ? { routing: d.routing } : {}),
       ...(routingControl ? { routingControl } : {}),
       bindEmit: (l) => {

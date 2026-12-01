@@ -96,7 +96,10 @@ export {
 export { Safe } from "./safe.js";
 export { sanitize } from "./sanitize.js";
 export {
+  hitRow,
   type SkillRow,
+  type SkillsChange,
+  type SkillsControlDep,
   SkillsPicker,
   type SkillsPickerProps,
   skillRows,
@@ -337,6 +340,7 @@ export {
 export { Board, RunView } from "./board-view.js";
 export { CheckpointPanel, type CheckpointPrompt, diffStat } from "./checkpoint.js";
 export { fit, fitClean, fitStartClean } from "./fit.js";
+export type { MemoryDep } from "./memory.js";
 export { ClarifyPanel, ProposalCard } from "./proposal.js";
 export {
   listSkillFiles,

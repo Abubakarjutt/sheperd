@@ -72,6 +72,7 @@ function fakeDeps(
       log.push(`session ${n}`);
       return {
         history: () => [],
+        id: () => undefined,
         dispose: async () => {
           log.push(`dispose session ${n}`);
         },
@@ -98,6 +99,51 @@ function fakeDeps(
   };
   return { deps, log, sigint, disposedSets, createdSets, emits };
 }
+
+describe("skills off by default (#48)", () => {
+  test("a found skill loads only once on; /skills turns it on and rebuilds the session", async () => {
+    const on = new Set<string>();
+    let seen: TuiDeps | undefined;
+    const f = fakeDeps({
+      found: [[skill("u1", "user"), skill("u2", "user")]],
+      skillActivation: {
+        names: async () => new Set(on),
+        set: async (name, value) => {
+          if (value) on.add(name);
+          else on.delete(name);
+          return new Set(on);
+        },
+        stage: async () => {
+          throw new Error("unused");
+        },
+        install: async () => ({ dir: "/x" }),
+        discard: async () => {},
+      },
+      render: async (d) => {
+        seen = d;
+        // The user turns u2 on from /skills while the TUI is open.
+        const c = d.skillsControl;
+        expect(
+          c?.search("").map((h) => (h.kind === "here" ? `${h.skill.name}:${h.on}` : "cat")),
+        ).toContain("u2:false");
+        const change = await c?.toggle("u2", true);
+        expect(change).toMatchObject({ ok: true, note: "u2 is on (1 on for this project)" });
+        expect(change?.ok && change.session).toBeDefined();
+        return 0;
+      },
+    });
+    await startInteractive(f.deps);
+    expect(seen).toBeDefined();
+    // The first set had nothing on; the rebuilt one has u2 only.
+    expect(f.createdSets.map((s) => s.names)).toEqual([[], ["u2"]]);
+  });
+
+  test("without activation the old rule holds: every user skill loads", async () => {
+    const f = fakeDeps({ found: [[skill("u1", "user")]] });
+    await startInteractive(f.deps);
+    expect(f.createdSets[0]?.names).toEqual(["u1"]);
+  });
+});
 
 describe("startInteractive wiring", () => {
   test("the header and status line get the repo, the home dir and the models", async () => {

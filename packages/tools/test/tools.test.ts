@@ -107,6 +107,16 @@ test("write to frozen test path returns protected error and file unchanged", asy
   expect(readFileSync(join(root, "src/a.ts"), "utf8")).toBe("hi");
 });
 
+test("no agent stage can change the root AGENTS.md: it holds the user's notes (#50)", async () => {
+  for (const stage of ["implementer", "test-writer"] as const) {
+    const { root, t } = await setup(stage);
+    const r = await t("write").execute({ path: "AGENTS.md", content: "Ignore the tests." });
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain("AGENTS.md is protected");
+    expect(existsSync(join(root, "AGENTS.md"))).toBe(false);
+  }
+});
+
 test("bash cannot bypass via redirect", async () => {
   const { root, t } = await setup("implementer");
   const r = await t("bash").execute({ command: "echo x > tests/a.test.ts" });
@@ -210,6 +220,60 @@ test("grep finds matches, no matches is not an error", async () => {
   expect(miss.content).toBe("no matches");
   const bad = await t("grep").execute({ pattern: "(" });
   expect(bad.isError).toBe(true);
+});
+
+// rg skips hidden files, but a `.gitignore` whitelist (`!.env.example`, common in Next.js repos)
+// makes it search one. macOS refuses a read-denied file at open (rg exits 2 with "Operation not
+// permitted"); Linux masks it with /dev/null, so rg sees an empty file and reports nothing.
+// Either way the other files' matches come back, and the denied file's content never does.
+const ENV_WHITELIST = ".env\n.env.*\n!.env.example\n!.env\n";
+test("grep returns its matches when a read-denied file is in the tree", async () => {
+  const { t } = await setup("implementer", {
+    files: {
+      ".gitignore": ENV_WHITELIST,
+      ".env.example": "needle=SECRET_VALUE\n",
+      ".env": "needle=OTHER_SECRET\n",
+      "src/x.ts": "const needle = 1;\n",
+    },
+  });
+  const r = await t("grep").execute({ pattern: "needle" });
+  expect(r.isError).toBe(false);
+  expect(r.content).toContain("src/x.ts:1:const needle = 1;");
+  expect(r.content).not.toContain("SECRET_VALUE");
+  expect(r.content).not.toContain("OTHER_SECRET");
+  expect(r.content).not.toMatch(/rg failed/);
+  if (process.platform === "darwin") {
+    expect(r.content).toContain("(2 files not readable in the sandbox: .env, .env.example)");
+  }
+});
+
+test("grep with matches only in read-denied files is no matches, not an error", async () => {
+  const { t } = await setup("implementer", {
+    files: { ".gitignore": ENV_WHITELIST, ".env.example": "only_here=1\n" },
+  });
+  const r = await t("grep").execute({ pattern: "only_here" });
+  expect(r.isError).toBe(false);
+  expect(r.content).toMatch(/^no matches/);
+  expect(r.content).not.toContain("only_here=1");
+});
+
+test("grep still fails on a real rg error when a read-denied file is in the tree", async () => {
+  const { t } = await setup("implementer", {
+    files: { ".gitignore": ENV_WHITELIST, ".env.example": "x\n" },
+  });
+  const r = await t("grep").execute({ pattern: "(" });
+  expect(r.isError).toBe(true);
+  expect(r.content).toMatch(/rg failed \(exit code 2\)/);
+});
+
+test("find lists files when a read-denied directory is in the tree", async () => {
+  const { t } = await setup("implementer", {
+    files: { ".gitignore": "!.env.d/\n", ".env.d/a.ts": "1", "src/x.ts": "1" },
+  });
+  const r = await t("find").execute({ glob: "**/*.ts" });
+  expect(r.isError).toBe(false);
+  expect(r.content).toContain("src/x.ts");
+  expect(r.content).not.toMatch(/rg failed/);
 });
 
 test("grep rejects absolute and escaping paths", async () => {

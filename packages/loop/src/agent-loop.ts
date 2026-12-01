@@ -1,12 +1,26 @@
 // Design adapted from pi-mono packages/agent/src/agent-loop.ts — MIT License, © 2025 Mario Zechner
 import { RewireError } from "@rewire/core";
-import type { ChatMessage, ChatResponse, ToolCall } from "@rewire/providers";
+import {
+  type ChatMessage,
+  type ChatResponse,
+  DEFAULT_CONTEXT_WINDOW,
+  formulaLimit,
+  type ToolCall,
+} from "@rewire/providers";
+import { fitRequest } from "./context-budget.js";
 import type { AgentTool, RunAgentOptions, RunAgentResult, ToolResult } from "./types.js";
 
 const MAX_RESULT_BYTES = 64 * 1024;
 const NO_TEXT = "(no text)";
 const NO_CALL_NUDGE =
   "You indicated a tool call but none was received. Re-issue it, or answer without tools.";
+
+/** Share of the reply timeout a prompt may take to read (#46), as the chat's prefill guard. */
+const READING_SHARE = 0.8;
+/** The reading-time cap never goes below this, so a stage can always send its task. */
+const MIN_READABLE = 8000;
+/** Calls with fewer input tokens say little about reading speed. */
+const MIN_RATE_SAMPLE = 1000;
 
 function truncate(content: string): string {
   const buf = Buffer.from(content, "utf8");
@@ -127,18 +141,80 @@ export async function runAgent(opts: RunAgentOptions): Promise<RunAgentResult> {
     return finish("error", new RewireError(code, msg));
   };
 
+  // The context budget (design decision #42): cleared results by message index, which only
+  // grows (the loop only appends), so the prompt prefix is stable between clearing batches.
+  const budget = opts.context;
+  const specs = tools.map((t) => t.spec);
+  const cleared = new Map<number, string>();
+  let window = DEFAULT_CONTEXT_WINDOW;
+  let windowReads = 0;
+  // The fastest reading speed this run has shown at least (#46): input tokens over a whole call's
+  // time, which also covers writing the reply, so it never overstates how fast the model reads.
+  let readRate: number | undefined;
+  const readWindow = async (): Promise<void> => {
+    windowReads++;
+    try {
+      const w = await (budget as NonNullable<typeof budget>).window();
+      if (Number.isFinite(w) && w > 0) window = w;
+    } catch {
+      // keep the previous window
+    }
+  };
+
   while (true) {
     if (signal?.aborted) return finish("aborted");
     if (turns >= opts.maxTurns) return finish("max_turns");
 
+    let sent: ChatMessage[] = [...messages];
+    let estimated: number | undefined;
+    if (budget) {
+      if (windowReads === 0) await readWindow();
+      try {
+        const limit = Math.min((budget.limit ?? formulaLimit)(window), window);
+        const timeout = budget.replyTimeoutMs;
+        const readable =
+          readRate !== undefined && timeout !== undefined && timeout > 0
+            ? Math.max(MIN_READABLE, Math.floor(readRate * READING_SHARE * (timeout / 1000)))
+            : undefined;
+        const fit = fitRequest({
+          system: opts.system,
+          messages,
+          tools: specs,
+          from: history.length,
+          cleared,
+          agentTools: tools,
+          estimate: (system, m, t) => budget.estimator.estimate(system, m, t),
+          limit,
+          window,
+          ...(readable !== undefined && readable < limit ? { readable } : {}),
+        });
+        sent = fit.messages;
+        estimated = budget.estimator.estimate(opts.system, sent, specs);
+        if (fit.newly > 0) {
+          opts.emit({
+            type: "context_cleared",
+            runId: opts.runId,
+            ts: new Date().toISOString(),
+            stage: opts.stage,
+            cleared: fit.newly,
+            limit: fit.budget.limit,
+            reason: fit.budget.reason,
+          });
+        }
+      } catch (e) {
+        return fail(e, "context_overflow");
+      }
+    }
+
     let res: ChatResponse;
     turns++;
+    const started = Date.now();
     try {
       res = await provider.chat({
         model: opts.model,
         system: opts.system,
-        messages: [...messages],
-        tools: tools.map((t) => t.spec),
+        messages: sent,
+        tools: specs,
         maxTokens: opts.maxTokens ?? 8192,
         ...(signal ? { signal } : {}),
         ...(opts.onText ? { onDelta: opts.onText } : {}),
@@ -150,6 +226,22 @@ export async function runAgent(opts: RunAgentOptions): Promise<RunAgentResult> {
       return fail(e, "loop_provider_error");
     }
     if (signal?.aborted) return finish("aborted");
+    if (budget) {
+      const secs = (Date.now() - started) / 1000;
+      const read = res.usage.inputTokens;
+      if (Number.isFinite(read) && read >= MIN_RATE_SAMPLE && secs > 0) {
+        readRate = Math.max(readRate ?? 0, read / secs);
+      }
+      if (estimated !== undefined) {
+        try {
+          budget.estimator.observe?.(estimated, res.usage.inputTokens);
+        } catch {
+          // an estimator must not break the loop
+        }
+      }
+      // The window the server actually loaded the model with is known now.
+      if (windowReads === 1) await readWindow();
+    }
 
     usage.inputTokens += res.usage.inputTokens;
     usage.outputTokens += res.usage.outputTokens;

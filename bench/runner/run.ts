@@ -62,7 +62,8 @@ type Child = {
 /**
  * The `rewire run` command line for one task. `--no-web` turns web access off as a run-layer
  * policy, which a fixture's `.rewire/policy.toml` cannot loosen: a task must not be solved (or
- * its hidden tests found) online, and runs stay comparable.
+ * its hidden tests found) online, and runs stay comparable. `--no-memory` leaves out the
+ * AGENTS.md notes (#50), so the person running the bench does not steer its runs.
  */
 export function rewireArgs(repo: string, task: Task, o: Pick<BenchOptions, "models">): string[] {
   const args = [
@@ -70,6 +71,7 @@ export function rewireArgs(repo: string, task: Task, o: Pick<BenchOptions, "mode
     "run",
     "--headless",
     "--no-web",
+    "--no-memory",
     "--repo",
     repo,
     "--task-file",

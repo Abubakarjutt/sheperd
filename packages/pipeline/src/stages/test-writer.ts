@@ -27,7 +27,7 @@ import {
   SKIP_TOKEN,
   TestRunError,
 } from "@rewire/gates";
-import { runAgent } from "@rewire/loop";
+import { type ContextBudget, runAgent } from "@rewire/loop";
 import type { TsPack } from "@rewire/pack-typescript";
 import type { Policy } from "@rewire/policy";
 import type { ModelRef, Provider } from "@rewire/providers";
@@ -39,7 +39,9 @@ import {
   TEST_WRITER_CODE_NOTICE,
   TEST_WRITER_CODE_TOOLS,
 } from "@rewire/tools";
+import { withNotes } from "../agents-notes.js";
 import { PACKAGE_ROOT } from "../assets.js";
+import { stageContext } from "../context-budget.js";
 import { authorSkills } from "../skills.js";
 
 const STAGE = "test-writer";
@@ -66,6 +68,8 @@ const SNAPSHOT_RE =
   /\.(?:toMatchSnapshot|toMatchInlineSnapshot|toThrowErrorMatching(?:Inline)?Snapshot)\b/;
 
 export type TestWriterInput = {
+  /** The agent's context budget (#42); default `stageContext(model)`. A seam for tests. */
+  context?: ContextBudget;
   contract: Contract;
   worktree: string;
   baseRef: string;
@@ -77,6 +81,11 @@ export type TestWriterInput = {
   signal?: AbortSignal;
   /** Claude skills: the index and the `skill` tool are added to the writer agent. */
   skills?: SkillSet;
+  /**
+   * The AGENTS.md notes (`renderNotes` from @rewire/memory, design decision #50), appended to
+   * this stage's system prompt. Unset or "": the prompt is unchanged.
+   */
+  agentsNotes?: string;
   /** Required: the stage never invents a policy (#20). */
   policy: Policy;
   /**
@@ -284,8 +293,11 @@ async function execute(
   const basePrompt = buildPrompt(contract, symbols, existingTests);
   const kinds = new Map(contract.criteria.map((c) => [c.id, c.kind]));
   const sk = authorSkills(input.skills, STAGE, input.runId, safeEmit);
-  const system = sk.system(
-    `${writerPrompt()}\n\n${UNTRUSTED_NOTICE}${input.code ? `\n\n${TEST_WRITER_CODE_NOTICE}` : ""}`,
+  const system = withNotes(
+    sk.system(
+      `${writerPrompt()}\n\n${UNTRUSTED_NOTICE}${input.code ? `\n\n${TEST_WRITER_CODE_NOTICE}` : ""}`,
+    ),
+    input.agentsNotes,
   );
 
   const attempt = async (prompt: string): Promise<Analysis> => {
@@ -314,6 +326,7 @@ async function execute(
       },
       runId: input.runId,
       stage: STAGE,
+      context: input.context ?? stageContext(input.model),
       ...(input.signal ? { signal: input.signal } : {}),
     });
     if (result.endedBy === "error") {

@@ -38,6 +38,7 @@ export {
   references,
   type Via,
 } from "./references.js";
+export { rgDeniedOnly } from "./rg.js";
 export {
   codeSearch,
   MAX_SEARCH_RESULTS,

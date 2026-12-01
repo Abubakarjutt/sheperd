@@ -178,6 +178,8 @@ export async function discoverSkills(
       return;
     }
     for (const entry of entries) {
+      // Hidden entries are never skills (and an install in progress copies into `.<name>.installing-*`).
+      if (entry.startsWith(".")) continue;
       const dir = join(root, entry);
       try {
         const s = await load(dir, entry);

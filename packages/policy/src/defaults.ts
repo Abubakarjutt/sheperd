@@ -107,6 +107,8 @@ export const DEFAULT_POLICY: Policy = deepFreeze({
     ".github/**",
     ".rewire/**",
     ".git/**",
+    // The root AGENTS.md is the user's standing notes (#50): no agent stage may change them.
+    "AGENTS.md",
     "**/.gitattributes",
     "**/node_modules/**",
     "**/package-lock.json",

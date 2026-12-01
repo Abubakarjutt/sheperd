@@ -14,7 +14,7 @@ import { runSpecStage, type SpecInput } from "../src/index.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const client = {} as SandboxClient;
-const model = { provider: "ollama", model: "faux" } as const;
+const model = { provider: "faux", model: "faux" } as const;
 
 function contractJson(over: Record<string, unknown> = {}): string {
   return JSON.stringify({

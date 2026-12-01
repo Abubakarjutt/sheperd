@@ -54,6 +54,11 @@ export type RunControllerOptions = {
   skills?: SkillSet;
   /** Web access for the spec and implementer stages (policy still decides). */
   web?: WebAccess;
+  /**
+   * The AGENTS.md notes (`renderNotes` from @rewire/memory, design decision #50) as they are when
+   * a run starts, for its author stages.
+   */
+  agentsNotes?: () => string;
   faux?: boolean;
   seams?: PipelineSeams;
   /** Test seam; defaults to `runPipeline`. */
@@ -125,7 +130,14 @@ export class RunController {
     return this.active;
   }
 
-  start(task: string, opts: { checkpoints: Set<CheckpointKind> }): RunHandle {
+  start(
+    task: string,
+    opts: {
+      checkpoints: Set<CheckpointKind>;
+      /** Continue this escalated run with the user's answer (#45). */
+      resume?: { runId: string; answer: string };
+    },
+  ): RunHandle {
     if (this.active) {
       throw new RewireError(
         "run_in_progress",
@@ -162,6 +174,7 @@ export class RunController {
       settle(slot?.prompt.kind === "clarify" ? null : { action: "stop" });
     };
 
+    const notes = this.opts.agentsNotes?.() ?? "";
     const input: RunPipelineInput = {
       task,
       repo: this.opts.repo,
@@ -177,7 +190,9 @@ export class RunController {
       checkpoint: (checkpoint) =>
         wait<CheckpointDecision>({ kind: "checkpoint", checkpoint }, { action: "stop" }),
       checkpointKinds: kinds,
+      ...(opts.resume ? { resume: opts.resume } : {}),
       ...(this.opts.skills ? { skills: this.opts.skills } : {}),
+      ...(notes ? { agentsNotes: notes } : {}),
       ...(this.opts.web ? { web: this.opts.web } : {}),
       ...(this.opts.faux ? { faux: true } : {}),
       ...(this.opts.ollamaTimeout ? { ollamaTimeout: this.opts.ollamaTimeout } : {}),
