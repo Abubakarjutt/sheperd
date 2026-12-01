@@ -124,6 +124,7 @@ const RUN_ARTIFACTS = [
   ".rewire/cache",
   ".rewire/sessions",
   ".rewire/index",
+  ".rewire/plans",
   "AGENTS.md",
 ].map((p) => `:(exclude,top)${p}`);
 
@@ -230,6 +231,26 @@ export async function createWorktree(
   await mkdir(dirname(path), { recursive: true });
   await gitOk(repo, ["worktree", "add", "-b", branch, path, start]);
   return { path, branch };
+}
+
+/**
+ * A worktree at `start` with no branch (a plan's whole-branch review, design decision #52), under
+ * `.rewire/worktrees/<id>`. Remove it with `removeWorktree`.
+ */
+export async function createDetachedWorktree(
+  repo: string,
+  id: string,
+  start: string,
+): Promise<string> {
+  validateRunId(id);
+  if (!/^[0-9a-f]{40}$/.test(start)) {
+    throw new RewireError("worktree_start_invalid", `not a commit id: ${start}`);
+  }
+  const path = join(repo, ".rewire", "worktrees", id);
+  await ensureExcluded(repo);
+  await mkdir(dirname(path), { recursive: true });
+  await gitOk(repo, ["worktree", "add", "--detach", path, start]);
+  return path;
 }
 
 /** Removes the worktree only; the branch is the run's output and is kept. */

@@ -110,5 +110,54 @@ export const RunEvent = z.discriminatedUnion("type", [
     status: z.enum(["verified", "escalated"]),
     reportPath: z.string(),
   }),
+  /**
+   * Plan events (design decision #52). `runId` is the plan's id; each task's run emits its own
+   * run events (with its own runId) between `plan_task_start` and `plan_task_end`.
+   */
+  z.object({
+    ...base,
+    type: z.literal("plan_start"),
+    title: z.string(),
+    tasks: z.array(z.string()),
+    /** The task the plan starts (or resumes) at, 0-based. */
+    from: z.number().int().nonnegative(),
+  }),
+  z.object({
+    ...base,
+    type: z.literal("plan_task_start"),
+    index: z.number().int().nonnegative(),
+    title: z.string(),
+  }),
+  z.object({
+    ...base,
+    type: z.literal("plan_task_end"),
+    index: z.number().int().nonnegative(),
+    taskRunId: z.string(),
+    status: z.enum(["verified", "escalated"]),
+  }),
+  /** An ambiguity a task's spec stage met, decided by the model instead of asking the user. */
+  z.object({
+    ...base,
+    type: z.literal("plan_ruling"),
+    index: z.number().int().nonnegative(),
+    question: z.string(),
+    ruling: z.string(),
+    why: z.string(),
+    cost: z.string(),
+  }),
+  /** The whole-branch review after the last task: `round` 0 is the first review. */
+  z.object({
+    ...base,
+    type: z.literal("plan_review"),
+    round: z.number().int().nonnegative(),
+    findings: z.number().int().nonnegative(),
+  }),
+  z.object({
+    ...base,
+    type: z.literal("plan_end"),
+    status: z.enum(["verified", "escalated"]),
+    branch: z.string(),
+    reportPath: z.string(),
+  }),
 ]);
 export type RunEvent = z.infer<typeof RunEvent>;

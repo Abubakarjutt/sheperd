@@ -59,6 +59,7 @@ import {
 import {
   assertCleanRepo,
   type CapabilityProfile,
+  createDetachedWorktree,
   createWorktree,
   findSandboxBinary,
   profileFor,
@@ -168,6 +169,12 @@ export type RunPipelineInput = {
    * and frozen tests, re-checked; no spec, test writer or checkpoints. `task` is then the old task.
    */
   resume?: { runId: string; answer: string };
+  /**
+   * The commit the run starts from and diffs against, instead of the repo's HEAD: a plan's next
+   * task starts from the previous task's verified commit (design decision #52). A full commit id.
+   * Ignored by a resumed run, which starts from its old run's frozen tests.
+   */
+  base?: string;
 };
 
 export type RunOutcome = {
@@ -179,6 +186,8 @@ export type RunOutcome = {
   escalation?: EscalationReport;
   /** The failure report's path (#47), when the run escalated for a reason that is a failure. */
   failureReport?: string;
+  /** Set for a plan (design decision #52): `runId` is then the plan's id. */
+  plan?: { title: string; done: number; total: number };
 };
 
 /** Every gate the policy can name, by name. Policy order decides the run order. */
@@ -904,7 +913,7 @@ async function execute(ctx: Ctx): Promise<void> {
   const clean = await assertCleanRepo(repo);
   // A resumed run (#45) starts from the old run's frozen tests; its diffs are against the old base.
   const prior = input.resume ? await loadResumable(repo, input.resume.runId) : undefined;
-  const head = prior?.base ?? clean.head;
+  const head = prior?.base ?? input.base ?? clean.head;
   // I1: every stage needs the sandbox; fail in preflight, before any model call, when it is
   // missing (a test clientFactory supplies its own clients).
   if (!input.seams?.clientFactory) findSandboxBinary();
@@ -914,7 +923,7 @@ async function execute(ctx: Ctx): Promise<void> {
   checkAbort(ctx);
 
   st.stage = "worktree";
-  const wt = await createWorktree(repo, runId, prior?.frozenCommit);
+  const wt = await createWorktree(repo, runId, prior?.frozenCommit ?? input.base);
   st.worktree = wt.path;
   st.branch = wt.branch;
   const worktree = wt.path;
@@ -1400,11 +1409,46 @@ async function review(
   ctx: Ctx,
   a: { worktree: string; frozenCommit: string; contract: Contract },
 ): Promise<{ data: ReviewData; blocking: Finding[] }> {
-  const { input, runId, log } = ctx;
-  const { policy, routing, signal } = input;
+  const { input } = ctx;
+  return reviewDiff(
+    {
+      policy: input.policy,
+      routing: input.routing,
+      task: input.task,
+      runId: ctx.runId,
+      emit: ctx.log.emit,
+      build: ctx.build,
+      providerFor: ctx.providerFor,
+      ...(input.signal ? { signal: input.signal } : {}),
+    },
+    a,
+  );
+}
+
+/** What the review panel and the verifier need, outside a run's context. */
+type ReviewDeps = {
+  policy: Policy;
+  routing: RoleRouting;
+  task: string;
+  runId: string;
+  emit: (e: RunEvent) => void;
+  build: (profile: CapabilityProfile) => SandboxClient;
+  providerFor: (role: Role) => Provider;
+  signal?: AbortSignal;
+};
+
+/** The review panel and the verifier over the worktree's diff against `frozenCommit`. */
+async function reviewDiff(
+  deps: ReviewDeps,
+  a: { worktree: string; frozenCommit: string; contract: Contract },
+): Promise<{ data: ReviewData; blocking: Finding[] }> {
+  const { policy, routing, signal, runId } = deps;
+  const log = { emit: deps.emit };
+  const input = { task: deps.task };
+  const ctx = { providerFor: deps.providerFor };
   const sig = signal ? { signal } : {};
   const escalationReasons: string[] = [];
-  const client = ctx.build(profileFor("review", a.worktree, policy, a.worktree));
+  const client = deps.build(profileFor("review", a.worktree, policy, a.worktree));
   try {
     let diff: DiffSummary;
     let panel: Awaited<ReturnType<typeof runPanel>>;
@@ -1462,5 +1506,52 @@ async function review(
     } catch {
       // ignore
     }
+  }
+}
+
+/**
+ * The whole-branch review of a plan (design decision #52): the review panel and the verifier over
+ * `base..head` of the repo, in a detached worktree at `head` that is removed afterwards. The
+ * contract is every task's criteria together. Returns the upheld blocking findings and the
+ * reasons the review was incomplete (a review that could not run is incomplete, never clean).
+ */
+export async function reviewRange(o: {
+  repo: string;
+  base: string;
+  head: string;
+  contract: Contract;
+  task: string;
+  /** Names the review's events (the plan's id). */
+  runId: string;
+  routing: RoleRouting;
+  providers: (ref: ModelRef) => Provider;
+  policy: Policy;
+  emit: (e: RunEvent) => void;
+  signal?: AbortSignal;
+  seams?: PipelineSeams;
+}): Promise<{ blocking: Finding[]; escalationReasons: string[] }> {
+  const repo = await realpath(o.repo);
+  const factory = o.seams?.clientFactory;
+  const wt = await createDetachedWorktree(repo, `${o.runId}-review`, o.head);
+  try {
+    const { data, blocking } = await reviewDiff(
+      {
+        policy: o.policy,
+        routing: o.routing,
+        task: o.task,
+        runId: o.runId,
+        emit: o.emit,
+        build: (profile) => (factory ? factory(profile) : new SandboxClient(profile)),
+        providerFor: (role) =>
+          retrying(o.providers(o.routing[role]), {
+            ...(o.seams?.retryDelays ? { delays: o.seams.retryDelays } : {}),
+          }),
+        ...(o.signal ? { signal: o.signal } : {}),
+      },
+      { worktree: wt, frozenCommit: o.base, contract: o.contract },
+    );
+    return { blocking, escalationReasons: data.escalationReasons };
+  } finally {
+    await removeWorktree(repo, wt).catch(() => undefined);
   }
 }
