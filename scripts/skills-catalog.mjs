@@ -83,6 +83,7 @@ for (const { publisher, repo, dirs } of SOURCES) {
         '[.[].name] | map(select(test("^LICEN";"i"))) | .[0] // ""',
       );
       let description = frontmatter(md, "description")
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
         .replace(/[\u0000-\u001f\u007f]/g, " ")
         .replace(/\s+/g, " ")
         .trim();
