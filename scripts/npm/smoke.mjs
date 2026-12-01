@@ -3,7 +3,7 @@
 // (`npm i -g --prefix`, the documented install), offline so the registry never takes part, and
 // checks the installed CLI (docs/RELEASING.md):
 //   - `rewire --help` exits 0 and prints the usage;
-//   - `rewire doctor` resolves rewire-sandbox from the installed sheperd-<os>-<arch> package, in
+//   - `rewire doctor` resolves rewire-sandbox from the installed shepherd-ai-<os>-<arch> package, in
 //     both installs (other doctor checks, e.g. a missing semgrep or no models, are not asserted);
 //   - a platform binary whose bytes differ from the ones the bundle recorded is refused;
 //   - the code index works from the bundle: doctor's `index` line verifies the shipped grammars
@@ -57,19 +57,19 @@ const fail = (msg) => {
 const pass = (msg) => process.stdout.write(`smoke: ok   ${msg}\n`);
 
 const target = `${process.platform}-${process.arch}`;
-const platformPkg = `sheperd-${target}`;
+const platformPkg = `shepherd-ai-${target}`;
 const tarballDir = resolve(values.tarballs);
 const tarballs = readdirSync(tarballDir).filter((f) => f.endsWith(".tgz"));
-const sheperdTgz = tarballs.find((f) => /^sheperd-\d/.test(f));
+const cliTgz = tarballs.find((f) => /^shepherd-ai-\d/.test(f));
 const platformTgz = tarballs.find((f) => f.startsWith(`${platformPkg}-`));
-if (!sheperdTgz) fail(`no sheperd-<version>.tgz in ${tarballDir}`);
+if (!cliTgz) fail(`no shepherd-ai-<version>.tgz in ${tarballDir}`);
 if (!platformTgz) fail(`no ${platformPkg}-<version>.tgz in ${tarballDir}`);
 
 if (values.work) mkdirSync(values.work, { recursive: true });
-const work = realpathSync(values.work ?? mkdtempSync(join(tmpdir(), "sheperd-smoke-")));
+const work = realpathSync(values.work ?? mkdtempSync(join(tmpdir(), "shepherd-ai-smoke-")));
 const app = mkdtempSync(join(work, "install-"));
-writeFileSync(join(app, "package.json"), '{ "name": "sheperd-smoke", "private": true }\n');
-// Both tarballs in one install: sheperd's optional dependency on this host's platform package is
+writeFileSync(join(app, "package.json"), '{ "name": "shepherd-ai-smoke", "private": true }\n');
+// Both tarballs in one install: shepherd-ai's optional dependency on this host's platform package is
 // then satisfied by the local tarball. The other platforms' optional packages do not match this
 // host's os/cpu and are skipped, as they are for a user. --offline: a registry copy of the same
 // version (after a release) must never replace the tarball under test.
@@ -83,14 +83,14 @@ const npmInstall = (extra, cwd) =>
       "--no-fund",
       "--no-package-lock",
       ...extra,
-      join(tarballDir, sheperdTgz),
+      join(tarballDir, cliTgz),
       join(tarballDir, platformTgz),
     ],
     { cwd, stdio: "inherit" },
   );
 npmInstall([], app);
 const bin = join(app, "node_modules", ".bin", "rewire");
-pass(`installed ${sheperdTgz} and ${platformTgz} into ${app}`);
+pass(`installed ${cliTgz} and ${platformTgz} into ${app}`);
 
 // A user's environment: no rewire overrides and the caller's PATH. --help and doctor also get a
 // fresh HOME (no models.toml of the caller's); the faux run keeps the caller's HOME, because the
@@ -151,7 +151,7 @@ if (selfcheck.status !== 0 || selfcheck.stdout !== "tui: loaded\n") {
 }
 pass("the bundled TUI (Ink, React, yoga-layout) loads without a TTY");
 
-const bundle = readFileSync(join(app, "node_modules", "sheperd", "dist", "main.js"), "utf8");
+const bundle = readFileSync(join(app, "node_modules", "shepherd-ai", "dist", "main.js"), "utf8");
 // esbuild emits `__require("x")` for an external reached from CommonJS (react-reconciler,
 // scheduler), `from "x"` / `import("x")` from ESM; match all three (no \b before require).
 const UI_PKGS = "react|react-dom|react-reconciler|scheduler|ink|yoga-layout|react-devtools-core";
@@ -232,7 +232,7 @@ const localBinary = doctorFinds(
   );
 }
 
-// The documented install. npm nests the optional platform package under sheperd, or (installed
+// The documented install. npm nests the optional platform package under shepherd-ai, or (installed
 // from a tarball, offline) leaves it a hoisted sibling in the global node_modules.
 const prefix = mkdtempSync(join(work, "global-"));
 npmInstall(["--global", "--prefix", prefix], work);
@@ -240,7 +240,7 @@ const globalModules = join(prefix, "lib", "node_modules");
 doctorFinds(
   join(prefix, "bin", "rewire"),
   [
-    join(globalModules, "sheperd", "node_modules", platformPkg, "rewire-sandbox"),
+    join(globalModules, "shepherd-ai", "node_modules", platformPkg, "rewire-sandbox"),
     join(globalModules, platformPkg, "rewire-sandbox"),
   ],
   "npm i -g --prefix",

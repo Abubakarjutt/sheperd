@@ -18,7 +18,7 @@ export const HINTS: Record<string, string> = {
   ...INSTALL_HINTS,
   git: "install git: https://git-scm.com/downloads",
   "rewire-sandbox":
-    "reinstall sheperd (npm i -g sheperd@next), build it with cargo build -p rewire-sandbox, or set REWIRE_SANDBOX_BIN to the binary",
+    "reinstall shepherd-ai (npm i -g shepherd-ai@next), build it with cargo build -p rewire-sandbox, or set REWIRE_SANDBOX_BIN to the binary",
   "sandbox-exec":
     "sandbox-exec ships with macOS (/usr/bin/sandbox-exec); this system looks damaged",
 };
@@ -63,7 +63,7 @@ const SOURCE_LABEL: Record<SandboxBinary["source"], string> = {
   path: "PATH",
 };
 
-/** `<path> (<where it came from>)`, e.g. `.../rewire-sandbox (platform package sheperd-linux-x64)`. */
+/** `<path> (<where it came from>)`, e.g. `.../rewire-sandbox (platform package shepherd-ai-linux-x64)`. */
 export function describeSandboxBinary(b: SandboxBinary): string {
   const from = b.detail ? `${SOURCE_LABEL[b.source]} ${b.detail}` : SOURCE_LABEL[b.source];
   return `${b.path} (${from})`;

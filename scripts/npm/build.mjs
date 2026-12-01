@@ -4,14 +4,14 @@
 //   node scripts/npm/build.mjs sandbox
 //       cargo build --release of rewire-sandbox into target/npm/, with local paths remapped so
 //       the binary does not embed the build machine's home or checkout path.
-//   node scripts/npm/build.mjs sheperd  [--out dir] [--all-platforms]
-//       Bundles packages/cli/dist/main.js (run `pnpm -r build` first) into <out>/sheperd/,
+//   node scripts/npm/build.mjs shepherd-ai  [--out dir] [--all-platforms]
+//       Bundles packages/cli/dist/main.js (run `pnpm -r build` first) into <out>/shepherd-ai/,
 //       recording the sha256 of every platform binary already staged in <out> (stage them
 //       first); the installed CLI refuses a platform binary that does not match.
 //       --all-platforms (release) requires all four.
 //   node scripts/npm/build.mjs platform [--target <os>-<arch>] [--binary <path>] [--out dir]
 //       Stages the prebuilt rewire-sandbox (default: the `sandbox` output) as
-//       <out>/sheperd-<os>-<arch>/. The target defaults to this host; the binary's own header
+//       <out>/shepherd-ai-<os>-<arch>/. The target defaults to this host; the binary's own header
 //       must match it. Also writes THIRD_PARTY_LICENSES.md for the Rust crates linked in.
 //   node scripts/npm/build.mjs check    [--out dir]
 //       Runs pack's file-list and local-path checks on every staged package, without packing
@@ -41,7 +41,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const MANIFEST = join(ROOT, "npm", "sheperd", "package.json");
+const MANIFEST = join(ROOT, "npm", "shepherd-ai", "package.json");
 const ENTRY = join(ROOT, "packages", "cli", "dist", "main.js");
 const SANDBOX_TARGET_DIR = join(ROOT, "target", "npm");
 const SANDBOX_BINARY = join(SANDBOX_TARGET_DIR, "release", "rewire-sandbox");
@@ -58,7 +58,7 @@ const sha256 = (file) => createHash("sha256").update(readFileSync(file)).digest(
 function stagedHashes(out) {
   const hashes = {};
   for (const t of Object.keys(TARGETS)) {
-    const bin = join(out, `sheperd-${t}`, "rewire-sandbox");
+    const bin = join(out, `shepherd-ai-${t}`, "rewire-sandbox");
     if (existsSync(bin)) hashes[t] = sha256(bin);
   }
   return hashes;
@@ -73,19 +73,19 @@ const writeJson = (p, v) => writeFileSync(p, `${JSON.stringify(v, null, 2)}\n`);
 const npm = (args, cwd) =>
   execFileSync("npm", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
 
-/** The committed sheperd manifest, checked: every platform package pinned to its own version. */
+/** The committed shepherd-ai manifest, checked: every platform package pinned to its own version. */
 function manifest() {
   const m = readJson(MANIFEST);
-  const want = Object.keys(TARGETS).map((t) => `sheperd-${t}`);
+  const want = Object.keys(TARGETS).map((t) => `shepherd-ai-${t}`);
   const got = Object.keys(m.optionalDependencies ?? {}).sort();
   if (JSON.stringify(got) !== JSON.stringify([...want].sort())) {
     fail(`optionalDependencies must be exactly ${want.join(", ")}; got ${got.join(", ")}`);
   }
   for (const [name, v] of Object.entries(m.optionalDependencies)) {
-    if (v !== m.version) fail(`${name} is pinned to ${v}, not to sheperd's ${m.version}`);
+    if (v !== m.version) fail(`${name} is pinned to ${v}, not to shepherd-ai's ${m.version}`);
   }
   if (m.dependencies && Object.keys(m.dependencies).length > 0) {
-    fail("sheperd bundles its dependencies; the manifest must not list any");
+    fail("shepherd-ai bundles its dependencies; the manifest must not list any");
   }
   return m;
 }
@@ -132,7 +132,7 @@ function licenseText(dir) {
 
 /**
  * Ink imports `react-devtools-core` (an optional peer it loads only when DEV=true and the package
- * resolves) from its devtools module. sheperd does not ship it: left unresolved the build fails,
+ * resolves) from its devtools module. shepherd-ai does not ship it: left unresolved the build fails,
  * and a plain `external` leaves a static import that crashes the bundle on load
  * (ERR_MODULE_NOT_FOUND). Replace it with an inert stub; {@link inkDevtoolsOff} makes Ink's
  * devtools branch dead code, so neither the stub nor Ink's devtools module ever runs.
@@ -142,9 +142,9 @@ const stubDevtools = {
   setup(b) {
     b.onResolve({ filter: /^react-devtools-core$/ }, (a) => ({
       path: a.path,
-      namespace: "sheperd-stub",
+      namespace: "shepherd-ai-stub",
     }));
-    b.onLoad({ filter: /.*/, namespace: "sheperd-stub" }, () => ({
+    b.onLoad({ filter: /.*/, namespace: "shepherd-ai-stub" }, () => ({
       contents: "export default { initialize() {}, connectToDevTools() {} };\n",
       loader: "js",
     }));
@@ -174,7 +174,7 @@ const inkDevtoolsOff = {
   },
 };
 
-async function buildSheperd(out, allPlatforms) {
+async function buildShepherdAi(out, allPlatforms) {
   const m = manifest();
   const hashes = stagedHashes(out);
   const missing = Object.keys(TARGETS).filter((t) => !hashes[t]);
@@ -184,7 +184,7 @@ async function buildSheperd(out, allPlatforms) {
   if (allPlatforms && missing.length > 0)
     fail(`platform packages not staged: ${missing.join(", ")}`);
   if (!existsSync(ENTRY)) fail(`${relative(ROOT, ENTRY)} is missing: run pnpm -r build first`);
-  const dest = join(out, "sheperd");
+  const dest = join(out, "shepherd-ai");
   rmSync(dest, { recursive: true, force: true });
   mkdirSync(join(dest, "dist"), { recursive: true });
 
@@ -208,7 +208,7 @@ async function buildSheperd(out, allPlatforms) {
     plugins: [stubDevtools, inkDevtoolsOff],
     // CommonJS dependencies call require() on node builtins; give the ESM bundle one.
     banner: {
-      js: 'import { createRequire as __sheperdRequire } from "node:module";\nconst require = __sheperdRequire(import.meta.url);',
+      js: 'import { createRequire as __shepherdRequire } from "node:module";\nconst require = __shepherdRequire(import.meta.url);',
     },
   });
 
@@ -220,7 +220,7 @@ async function buildSheperd(out, allPlatforms) {
   const workspace = new Set();
   for (const input of Object.keys(result.metafile.inputs)) {
     if (input.startsWith("<define:")) continue; // an object `define`, not a file
-    if (input.startsWith("sheperd-stub:")) continue; // stubDevtools: no file, nothing bundled
+    if (input.startsWith("shepherd-ai-stub:")) continue; // stubDevtools: no file, nothing bundled
     const abs = resolve(ROOT, input);
     const root = pkgRootOf(abs);
     const pkg = readJson(join(root, "package.json"));
@@ -246,7 +246,7 @@ async function buildSheperd(out, allPlatforms) {
   const notices = [
     "# Third-party software bundled in dist/main.js",
     "",
-    "sheperd bundles the following packages. Their licenses follow.",
+    "shepherd-ai bundles the following packages. Their licenses follow.",
   ];
   const byNameVersion = ([a], [b]) => a.localeCompare(b, "en", { numeric: true });
   for (const [id, { pkg, root }] of [...third.entries()].sort(byNameVersion)) {
@@ -263,7 +263,7 @@ async function buildSheperd(out, allPlatforms) {
   const head = readFileSync(join(dest, "dist", "main.js"), "utf8").slice(0, 40);
   if (!head.startsWith("#!/usr/bin/env node\n")) fail("the bundle lost its #! line");
   process.stdout.write(
-    `staged ${relative(process.cwd(), dest) || dest} (sheperd ${m.version}; bundled ${third.size} third-party packages)\n`,
+    `staged ${relative(process.cwd(), dest) || dest} (shepherd-ai ${m.version}; bundled ${third.size} third-party packages)\n`,
   );
   for (const [t, h] of Object.entries(hashes)) process.stdout.write(`  sandbox sha256 ${t} ${h}\n`);
 }
@@ -363,7 +363,7 @@ function buildPlatform(out, target, binary) {
   }
   checkBinary(binary, target);
   const [os, cpu] = target.split("-");
-  const name = `sheperd-${target}`;
+  const name = `shepherd-ai-${target}`;
   const dest = join(out, name);
   rmSync(dest, { recursive: true, force: true });
   mkdirSync(dest, { recursive: true });
@@ -374,7 +374,7 @@ function buildPlatform(out, target, binary) {
   writeJson(join(dest, "package.json"), {
     name,
     version: m.version,
-    description: `The prebuilt rewire-sandbox binary for sheperd on ${os} ${cpu}. Install sheperd, not this.`,
+    description: `The prebuilt rewire-sandbox binary for shepherd-ai on ${os} ${cpu}. Install shepherd-ai, not this.`,
     license: m.license,
     repository: m.repository,
     homepage: m.homepage,
@@ -393,7 +393,7 @@ function buildPlatform(out, target, binary) {
 
 /** Paths a package may contain, beyond package.json (always included by npm). */
 const ALLOWED = {
-  sheperd: [
+  "shepherd-ai": [
     /^README\.md$/,
     /^LICENSE$/,
     /^NOTICE$/,
@@ -414,7 +414,7 @@ const LEAKS = [ROOT, homedir()].filter((s) => s.length > 1);
 
 function checkPack(dir) {
   const pkg = readJson(join(dir, "package.json"));
-  const kind = pkg.name === "sheperd" ? "sheperd" : "platform";
+  const kind = pkg.name === "shepherd-ai" ? "shepherd-ai" : "platform";
   const [report] = JSON.parse(npm(["pack", "--dry-run", "--json", "--ignore-scripts"], dir));
   const problems = [];
   const paths = report.files.map((f) => f.path).filter((p) => p !== "package.json");
@@ -422,7 +422,7 @@ function checkPack(dir) {
     if (!ALLOWED[kind].some((re) => re.test(p))) problems.push(`unexpected file ${p}`);
   }
   const must =
-    kind === "sheperd"
+    kind === "shepherd-ai"
       ? [
           "dist/main.js",
           "LICENSE",
@@ -458,17 +458,19 @@ function checkPack(dir) {
 
 /** The bundle must record the sha256 of every platform binary packed with it. */
 function checkBundleHashes(out) {
-  const bundle = readFileSync(join(out, "sheperd", "dist", "main.js"), "utf8");
+  const bundle = readFileSync(join(out, "shepherd-ai", "dist", "main.js"), "utf8");
   for (const [t, h] of Object.entries(stagedHashes(out))) {
     if (!bundle.includes(`"${t}": "${h}"`) && !bundle.includes(`"${t}":"${h}"`)) {
-      fail(`the sheperd bundle does not record sha256 ${h} for sheperd-${t}; rebuild sheperd`);
+      fail(
+        `the shepherd-ai bundle does not record sha256 ${h} for shepherd-ai-${t}; rebuild shepherd-ai`,
+      );
     }
   }
 }
 
 function stagedDirs(out) {
   return readdirSync(out)
-    .filter((d) => d === "sheperd" || d.startsWith("sheperd-"))
+    .filter((d) => d === "shepherd-ai" || d.startsWith("shepherd-ai-"))
     .map((d) => join(out, d));
 }
 
@@ -477,10 +479,10 @@ function pack(out, allPlatforms) {
   rmSync(dest, { recursive: true, force: true });
   mkdirSync(dest, { recursive: true });
   const dirs = stagedDirs(out);
-  if (!dirs.some((d) => d.endsWith(`${sep}sheperd`))) fail(`no staged sheperd in ${out}`);
+  if (!dirs.some((d) => d.endsWith(`${sep}shepherd-ai`))) fail(`no staged shepherd-ai in ${out}`);
   checkBundleHashes(out);
   if (allPlatforms) {
-    const missing = Object.keys(TARGETS).filter((t) => !existsSync(join(out, `sheperd-${t}`)));
+    const missing = Object.keys(TARGETS).filter((t) => !existsSync(join(out, `shepherd-ai-${t}`)));
     if (missing.length > 0) fail(`platform packages not staged: ${missing.join(", ")}`);
   }
   for (const d of dirs) {
@@ -506,8 +508,8 @@ switch (positionals[0]) {
   case "sandbox":
     buildSandbox();
     break;
-  case "sheperd":
-    await buildSheperd(out, values["all-platforms"]);
+  case "shepherd-ai":
+    await buildShepherdAi(out, values["all-platforms"]);
     break;
   case "check": {
     const dirs = stagedDirs(out);
@@ -523,6 +525,6 @@ switch (positionals[0]) {
     break;
   default:
     fail(
-      "usage: build.mjs sandbox|sheperd|platform|check|pack [--out dir] [--target os-arch] [--binary path] [--all-platforms]",
+      "usage: build.mjs sandbox|shepherd-ai|platform|check|pack [--out dir] [--target os-arch] [--binary path] [--all-platforms]",
     );
 }

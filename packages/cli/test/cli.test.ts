@@ -441,8 +441,8 @@ describe("process", () => {
   });
 
   test("doctor reports a binary from the installed platform package", async () => {
-    const root = join(tmp(), "node_modules", "sheperd");
-    const name = platformPackageName(process.platform, process.arch) ?? "sheperd-linux-x64";
+    const root = join(tmp(), "node_modules", "shepherd-ai");
+    const name = platformPackageName(process.platform, process.arch) ?? "shepherd-ai-linux-x64";
     const pkg = join(root, "node_modules", name);
     mkdirSync(pkg, { recursive: true });
     writeFileSync(join(pkg, "package.json"), JSON.stringify({ name, version: "0.1.0-beta.1" }));

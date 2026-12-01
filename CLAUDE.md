@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 rewire is an anti-slop coding harness. It turns a task into a contract, writes the tests first and freezes them, then has a model implement against those tests inside a sandbox. It commits a result to the branch `rewire/<runId>` only after hard gates and an independent multi-model review pass. It is a TypeScript pnpm monorepo (`packages/*`, plus `bench`) with one Rust crate (`crates/rewire-sandbox`).
 
-On npm it's published as **`sheperd`** (the CLI binary is `rewire`), with per-platform sandbox packages `sheperd-<os>-<arch>`.
+On npm it's published as **`shepherd-ai`** (the CLI binary is `rewire`), with per-platform sandbox packages `shepherd-ai-<os>-<arch>`.
 
 Design rationale lives in `docs/DESIGN-DECISIONS.md`, as a numbered decision table that also covers decisions from live runs. Read it before changing pipeline behaviour, and add a numbered entry when you make a new design decision.
 
@@ -21,7 +21,7 @@ pnpm -r --workspace-concurrency=1 test    # = pnpm test; CI runs tests serially
 pnpm biome check .                        # = pnpm lint (biome is both linter and formatter)
 ```
 
-CI runs these commands on Ubuntu and macOS, split across machines (design decision #49): `.github/workflows/ci.yml` has, per OS, a `packages` job (cargo tests, every package's tests except the pipeline's `test/e2e/` files, then the npm package smoke test with `scripts/npm/build.mjs` and `scripts/npm/smoke.mjs`) and five `e2e` jobs (`vitest run test/e2e --shard=k/5`), all set up by `.github/actions/setup`; `.github/workflows/lint.yml` runs `biome check`. Changes to Markdown, `docs/` or `npm/sheperd/package.json` alone run lint only. The pipeline's end-to-end tests live in `packages/pipeline/test/e2e/` (shared helpers in `helpers.ts`); shards are balanced by file count, so add a new test to the lightest file, or add a file and raise `E2E_SHARDS` and the matrix's `e2e` parts together.
+CI runs these commands on Ubuntu and macOS, split across machines (design decision #49): `.github/workflows/ci.yml` has, per OS, a `packages` job (cargo tests, every package's tests except the pipeline's `test/e2e/` files, then the npm package smoke test with `scripts/npm/build.mjs` and `scripts/npm/smoke.mjs`) and five `e2e` jobs (`vitest run test/e2e --shard=k/5`), all set up by `.github/actions/setup`; `.github/workflows/lint.yml` runs `biome check`. Changes to Markdown, `docs/` or `npm/shepherd-ai/package.json` alone run lint only. The pipeline's end-to-end tests live in `packages/pipeline/test/e2e/` (shared helpers in `helpers.ts`); shards are balanced by file count, so add a new test to the lightest file, or add a file and raise `E2E_SHARDS` and the matrix's `e2e` parts together.
 
 Single package, file or test:
 
@@ -72,7 +72,7 @@ Package dependency direction, from bottom to top: `core`, then `web`, `policy` a
   - Ollama serves one request at a time per model. The reply timeout is `REWIRE_OLLAMA_TIMEOUT_S`, else `[providers.ollama] timeout_s` in models.toml, else 900 s (`resolveOllamaTimeout` says which). A streamed reply gets it only until its first chunk, then a 120 s idle timeout (design decision #37).
   - Streaming is opt-in via `onDelta`. Without it a provider sends the same non-streamed request as before; only the TUI chat passes it (design decision #33).
 - **`sandbox`** (TS) wraps **`crates/rewire-sandbox`** (Rust). All agent writes and command execution go through it: bubblewrap on Linux, `sandbox-exec` profiles on macOS.
-  - The CLI's binary lookup order (`REWIRE_SANDBOX_BIN`, then the checkout's `target/`, then the sha256-pinned `sheperd-<os>-<arch>` package, then `PATH`) is security-relevant and documented in the README. Keep the two in sync.
+  - The CLI's binary lookup order (`REWIRE_SANDBOX_BIN`, then the checkout's `target/`, then the sha256-pinned `shepherd-ai-<os>-<arch>` package, then `PATH`) is security-relevant and documented in the README. Keep the two in sync.
 - **`index`**: the code index. Tree-sitter (WASM) parses TypeScript, TSX, JavaScript, Python, Go, Rust and Java into per-file records (definitions, call references, imports, doc comments), keyed by content hash and stored under `.rewire/index/`.
   - Grammars and the `web-tree-sitter.wasm` runtime are vendored in `packages/index/grammars/` and refused unless they match `SHA256SUMS` (`binary_missing`, like the sandbox pin). `Parser.init` gets the verified runtime bytes (`wasmBinary`). Queries are in `packages/index/queries/*.scm`. In the npm bundle, both directories ship under `assets/index/` (`assetsFor`, via `assetRoot`). A web-tree-sitter bump has to re-copy the runtime `.wasm`, and a test checks it.
   - It indexes `git ls-files --cached --others --exclude-standard`, minus symlinks, any path reached through a symlinked directory, binary files, files over 1 MB, and whatever the sandbox binary denies reading. That last decision comes from one `rewire-sandbox check-paths` run per refresh, under the `readDeny` of the `profileFor` profiles. There is no TypeScript matcher, and verdicts are never cached. Without the binary, the index refuses to index.
@@ -122,7 +122,7 @@ Package dependency direction, from bottom to top: `core`, then `web`, `policy` a
 
 The `release.yml` workflow is triggered by a `v*` tag and publishes with npm Trusted Publishing (OIDC, no token) under the `next` dist-tag. A required reviewer gates it through the `npm-publish` environment.
 
-The version to release is `npm/sheperd/package.json`'s version together with its four `optionalDependencies` pins, which must match. A release is a version-bump PR (that file plus `docs/RELEASING.md` and the checklist), then a tag on the merge commit. See `docs/RELEASING.md`.
+The version to release is `npm/shepherd-ai/package.json`'s version together with its four `optionalDependencies` pins, which must match. A release is a version-bump PR (that file plus `docs/RELEASING.md` and the checklist), then a tag on the merge commit. See `docs/RELEASING.md`.
 
 ## Code navigation
 

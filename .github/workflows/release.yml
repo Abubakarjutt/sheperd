@@ -1,7 +1,7 @@
 name: release
 
-# Publishes sheperd and its four sheperd-<os>-<arch> sandbox packages to npm (docs/RELEASING.md).
-# Publishes only from a v* tag whose version matches npm/sheperd/package.json: on the tag push,
+# Publishes shepherd-ai and its four shepherd-ai-<os>-<arch> sandbox packages to npm (docs/RELEASING.md).
+# Publishes only from a v* tag whose version matches npm/shepherd-ai/package.json: on the tag push,
 # or on a manual dispatch from that tag with dry-run unticked. Every other run (a dry-run
 # dispatch, or a pull request that touches the packaging) builds, packs and smoke-tests only.
 on:
@@ -53,13 +53,13 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           DRY_RUN: ${{ inputs.dry-run }}
         run: |
-          version=$(node -p 'require("./npm/sheperd/package.json").version')
+          version=$(node -p 'require("./npm/shepherd-ai/package.json").version')
           echo "version=$version" >> "$GITHUB_OUTPUT"
           tag=""
           if [ "$REF_TYPE" = tag ]; then
             tag="$REF_NAME"
             if [ "$tag" != "v$version" ]; then
-              echo "::error::tag $tag does not match npm/sheperd/package.json version $version"
+              echo "::error::tag $tag does not match npm/shepherd-ai/package.json version $version"
               exit 1
             fi
           fi
@@ -74,7 +74,7 @@ jobs:
             publish=true
           fi
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "sheperd $version: publish=$publish (event $EVENT, ref ${REF_TYPE}:${REF_NAME})"
+          echo "shepherd-ai $version: publish=$publish (event $EVENT, ref ${REF_TYPE}:${REF_NAME})"
 
   sandbox:
     name: sandbox (${{ matrix.target }})
@@ -122,12 +122,12 @@ jobs:
       - name: Build rewire-sandbox --release (local paths remapped)
         run: node scripts/npm/build.mjs sandbox
 
-      - name: Stage sheperd-${{ matrix.target }}
+      - name: Stage shepherd-ai-${{ matrix.target }}
         run: |
           node scripts/npm/build.mjs platform --target "${{ matrix.target }}" --out dist-npm
-          ./dist-npm/sheperd-${{ matrix.target }}/rewire-sandbox --version
+          ./dist-npm/shepherd-ai-${{ matrix.target }}/rewire-sandbox --version
           if [ "$RUNNER_OS" = Linux ]; then
-            need=$(objdump -T "dist-npm/sheperd-${{ matrix.target }}/rewire-sandbox" \
+            need=$(objdump -T "dist-npm/shepherd-ai-${{ matrix.target }}/rewire-sandbox" \
               | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
             echo "the binary needs glibc $need or newer"
             # README promises glibc 2.35 (Ubuntu 22.04, Debian 12 has 2.36).
@@ -141,12 +141,12 @@ jobs:
           # (this home directory and checkout) are known.
           node scripts/npm/build.mjs check --out dist-npm
           # upload-artifact drops the executable bit; a tar keeps it.
-          tar -C dist-npm -cf "sheperd-${{ matrix.target }}.tar" "sheperd-${{ matrix.target }}"
+          tar -C dist-npm -cf "shepherd-ai-${{ matrix.target }}.tar" "shepherd-ai-${{ matrix.target }}"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sandbox-${{ matrix.target }}
-          path: sheperd-${{ matrix.target }}.tar
+          path: shepherd-ai-${{ matrix.target }}.tar
           if-no-files-found: error
           retention-days: 7
 
@@ -180,7 +180,7 @@ jobs:
         run: mkdir -p dist-npm && for f in artifacts/*.tar; do tar -xf "$f" -C dist-npm; done
 
       # After the binaries: the bundle records each one's sha256 and refuses any other.
-      - run: node scripts/npm/build.mjs sheperd --all-platforms --out dist-npm
+      - run: node scripts/npm/build.mjs shepherd-ai --all-platforms --out dist-npm
 
       - name: Check and pack all five packages
         run: node scripts/npm/build.mjs pack --all-platforms --out dist-npm
@@ -204,7 +204,7 @@ jobs:
         run: |
           set -euo pipefail
           npm install -g "npm@$NPM_VERSION"
-          for name in sheperd-darwin-arm64 sheperd-darwin-x64 sheperd-linux-x64 sheperd-linux-arm64 sheperd; do
+          for name in shepherd-ai-darwin-arm64 shepherd-ai-darwin-x64 shepherd-ai-linux-x64 shepherd-ai-linux-arm64 shepherd-ai; do
             npm publish "./tarballs/$name-$VERSION.tgz" --access public --tag next --dry-run
           done
 
@@ -262,13 +262,13 @@ jobs:
 
       # A version already on the registry is skipped only when it is byte-for-byte these
       # tarballs (a re-run after a partial publish). Anything else, e.g. a squatted or hijacked
-      # sheperd-<os>-<arch>@<version>, fails the job before sheperd is published.
-      - name: npm publish (platform packages first, then sheperd) with --tag next
+      # shepherd-ai-<os>-<arch>@<version>, fails the job before shepherd-ai is published.
+      - name: npm publish (platform packages first, then shepherd-ai) with --tag next
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          packages="sheperd-darwin-arm64 sheperd-darwin-x64 sheperd-linux-x64 sheperd-linux-arm64 sheperd"
+          packages="shepherd-ai-darwin-arm64 shepherd-ai-darwin-x64 shepherd-ai-linux-x64 shepherd-ai-linux-arm64 shepherd-ai"
           local_sri() { echo "sha512-$(openssl dgst -sha512 -binary "tarballs/$1-$VERSION.tgz" | openssl base64 -A)"; }
           # Prints the registry's dist.integrity for $1@$VERSION, or nothing when it is not
           # published; any other registry error fails.

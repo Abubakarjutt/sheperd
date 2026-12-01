@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/sheperd"><img alt="npm" src="https://img.shields.io/npm/v/sheperd?label=npm%20%C2%B7%20sheperd&color=3ee6b0&labelColor=0b1020"></a>
+  <a href="https://www.npmjs.com/package/shepherd-ai"><img alt="npm" src="https://img.shields.io/npm/v/shepherd-ai?label=npm%20%C2%B7%20shepherd-ai&color=3ee6b0&labelColor=0b1020"></a>
   <a href="https://github.com/Abubakarjutt/sheperd/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Abubakarjutt/sheperd/actions/workflows/ci.yml/badge.svg"></a>
   <img alt="Platforms: macOS and Linux" src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux-7cb4ff?labelColor=0b1020">
   <img alt="Models: Claude, OpenAI, Ollama" src="https://img.shields.io/badge/models-Claude%20%C2%B7%20OpenAI%20%C2%B7%20Ollama-f6b94c?labelColor=0b1020">
@@ -55,7 +55,7 @@ those can reach your branch on the model's word alone.
 **1. Install** rewire (Node.js 22 or newer) and the tools its gates use:
 
 ```sh
-npm i -g sheperd                 # the package is "sheperd"; the command is "rewire"
+npm i -g shepherd-ai            # the package is "shepherd-ai"; the command is "rewire"
 
 # macOS
 brew install ripgrep semgrep gitleaks
@@ -1363,17 +1363,20 @@ layers only ever tighten: built-in, then organisation, then repository, then run
 
 ### From npm
 
-rewire is published to npm as the package **`sheperd`** (a v0.1 beta). The command it installs
+rewire is published to npm as the package **`shepherd-ai`** (a v0.1 beta). The command it installs
 is `rewire`:
 
 ```sh
-npm i -g sheperd
+npm i -g shepherd-ai
 rewire doctor
 ```
 
+Until `0.1.0-beta.6` the package was named `sheperd`. If you installed it, remove it first, because
+both install the `rewire` command: `npm rm -g sheperd && npm i -g shepherd-ai`.
+
 The package carries the CLI as one bundled file plus a prebuilt `rewire-sandbox` for your
 platform, which npm installs automatically as an optional dependency
-(`sheperd-darwin-arm64`, `sheperd-darwin-x64`, `sheperd-linux-x64` or `sheperd-linux-arm64`).
+(`shepherd-ai-darwin-arm64`, `shepherd-ai-darwin-x64`, `shepherd-ai-linux-x64` or `shepherd-ai-linux-arm64`).
 Supported platforms: macOS on Apple silicon or Intel, and Linux on x64 or arm64 with glibc 2.35
 or newer (Ubuntu 22.04, Debian 12 or later; musl distributions such as Alpine are not supported).
 Windows is not supported. If your npm install skips optional dependencies
@@ -1425,7 +1428,7 @@ The CLI looks for the sandbox binary in this order:
 1. `REWIRE_SANDBOX_BIN` (a missing file is an error, never a fall-through);
 2. the newer of `target/release/` and `target/debug/` in the checkout (source builds only; the npm
    package never looks for a checkout);
-3. the `sheperd-<os>-<arch>` package installed next to the CLI (only there: never via `NODE_PATH`
+3. the `shepherd-ai-<os>-<arch>` package installed next to the CLI (only there: never via `NODE_PATH`
    or other global folders). Its binary must match the sha256 recorded in the npm bundle at
    build time; a package whose binary is missing, not executable, modified, or of a different
    version than the CLI is an error, never a fall-through;

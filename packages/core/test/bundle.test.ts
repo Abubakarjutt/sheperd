@@ -12,9 +12,9 @@ test("assetRoot is the package directory above dist/ when running from source", 
   expect(assetRoot("pipeline", mod)).toBe(join("/x", "packages", "pipeline"));
 });
 
-test("assetRoot in the sheperd bundle is assets/<package>/ next to dist/", () => {
-  const mod = pathToFileURL(join("/g", "node_modules", "sheperd", "dist", "main.js")).href;
+test("assetRoot in the shepherd-ai bundle is assets/<package>/ next to dist/", () => {
+  const mod = pathToFileURL(join("/g", "node_modules", "shepherd-ai", "dist", "main.js")).href;
   expect(assetRoot("pipeline", mod, "0.1.0-beta.1")).toBe(
-    join("/g", "node_modules", "sheperd", "assets", "pipeline"),
+    join("/g", "node_modules", "shepherd-ai", "assets", "pipeline"),
   );
 });
