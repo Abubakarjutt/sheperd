@@ -49,6 +49,7 @@ import { RoutingControl } from "./routing-control.js";
 import {
   createRoutedProviders,
   FAUX_WARNING,
+  loadPlanFile,
   ollamaTimeoutOption,
   providerFactory,
   resolveModels,
@@ -314,6 +315,7 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
         ...(faux ? { faux: true } : {}),
       }),
     memory,
+    loadPlan: (path) => loadPlanFile(resolve(repo, path)),
     reports: {
       issueRepo: ISSUE_REPO,
       read: (runId) => readFailureReport(repo, runId),

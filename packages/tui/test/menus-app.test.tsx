@@ -131,7 +131,7 @@ describe("/ command menu", () => {
     v.stdin.write("/");
     await waitText(v, "❯ /run");
     v.stdin.write(DOWN);
-    await waitText(v, "❯ /continue");
+    await waitText(v, "❯ /plan");
     v.stdin.write(UP);
     await waitText(v, "❯ /run");
     v.stdin.write(UP); // wraps to the last command
@@ -271,7 +271,7 @@ describe("@ file picker", () => {
     Object.defineProperty(v.stdout, "columns", { value: 40, configurable: true });
     v.stdout.emit("resize");
     v.stdin.write("/");
-    let f = belowInput(await waitText(v, "/checkpoints"));
+    let f = belowInput(await waitText(v, "/continue"));
     expect(f).toContain("❯ /run");
     for (const line of f.split("\n")) expect(stringWidth(line)).toBeLessThanOrEqual(40);
     v.stdin.write(ESC);

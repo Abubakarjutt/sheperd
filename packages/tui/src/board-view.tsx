@@ -6,12 +6,14 @@ import {
   type BoardState,
   currentStage,
   initialBoard,
+  planLine,
   reduceBoard,
   STAGES,
   type StageStatus,
   withCheckpoint,
 } from "./board.js";
 import { CheckpointPanel, type CheckpointPrompt } from "./checkpoint.js";
+import { Safe } from "./safe.js";
 import { sanitize } from "./sanitize.js";
 import { SPINNER_GLYPHS, SPINNER_TICK_MS } from "./spinner.js";
 import { Card, cardInner, cutStyled, type Styled, StyledLine } from "./styled.js";
@@ -190,6 +192,11 @@ export function RunView({
   const compact = isCheckpoint(pending) && rows < FULL_BOARD_MIN_ROWS;
   return (
     <Box flexDirection="column">
+      {board.plan ? (
+        <Safe wrap="truncate" color={theme.busy}>
+          {planLine(board.plan)}
+        </Safe>
+      ) : null}
       {compact ? <BoardLine state={board} /> : <Board state={board} />}
       {isCheckpoint(pending) ? (
         <CheckpointPanel

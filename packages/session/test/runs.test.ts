@@ -11,10 +11,11 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type CheckpointDecision, RewireError, type RunEvent } from "@rewire/core";
+import { type CheckpointDecision, parsePlan, RewireError, type RunEvent } from "@rewire/core";
 import type {
   Checkpoint,
   PipelineSeams,
+  PlanInput,
   RoleRouting,
   RunOutcome,
   RunPipelineInput,
@@ -34,6 +35,7 @@ import { createSkillSet, disposeSkillSet } from "@rewire/skills";
 import { afterAll, describe, expect, test } from "vitest";
 import {
   ChatSession,
+  isPlanId,
   outcomeMessage,
   type PendingPrompt,
   RunController,
@@ -189,6 +191,57 @@ async function collect(h: RunHandle): Promise<RunEvent[]> {
 }
 
 const NONE = new Set<"contract" | "tests" | "commit">();
+
+describe("RunController plans (#52)", () => {
+  const PLAN = parsePlan("# P\n\n## Task 1: a\n\nDo a.\n");
+  const planController = (seen: PlanInput[]) =>
+    new RunController({
+      repo: "/repo",
+      routing: ROUTING,
+      providers: () => {
+        throw new Error("unused");
+      },
+      policy: DEFAULT_POLICY,
+      pipeline: async () => outcome(),
+      planner: async (input) => {
+        seen.push(input);
+        input.emit({
+          type: "plan_start",
+          runId: "plan-x",
+          ts: ts(),
+          title: "P",
+          tasks: ["a"],
+          from: 0,
+        });
+        return outcome({ runId: "plan-x", plan: { title: "P", done: 1, total: 1 } });
+      },
+    });
+
+  test("a plan goes to the planner with no checkpoints, ask or task; its outcome names the plan", async () => {
+    const seen: PlanInput[] = [];
+    const h = planController(seen).start("the plan text", {
+      checkpoints: new Set(["contract", "tests"]),
+      plan: PLAN,
+    });
+    const out = await h.done;
+    expect(seen[0]?.plan).toEqual(PLAN);
+    expect(seen[0]).not.toHaveProperty("checkpoint");
+    expect(seen[0]).not.toHaveProperty("ask");
+    expect(seen[0]).not.toHaveProperty("task");
+    expect(outcomeMessage(out)).toMatch(/^Plan plan-x verified: 1 of 1 tasks/);
+  });
+
+  test("/continue on a plan id resumes the plan, not a run", async () => {
+    const seen: PlanInput[] = [];
+    await planController(seen).start("t", {
+      checkpoints: NONE,
+      resume: { runId: "plan-20261201-000000-abcdef", answer: "left" },
+    }).done;
+    expect(seen[0]?.resume).toEqual({ planId: "plan-20261201-000000-abcdef", answer: "left" });
+    expect(isPlanId("plan-1")).toBe(true);
+    expect(isPlanId("20261201-000000-abcdef")).toBe(false);
+  });
+});
 
 describe("RunController (fake pipeline)", () => {
   test("a second start while the first is running throws run_in_progress", async () => {
@@ -627,6 +680,29 @@ describe.skipIf(!sandboxAvailable())("RunController (real runPipeline, faux mode
     h2.abort();
     expect((await h2.done).escalation?.reason).toBe("interrupted");
   });
+
+  test("a one-task plan runs through the real pipeline, onto its plan branch, then the whole-branch review (#52)", async () => {
+    const repo = makeRepo();
+    const head = git(repo, "rev-parse", "HEAD").trim();
+    const plan = parsePlan("# Sum\n\nKeep it small.\n\n## Task 1: sum\n\nadd sum(a,b)\n");
+    const h = realController(repo).start("the plan", { checkpoints: new Set(["contract"]), plan });
+    const events = collect(h);
+    const o = await h.done;
+    expect(o.escalation?.reason).toBeUndefined();
+    expect(o.status).toBe("verified");
+    expect(o.plan).toEqual({ title: "Sum", done: 1, total: 1 });
+    // The plan approved once: no checkpoint paused, even with contract in the set.
+    expect(h.pending()).toBeUndefined();
+    expect(git(repo, "show", `${o.branch}:src/sum.ts`)).toContain("return a + b");
+    expect(git(repo, "rev-parse", "HEAD").trim()).toBe(head);
+    const types = (await events).map((e) => e.type);
+    expect(types).toContain("run_start");
+    expect(types).not.toContain("checkpoint");
+    expect(types.slice(-2)).toEqual(["plan_review", "plan_end"]);
+    // The review's detached worktree is gone; only the plan branch and the task's branch remain.
+    expect(git(repo, "worktree", "list").trim().split("\n")).toHaveLength(1);
+    expect(readFileSync(o.reportPath, "utf8")).toContain("Status: **verified**");
+  }, 240_000);
 
   test("a persisted chat turn does not make the next gated run fail preflight (C1)", async () => {
     // No .gitignore for .rewire/: the repo of a user who never added the sessions dir to it.

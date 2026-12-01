@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { type CheckpointKind, RewireError, redact } from "@rewire/core";
+import { type CheckpointKind, type Plan, RewireError, redact, renderPlan } from "@rewire/core";
 import {
   type ChatEvent,
   type ChatSession,
@@ -129,6 +129,8 @@ export type AppProps = {
   skillsControl?: SkillsControlDep;
   /** AGENTS.md memory (#50): `/memory`, `/remember`, `/forget`, and learning after each turn. */
   memory?: MemoryDep;
+  /** Reads a plan file for `/plan <file>` (design decision #52), relative to the repo. */
+  loadPlan?: (path: string) => Promise<Plan>;
   /**
    * Failure reports (#47), for `/report`: read a run's report, and file one as a GitHub issue
    * with the user's own login. Only ever called after the user answered y to the shown text.
@@ -242,6 +244,7 @@ export function App(props: AppProps) {
     reports,
     skillsControl,
     memory,
+    loadPlan,
   } = props;
   const routingControl = props.routingControl;
   const skillsProp = props.skills;
@@ -328,7 +331,7 @@ export function App(props: AppProps) {
     clarifyRef.current = c;
     setClarifyState(c);
   }, []);
-  const [proposal, setProposal] = useState<string | undefined>(undefined);
+  const [proposal, setProposal] = useState<{ task: string; plan?: Plan } | undefined>(undefined);
   const [checkpoints, setCheckpoints] = useState<ReadonlySet<CheckpointKind>>(
     () => props.checkpoints ?? DEFAULT_CHECKPOINTS,
   );
@@ -512,8 +515,15 @@ export function App(props: AppProps) {
           text: "a failure report was written: /report shows it and files it as a GitHub issue if you confirm",
         });
       }
-      // Only fix-loop escalations come after the freeze; others may have nothing to resume.
-      if (lastEscalated.current && RESUMABLE.has(outcome.escalation?.reason ?? "")) {
+      // Only fix-loop escalations come after the freeze; others may have nothing to resume. A
+      // stopped plan always resumes where it stopped (#52).
+      if (lastEscalated.current && outcome.plan) {
+        add({
+          kind: "line",
+          tone: "dim",
+          text: "/continue <your answer> resumes the plan where it stopped",
+        });
+      } else if (lastEscalated.current && RESUMABLE.has(outcome.escalation?.reason ?? "")) {
         add({
           kind: "line",
           tone: "dim",
@@ -612,9 +622,8 @@ export function App(props: AppProps) {
             !streamed && turn.text.trim() !== "" ? [{ kind: "assistant", text: turn.text }] : [];
           add(...rest, ...final);
           if (turn.proposal) {
-            const task = turn.proposal.task;
-            add({ kind: "proposal", task });
-            setProposal(task);
+            add({ kind: "proposal", task: turn.proposal.task });
+            setProposal(turn.proposal);
           } else if (turn.endedBy === "turn_limit") {
             note("(the turn stopped at its tool-call limit; send a message to continue)");
           }
@@ -680,11 +689,12 @@ export function App(props: AppProps) {
   }, [note]);
 
   const startRun = useCallback(
-    (task: string, resume?: { runId: string; answer: string }) => {
+    (task: string, resume?: { runId: string; answer: string }, plan?: Plan) => {
       try {
         const handle = runController.start(task, {
           checkpoints: new Set(checkpoints),
           ...(resume ? { resume } : {}),
+          ...(plan ? { plan } : {}),
         });
         runTask.current = task;
         setPending(undefined);
@@ -831,6 +841,18 @@ export function App(props: AppProps) {
       switch (c.kind) {
         case "run":
           return startRun(c.task);
+        case "plan": {
+          if (!loadPlan) return note("plans are not available here", true);
+          loadPlan(c.path).then(
+            (plan) => {
+              const task = renderPlan(plan);
+              add({ kind: "proposal", task });
+              setProposal({ task, plan });
+            },
+            (err: unknown) => add(errorEntry(err)),
+          );
+          return;
+        }
         case "skills": {
           const skills = skillsNow();
           if (!skills || skills.found.length === 0) return note("no skills found");
@@ -939,6 +961,7 @@ export function App(props: AppProps) {
       memory,
       showMemory,
       learn,
+      loadPlan,
     ],
   );
 
@@ -983,10 +1006,10 @@ export function App(props: AppProps) {
 
   const onProposal = useCallback(
     (yes: boolean) => {
-      const task = proposal;
+      const p = proposal;
       setProposal(undefined);
-      if (task === undefined) return;
-      if (yes) startRun(task);
+      if (p === undefined) return;
+      if (yes) startRun(p.task, undefined, p.plan);
       else note("not run");
     },
     [proposal, startRun, note],
@@ -1086,7 +1109,12 @@ export function App(props: AppProps) {
           <ClarifyPanel questions={clarify.prompt.questions} index={clarify.answers.length} />
         ) : null}
       </Box>
-      {proposal !== undefined ? <ProposalCard onAnswer={onProposal} /> : null}
+      {proposal !== undefined ? (
+        <ProposalCard
+          onAnswer={onProposal}
+          {...(proposal.plan ? { planTasks: proposal.plan.tasks.length } : {})}
+        />
+      ) : null}
       {reportDraft !== undefined && reports ? (
         <ConfirmCard
           question={`File the report above as an issue on ${reports.issueRepo} with your gh login? [y/n]`}

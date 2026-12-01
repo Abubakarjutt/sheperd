@@ -91,6 +91,8 @@ export type StartDeps = {
   reports?: NonNullable<TuiDeps["reports"]>;
   /** AGENTS.md memory (#50) for `/memory`, `/remember`, `/forget` and learning; see MemoryDep. */
   memory?: NonNullable<TuiDeps["memory"]>;
+  /** Reads a plan file for `/plan <file>` (#52). */
+  loadPlan?: NonNullable<TuiDeps["loadPlan"]>;
   /** The routing text for `/model` (re-read on each use when a getter). */
   routing?: string | (() => string);
   /**
@@ -404,6 +406,7 @@ export async function startInteractive(d: StartDeps): Promise<number> {
       ...(d.doctor ? { doctor: d.doctor } : {}),
       ...(d.reports ? { reports: d.reports } : {}),
       ...(d.memory ? { memory: d.memory } : {}),
+      ...(d.loadPlan ? { loadPlan: d.loadPlan } : {}),
       ...(skillsControl ? { skillsControl } : {}),
       ...(d.routing !== undefined ? { routing: d.routing } : {}),
       ...(routingControl ? { routingControl } : {}),

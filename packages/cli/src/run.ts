@@ -1,10 +1,10 @@
 import { constants } from "node:fs";
 import { appendFile, type FileHandle, open, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { Readable, Writable } from "node:stream";
-import { RewireError, type RunEvent } from "@rewire/core";
+import { type Plan, parsePlan, RewireError, type RunEvent } from "@rewire/core";
 import { loadMemory, memoryPaths, renderNotes } from "@rewire/memory";
 import {
   defaultCompactionConfig,
@@ -17,6 +17,7 @@ import {
   type RunOutcome,
   resolveRouting,
   runPipeline,
+  runPlan,
   type WebAccess,
 } from "@rewire/pipeline";
 import { loadPolicy, mergeTightenOnly, type Policy } from "@rewire/policy";
@@ -51,6 +52,8 @@ export type RunOptions = {
   resume?: string | undefined;
   /** `--answer <text>`: the user's answer to the resumed run's escalation question. */
   answer?: string | undefined;
+  /** `rewire plan <file>`: run this Markdown plan (design decision #52) instead of one task. */
+  planFile?: string | undefined;
 };
 
 export type RunIo = {
@@ -295,7 +298,7 @@ async function resumeOption(
     if (o.answer !== undefined) throw new RewireError("usage", "--answer needs --resume <run-id>");
     return undefined;
   }
-  if (o.task !== undefined || o.taskFile !== undefined) {
+  if (o.task !== undefined || o.taskFile !== undefined || o.planFile !== undefined) {
     throw new RewireError("usage", "--resume continues the old run's task: give no task");
   }
   const answer = o.answer?.trim() ?? "";
@@ -305,8 +308,23 @@ async function resumeOption(
       "--resume needs --answer <text>: your answer to the run's escalation question",
     );
   }
+  // A plan (#52) is checked when it resumes: runPlan refuses one that is not stopped.
+  if (o.resume.startsWith("plan-")) return { task: "", resume: { runId: o.resume, answer } };
   const old = await loadResumable(await realpath(repo), o.resume);
   return { task: old.task, resume: { runId: old.runId, answer } };
+}
+
+/** `rewire plan <file>`: the plan, read and checked before any setup. */
+async function readPlanFile(o: RunOptions, cwd: string): Promise<Plan> {
+  if (o.task !== undefined || o.taskFile !== undefined) {
+    throw new RewireError("usage", "rewire plan takes a plan file, not a task");
+  }
+  return loadPlanFile(resolve(cwd, o.planFile as string));
+}
+
+/** A Markdown plan file (#52), read like a task file (a regular file, capped); `plan_invalid`. */
+export async function loadPlanFile(path: string): Promise<Plan> {
+  return parsePlan(await readCapped(path), basename(path).replace(/\.md$/i, ""));
 }
 
 /**
@@ -336,7 +354,9 @@ export async function runCommand(
 ): Promise<number> {
   const repo = resolve(io.cwd, o.repo ?? ".");
   const resume = await resumeOption(o, repo);
-  const task = resume ? resume.task : await readTask(o, io.cwd);
+  const planResume = resume?.resume.runId.startsWith("plan-") ? resume.resume : undefined;
+  const plan = o.planFile !== undefined ? await readPlanFile(o, io.cwd) : undefined;
+  const task = resume ? resume.task : plan ? "" : await readTask(o, io.cwd);
   const policy = await runPolicy(repo, o.noWeb === true);
 
   const fauxPath = io.env.REWIRE_FAUX_SCRIPT;
@@ -363,8 +383,7 @@ export async function runCommand(
   const agentsNotes =
     faux || o.noMemory ? "" : await runNotes(repo, io.env, (s) => io.stderr.write(s));
 
-  const outcome: RunOutcome = await runPipeline({
-    task,
+  const shared = {
     repo,
     routing,
     providers,
@@ -374,14 +393,28 @@ export async function runCommand(
       models.providers,
     ),
     policy,
-    ask: o.headless ? async () => null : (qs) => askInteractive(qs, io, signal, onInterrupt),
     emit,
     signal,
     ...(faux ? { faux: true } : {}),
-    ...(resume ? { resume: resume.resume } : {}),
     ...(agentsNotes !== "" ? { agentsNotes } : {}),
     ...webOption(webAccess(models, io.env, faux !== undefined)),
-  });
+  };
+  // A plan (#52) asks nothing: its tasks' open questions become rulings.
+  const outcome: RunOutcome =
+    plan || planResume
+      ? await runPlan({
+          ...shared,
+          ...(plan ? { plan } : {}),
+          ...(planResume
+            ? { resume: { planId: planResume.runId, answer: planResume.answer } }
+            : {}),
+        })
+      : await runPipeline({
+          ...shared,
+          task,
+          ask: o.headless ? async () => null : (qs) => askInteractive(qs, io, signal, onInterrupt),
+          ...(resume ? { resume: resume.resume } : {}),
+        });
 
   // runPipeline has no provenance flag: the CLI appends the faux note to the report it wrote.
   let markFailure: string | undefined;
@@ -396,6 +429,11 @@ export async function runCommand(
   const summary = [finalLine(outcome), ...escalationDetail(outcome)];
   const hint = escalationHint(outcome);
   if (hint) summary.push(hint);
+  if (outcome.plan && outcome.status === "escalated") {
+    summary.push(
+      `plan: ${outcome.plan.done} of ${outcome.plan.total} tasks verified on ${outcome.branch}; continue with: rewire plan --resume ${outcome.runId} --answer "<your answer>"`,
+    );
+  }
   // A failure report (#47) is only a local draft: say where it is and how to file it.
   if (outcome.failureReport) {
     summary.push(

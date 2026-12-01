@@ -18,6 +18,8 @@ const USAGE = `usage:
   rewire run <task> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
   rewire run --task-file <path> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
   rewire run --resume <run-id> --answer <text> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
+  rewire plan <file> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
+  rewire plan --resume <plan-id> --answer <text> [--repo <path>] [--models <file>] [--headless]
   rewire doctor [--models <file>] [--repo <path>]
   rewire index [--repo <path>] [--rebuild]
   rewire report <run-id> [--repo <path>]
@@ -49,7 +51,7 @@ async function main(argv: string[]): Promise<number> {
   if (command === "report") return await report(rest);
   if (command === "skills") return await skills(rest);
   if (command === "memory") return await memory(rest);
-  if (command !== "run" && command !== "doctor") {
+  if (command !== "run" && command !== "plan" && command !== "doctor") {
     process.stderr.write(`unknown command: ${JSON.stringify(command.slice(0, 40))}\n${USAGE}`);
     return 1;
   }
@@ -85,12 +87,21 @@ async function main(argv: string[]): Promise<number> {
         process.stderr.write("interrupted: stopping the run (Ctrl-C again to force quit)\n"),
     });
     if (positionals.length > 1) {
-      process.stderr.write("usage: quote the task as one argument\n");
+      process.stderr.write(
+        command === "plan"
+          ? "usage: rewire plan <file> (one plan file)\n"
+          : "usage: quote the task as one argument\n",
+      );
+      return 1;
+    }
+    const isPlan = command === "plan";
+    if (isPlan && positionals[0] === undefined && values.resume === undefined) {
+      process.stderr.write(`usage: rewire plan <file>\n${USAGE}`);
       return 1;
     }
     return await runCommand(
       {
-        task: positionals[0],
+        ...(isPlan ? { planFile: positionals[0] } : { task: positionals[0] }),
         taskFile: values["task-file"],
         repo: values.repo,
         models: values.models,

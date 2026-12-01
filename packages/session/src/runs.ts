@@ -1,6 +1,7 @@
 import {
   type CheckpointDecision,
   type CheckpointKind,
+  type Plan,
   RewireError,
   type RunEvent,
   redact,
@@ -8,10 +9,12 @@ import {
 import {
   type Checkpoint,
   type PipelineSeams,
+  type PlanInput,
   type RoleRouting,
   type RunOutcome,
   type RunPipelineInput,
   runPipeline,
+  runPlan,
 } from "@rewire/pipeline";
 import type { Policy } from "@rewire/policy";
 import type { ModelRef, OllamaTimeout, Provider } from "@rewire/providers";
@@ -63,7 +66,12 @@ export type RunControllerOptions = {
   seams?: PipelineSeams;
   /** Test seam; defaults to `runPipeline`. */
   pipeline?: (input: RunPipelineInput) => Promise<RunOutcome>;
+  /** Test seam; defaults to `runPlan`. */
+  planner?: (input: PlanInput) => Promise<RunOutcome>;
 };
+
+/** A plan's id (design decision #52): `/continue` on one resumes the plan, not a single run. */
+export const isPlanId = (id: string): boolean => id.startsWith("plan-");
 
 const ERROR_TEXT_CAP = 500;
 const OVERLAP_TEXT = "a prompt is already pending for this run";
@@ -134,8 +142,16 @@ export class RunController {
     task: string,
     opts: {
       checkpoints: Set<CheckpointKind>;
-      /** Continue this escalated run with the user's answer (#45). */
+      /**
+       * Continue this escalated run with the user's answer (#45); a plan's id (`isPlanId`)
+       * continues the stopped plan.
+       */
       resume?: { runId: string; answer: string };
+      /**
+       * Run this plan (design decision #52), approved by the user: its tasks run without
+       * checkpoints, and their open questions become rulings instead of prompts.
+       */
+      plan?: Plan;
     },
   ): RunHandle {
     if (this.active) {
@@ -199,10 +215,35 @@ export class RunController {
       ...(this.opts.seams ? { seams: this.opts.seams } : {}),
     };
     const pipeline = this.opts.pipeline ?? runPipeline;
+    const planner = this.opts.planner ?? runPlan;
+    const resumePlan = opts.resume && isPlanId(opts.resume.runId) ? opts.resume : undefined;
+    const asPlan = (): Promise<RunOutcome> => {
+      const {
+        task: _task,
+        ask: _ask,
+        checkpoint: _checkpoint,
+        checkpointKinds: _kinds,
+        resume: _resume,
+        ...rest
+      } = input;
+      return planner({
+        ...rest,
+        ...(resumePlan ? { resume: { planId: resumePlan.runId, answer: resumePlan.answer } } : {}),
+        ...(opts.plan ? { plan: opts.plan } : {}),
+        // The plan's own events carry the plan id; its tasks' runs carry theirs.
+        emit: (e) => {
+          if (e.type === "plan_start") runId = e.runId;
+          stream.push(e);
+        },
+        ...(this.opts.pipeline ? { pipeline: this.opts.pipeline } : {}),
+      });
+    };
 
     const done = (async (): Promise<RunOutcome> => {
       try {
-        return await Promise.resolve().then(() => pipeline(input));
+        return await Promise.resolve().then(() =>
+          opts.plan || resumePlan ? asPlan() : pipeline(input),
+        );
       } catch (e) {
         return thrownOutcome(e, runId, ac.signal.aborted);
       } finally {
@@ -265,6 +306,7 @@ function thrownOutcome(e: unknown, runId: string, aborted: boolean): RunOutcome 
  * and the report path. Not sanitized: the UI does that before rendering.
  */
 export function outcomeMessage(o: RunOutcome): string {
+  if (o.plan) return planMessage(o, o.plan);
   const id = o.runId ? ` ${o.runId}` : "";
   const report = o.reportPath ? `Report: ${o.reportPath}` : "Report: none (no report was written)";
   if (o.status === "verified") {
@@ -277,5 +319,23 @@ export function outcomeMessage(o: RunOutcome): string {
   const detail = esc?.details?.[0];
   if (!o.reportPath && detail) lines.push(`Error: ${detail}`);
   lines.push(report);
+  return lines.join("\n");
+}
+
+function planMessage(o: RunOutcome, p: NonNullable<RunOutcome["plan"]>): string {
+  const report = o.reportPath ? `Report: ${o.reportPath}` : "Report: none";
+  if (o.status === "verified") {
+    return [
+      `Plan ${o.runId} verified: ${p.total} of ${p.total} tasks and the whole-branch review.`,
+      `Branch: ${o.branch}`,
+      report,
+    ].join("\n");
+  }
+  const esc = o.escalation;
+  const lines = [
+    `Plan ${o.runId} stopped (${esc?.reason ?? "unknown"}) after ${p.done} of ${p.total} verified tasks.`,
+  ];
+  if (esc?.question) lines.push(`Question: ${esc.question}`);
+  lines.push(`Branch so far: ${o.branch}`, report);
   return lines.join("\n");
 }

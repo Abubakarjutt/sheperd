@@ -60,6 +60,7 @@ Package dependency direction, from bottom to top: `core`, then `web`, `policy` a
   4. **implementer** works in a git worktree. `tree-guard.ts` and `node-modules-guard.ts` protect it.
   5. **gates**, then **reviewers**, then **fix loop** (`fix-loop.ts`, using `loop` for progress and oscillation detection and re-planning).
   6. **report** (`report.ts`), then commit.
+  - **Plans** (`plan.ts` `runPlan`, design decision #52): a Markdown plan (`parsePlan` in `core`) runs each task as one `runPipeline` with `base` set to the previous task's verified commit, on `rewire/plan-<id>`; open questions become recorded rulings, a task escalation stops the plan (resumable), and `reviewRange` reviews the whole branch with up to two gated fix runs. State in `.rewire/plans/<id>/`.
   - Each run writes `.rewire/runs/<runId>/{events.jsonl, contract.json, manifest.json, report.md}` into the target repo.
 - **`web`** (depends on `core` only): every web call made from the rewire process, never from inside the sandbox.
   - `webFetch` is an SSRF-guarded direct GET. Every hop is resolved and refused if any address is loopback, private, link-local, CGNAT, multicast or unspecified, and the socket is pinned to the vetted IP. It follows at most 5 redirects by hand and reads only text types, with HTML turned into text that keeps its links.
@@ -110,6 +111,7 @@ Package dependency direction, from bottom to top: `core`, then `web`, `policy` a
   - `doctor`'s `index` line (`doctor-index.ts`) checks three things: the grammars and runtime verify and load, the located sandbox binary has `check-paths`, and the store's size and age. An old platform binary gives `✗ index`.
   - `doctor` prints a `web` line (`doctor-web.ts`): the search backend and the env var name it found, never a value, plus the policy state.
   - `run --no-web` adds `[web] enabled = false` as the run-layer policy; the bench passes it on every run.
+  - `rewire plan <file>` and `rewire plan --resume <plan-id> --answer <text>` run plans (#52); the TUI has `/plan <file>`, the chat `propose_plan`, and `/continue` resumes a stopped plan.
   - `run --no-memory` leaves the AGENTS.md notes out (the bench passes it too); `rewire memory [show|trust|remember|forget]` (`memory-command.ts`) and the TUI's `/memory`, `/remember`, `/forget` go through `MemoryControl` (`memory-control.ts`).
   - Exit codes: 0 only when verified, 1 for usage or prerequisite errors, 2 when the run escalates, 130 on a forced quit.
   - `--headless` writes events to stdout and the summary to stderr.

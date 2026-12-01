@@ -1067,7 +1067,8 @@ describe.skipIf(!sandboxAvailable())("ChatSession compaction", { timeout: 60_000
       ],
     });
     const { deps: d } = deps({
-      window: { window: 8192, source: "model", provisional: true },
+      // Room for the system prompt and tool specs (propose_plan, #52) plus the cleared turn.
+      window: { window: 8704, source: "model", provisional: true },
       limit: 100_000,
     });
     const { session, store } = await setup(p, d, { repo });

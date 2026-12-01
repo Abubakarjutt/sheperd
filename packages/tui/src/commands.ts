@@ -3,6 +3,7 @@ import type { CheckpointKind } from "@rewire/core";
 /** A parsed slash command. `error` is a usage problem to show; `unknown` names the command. */
 export type Command =
   | { kind: "run"; task: string }
+  | { kind: "plan"; path: string }
   | { kind: "continue"; answer: string }
   | { kind: "report" }
   | { kind: "memory"; trust: boolean }
@@ -53,10 +54,17 @@ export const COMMAND_HELP: readonly CommandHelp[] = [
     inRun: false,
   },
   {
+    name: "plan",
+    args: "<file>",
+    argsRequired: true,
+    description: "run a Markdown plan: one gated run per task, approved once",
+    inRun: false,
+  },
+  {
     name: "continue",
     args: "<answer>",
     argsRequired: true,
-    description: "resume the last escalated run with your answer (same frozen tests)",
+    description: "resume the last escalated run or stopped plan with your answer",
     inRun: false,
   },
   {
@@ -186,6 +194,10 @@ export function parseCommand(line: string): Command | undefined {
       return rest === ""
         ? { kind: "error", message: "usage: /run <task>" }
         : { kind: "run", task: rest };
+    case "/plan":
+      return rest === ""
+        ? { kind: "error", message: "usage: /plan <file>" }
+        : { kind: "plan", path: rest };
     case "/continue":
       return rest === ""
         ? { kind: "error", message: "usage: /continue <your answer to the run's question>" }

@@ -6,9 +6,12 @@ import { join, resolve } from "node:path";
 import {
   assetRoot,
   fenceUntrusted,
+  type Plan,
+  parsePlan,
   RewireError,
   type RunEvent,
   redact,
+  renderPlan,
   sanitizeTerminal,
 } from "@rewire/core";
 import { type AgentTool, type RunAgentResult, runAgent, type ToolResult } from "@rewire/loop";
@@ -88,6 +91,8 @@ const STAGE = "chat";
 const DEFAULT_MAX_TURNS = 40;
 const SUMMARY_ARG_CAP = 200;
 const TASK_MAX = 20_000;
+/** A plan holds up to 30 tasks (PLAN_TASK_LIMIT); its Markdown may be longer than one task. */
+const PLAN_MAX = 100_000;
 const PREVIEW_LINES = 4;
 const PREVIEW_LINE_CAP = 300;
 
@@ -409,9 +414,11 @@ export function toolPreview(content: string): { preview: string[]; more: number 
 export type ChatTurn = {
   /** The model's final text for the turn, redacted. */
   text: string;
-  proposal?: { task: string };
+  /** `plan` is set when `propose_plan` ended the turn; `task` is then the plan as Markdown. */
+  proposal?: { task: string; plan?: Plan };
   /**
-   * Set when the turn did not end with a plain model answer: `proposal` (propose_run ended it;
+   * Set when the turn did not end with a plain model answer: `proposal` (propose_run or
+   * propose_plan ended it;
    * stored with PROPOSAL_NOTE) or `turn_limit` (the per-turn model-call cap; TURN_LIMIT_NOTE).
    */
   endedBy?: "proposal" | "turn_limit";
@@ -491,6 +498,18 @@ const PROPOSE_SPEC: ToolSpec = {
     type: "object",
     properties: { task: { type: "string", description: "the task for the gated run" } },
     required: ["task"],
+  },
+};
+
+const PLAN_SPEC: ToolSpec = {
+  name: "propose_plan",
+  description:
+    "Propose a plan of several gated runs (one per task, run in order on one branch, then a whole-branch review), for a change too large for one run. Ends your turn; the user approves the plan once. `plan`: Markdown, `# Title`, shared context, then one `## Task N: <title>` section per self-contained task.",
+
+  inputSchema: {
+    type: "object",
+    properties: { plan: { type: "string", description: "the plan, as Markdown" } },
+    required: ["plan"],
   },
 };
 
@@ -1247,7 +1266,7 @@ export class ChatSession {
   private async specs(): Promise<ToolSpec[]> {
     if (this.specCache) return this.specCache;
     const client = await this.client();
-    this.specCache = [...this.baseTools(client).map((t) => t.spec), PROPOSE_SPEC];
+    this.specCache = [...this.baseTools(client).map((t) => t.spec), PROPOSE_SPEC, PLAN_SPEC];
     return this.specCache;
   }
 
@@ -1639,7 +1658,7 @@ export class ChatSession {
       if (live()) this.emit(e);
     };
 
-    let proposal: { task: string } | undefined;
+    let proposal: ChatTurn["proposal"];
     const end = new AbortController();
     const repo = this.opts.repo;
     const runPreflight = this.opts.preflight ?? (async () => void (await assertCleanRepo(repo)));
@@ -1683,6 +1702,50 @@ export class ChatSession {
         };
       },
     };
+    const proposePlan: AgentTool = {
+      spec: PLAN_SPEC,
+      async execute(args) {
+        const text = typeof args.plan === "string" ? args.plan.trim() : "";
+        if (text === "") return { content: "propose_plan needs a non-empty plan", isError: true };
+        if (text.length > PLAN_MAX) {
+          return { content: `the plan is too long (max ${PLAN_MAX} characters)`, isError: true };
+        }
+        // I1, as for propose_run: what runs must be exactly what the user approves.
+        if (sanitizeTerminal(text) !== text) {
+          return {
+            content:
+              "the plan contains control characters or escape sequences that the user would not see; resend it as plain text",
+            isError: true,
+          };
+        }
+        if (proposal !== undefined) {
+          return { content: "a run or plan was already proposed in this turn", isError: true };
+        }
+        let plan: Plan;
+        try {
+          plan = parsePlan(redact(text));
+        } catch (e) {
+          if (!(e instanceof RewireError)) throw e;
+          return { content: `Not proposed: ${e.message}. ${e.hint ?? ""}`.trim(), isError: true };
+        }
+        try {
+          await runPreflight();
+        } catch (e) {
+          if (!(e instanceof RewireError)) throw e;
+          return {
+            content: `Not proposed: the plan cannot start. ${e.code}: ${e.message}.${e.hint ? ` ${e.hint}.` : ""} Tell the user why, with these details, and propose the plan again once it is fixed.`,
+            isError: true,
+          };
+        }
+        // The card shows the plan as it will run: rendered from what was parsed.
+        proposal = { task: renderPlan(plan), plan };
+        end.abort();
+        return {
+          content: `Plan recorded (${plan.tasks.length} task${plan.tasks.length === 1 ? "" : "s"}). The user will be asked to approve it.`,
+          isError: false,
+        };
+      },
+    };
     const shared = this.skill;
     const skill: AgentTool = {
       spec: shared.spec,
@@ -1706,6 +1769,7 @@ export class ChatSession {
         saved.calls++;
       }),
       propose,
+      proposePlan,
     ];
     this.specCache ??= tools.map((t) => t.spec);
     const system = this.system();

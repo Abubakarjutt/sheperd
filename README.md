@@ -218,7 +218,8 @@ works).
 | Command                                    | What it does                                                                  | During a run |
 | ------------------------------------------ | ----------------------------------------------------------------------------- | ------------ |
 | `/run <task>`                              | Start a gated run directly, without proposing first.                          | no           |
-| `/continue <answer>`                       | Resume the last escalated run with your answer (see "Resuming a run").        | no           |
+| `/plan <file>`                             | Run a Markdown plan: one gated run per task, approved once (see "Plans").     | no           |
+| `/continue <answer>`                       | Resume the last escalated run or stopped plan with your answer.               | no           |
 | `/report`                                  | Show the last failed run's report; file it as a GitHub issue if you answer y. | no           |
 | `/skills`                                  | Browse skills and their files; review pending repo skills.                    | browse only  |
 | `/memory [trust]`                          | Show the AGENTS.md notes; `trust` approves this repo's file (see "Memory").   | yes          |
@@ -942,6 +943,59 @@ The gates, the review, a fresh fix-round budget and every check before the commi
 any run. A run that escalated before its tests were frozen, or that was verified, cannot be
 resumed (`run_not_resumable`).
 
+### Plans: many runs, approved once
+
+For a change too large for one run, rewire runs a **plan**: an ordered list of tasks, each one a
+full gated run, in the style of Superpowers' subagent-driven development. Every task gets fresh
+agents (spec, test writer, implementer, reviewers) that see only that task, and none inherits the
+chat's history.
+
+```sh
+rewire plan docs/plan.md [--repo <path>] [--models <file>] [--headless]
+rewire plan --resume <plan-id> --answer "<your answer>"
+```
+
+In the TUI, `/plan <file>` reads a plan file, or the chat proposes one (`propose_plan`) after
+you talk it through. Either way you see the whole plan and **approve it once**. A plan is
+Markdown: an optional `# Title`, the context every task shares, then one `## Task N: <title>`
+section per task (Superpowers' plan files work as they are):
+
+```md
+# Invoices export
+
+The API is in src/api; keep the existing auth middleware.
+
+## Task 1: CSV writer
+
+Add src/export/csv.ts with writeCsv(rows) ...
+
+## Task 2: Export endpoint
+
+Add GET /invoices/export using writeCsv ...
+```
+
+What happens after you approve:
+
+- **One branch.** The plan works on `rewire/plan-<id>`. Each task starts from the previous task's
+  verified commit, and the tests gate runs the whole suite, so every later task re-runs every
+  earlier task's frozen tests. Your checkout is never touched.
+- **No pauses.** Tasks run without checkpoints. When a task's spec stage has open questions, the
+  author model decides each one and records a **ruling** (what, why, and what it costs if wrong)
+  in the plan report. The task's frozen tests pin what it chose, so you can see and undo it. A
+  question it cannot decide stops the plan.
+- **A failure stops the chain.** A task that escalates stops the plan there; the verified tasks
+  stay on the plan branch, and nothing runs past the failure. `/continue <answer>` (or
+  `rewire plan --resume`) resumes that task, from its frozen tests when it had them, then runs
+  the rest.
+- **A whole-branch review.** After the last task, the review panel and the verifier review the
+  whole branch against every task's criteria together (problems between tasks: duplication,
+  inconsistent interfaces, a later task undoing an earlier one). Upheld findings become a gated
+  fix run on the plan branch, at most two. The plan is `verified` only when that review is clean.
+
+Each task keeps its own run directory and report under `.rewire/runs/`; the plan's state,
+report and rulings are in `.rewire/plans/<plan-id>/`. Merge `rewire/plan-<id>` when you have
+read the plan report.
+
 ## Usage
 
 ```sh
@@ -950,6 +1004,8 @@ rewire chat [--repo <path>] [--models <file>]
 rewire run "add a --json flag to the export command" [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
 rewire run --task-file task.md [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
 rewire run --resume <run-id> --answer <text> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
+rewire plan <file> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]   # see "Plans"
+rewire plan --resume <plan-id> --answer <text> [--repo <path>] [--models <file>] [--headless]
 rewire index [--repo <path>] [--rebuild]   # build or refresh the code index (see "Code navigation")
 rewire report <run-id> [--repo <path>]     # show a failed run's report; file it as an issue on your yes
 rewire skills [list|search|on|off|install] # find, install and turn on skills per project (see "Skills")
@@ -1017,6 +1073,8 @@ Errors carry a stable code. The ones added with interactive mode and skills:
 | `context_window_unknown`          | The model ref has no known provider, so no context window can be found.                                     |
 | `context_overflow`                | A chat or agent-stage request would not fit the model's window even with old tool output cleared; not sent. |
 | `run_not_resumable`               | `--resume` named a run that cannot continue (verified, or escalated before its tests were frozen).          |
+| `plan_invalid`                    | A plan has no `## Task N: <title>` sections, an empty task, or more than 30 tasks.                          |
+| `plan_not_resumable`              | `--resume` named a plan that is not stopped at a question (verified, running, or unknown).                  |
 | `report_not_found`                | `rewire report` named a run with no failure report.                                                         |
 | `report_not_filed`                | `gh issue create` failed or `gh` is not installed; nothing was filed.                                       |
 | `dirty_tree`                      | The repo has uncommitted or untracked changes; the message names them. A run starts from your last commit.  |

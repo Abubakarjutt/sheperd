@@ -10,8 +10,19 @@ import { useColumns } from "./use-columns.js";
  * transcript (a `proposal` entry). `y` accepts, `n` dismisses. One line, whatever the task's
  * length, so the live region always fits the terminal.
  */
-export function ProposalCard({ onAnswer }: { onAnswer: (run: boolean) => void }) {
-  return <ConfirmCard question="Run the task above as a gated task? [y/n]" onAnswer={onAnswer} />;
+export function ProposalCard({
+  onAnswer,
+  planTasks,
+}: {
+  onAnswer: (run: boolean) => void;
+  /** Set for a `propose_plan`: its task count (design decision #52). */
+  planTasks?: number;
+}) {
+  const question =
+    planTasks === undefined
+      ? "Run the task above as a gated task? [y/n]"
+      : `Approve the plan above: ${planTasks} gated task${planTasks === 1 ? "" : "s"}, run without pausing, then a whole-branch review? [y/n]`;
+  return <ConfirmCard question={question} onAnswer={onAnswer} />;
 }
 
 /** One bordered question about what is printed above it; `y` or `n`, answered once. */
