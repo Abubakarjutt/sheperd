@@ -332,6 +332,58 @@ describe("/report (#47)", () => {
   });
 });
 
+describe("AGENTS.md memory (#50)", () => {
+  const dep = (over: Partial<NonNullable<AppProps["memory"]>> = {}) => ({
+    startNotice: vi.fn(async (): Promise<string | undefined> => undefined),
+    view: vi.fn(async () => ["Every project: ~/.config/rewire/AGENTS.md (none yet)"]),
+    trust: vi.fn(async () => ["Approved."]),
+    remember: vi.fn(async (t: string, g: boolean) => [`Remembered [abcd1234] ${t} (${g})`]),
+    forget: vi.fn(async (id: string) => [`Forgot [${id}] x`]),
+    learn: vi.fn(async (): Promise<string[]> => []),
+    ...over,
+  });
+
+  it("/memory, /memory trust, /remember [--global] and /forget reach the dep and print its lines", async () => {
+    const { session } = fakeSession();
+    const memory = dep();
+    const v = mount({ session, memory });
+    await enter(v.stdin, "/memory");
+    await until(() => (v.lastFrame() ?? "").includes("Every project:"));
+    await enter(v.stdin, "/memory trust");
+    await until(() => (v.lastFrame() ?? "").includes("Approved."));
+    await enter(v.stdin, "/remember --global Answer briefly.");
+    await until(() =>
+      (v.lastFrame() ?? "").includes("Remembered [abcd1234] Answer briefly. (true)"),
+    );
+    await enter(v.stdin, "/forget abcd1234");
+    await until(() => (v.lastFrame() ?? "").includes("Forgot [abcd1234] x"));
+    await enter(v.stdin, "/forget nope");
+    await until(() => (v.lastFrame() ?? "").includes("usage: /forget <id>"));
+    expect(memory.remember).toHaveBeenCalledWith("Answer briefly.", true);
+  });
+
+  it("learns from the user's chat message after the turn, and says so only when it learned", async () => {
+    const { session } = fakeSession();
+    const memory = dep({
+      learn: vi.fn(async (w: string) =>
+        w.includes("pnpm") ? ["Learned [abcd1234] Use pnpm. · /forget abcd1234 undoes it"] : [],
+      ),
+    });
+    const v = mount({ session, memory });
+    await enter(v.stdin, "hello");
+    await enter(v.stdin, "from now on use pnpm");
+    await until(() => (v.lastFrame() ?? "").includes("Learned [abcd1234] Use pnpm."));
+    expect(memory.learn.mock.calls.map((c) => c[0])).toEqual(["hello", "from now on use pnpm"]);
+  });
+
+  it("an unapproved AGENTS.md is announced at start", async () => {
+    const { session } = fakeSession();
+    const memory = dep({ startNotice: vi.fn(async () => "AGENTS.md is new; /memory shows it") });
+    const v = mount({ session, memory });
+    await until(() => (v.lastFrame() ?? "").includes("AGENTS.md is new; /memory shows it"));
+  });
+});
+
 describe("proposal card", () => {
   it("renders the card and y starts the run with the proposed task", async () => {
     const { session } = fakeSession({

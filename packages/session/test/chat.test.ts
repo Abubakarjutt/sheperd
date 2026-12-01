@@ -121,6 +121,7 @@ async function setup(
     web?: WebAccess;
     codeIndex?: false;
     preflight?: () => Promise<void>;
+    notes?: () => string;
   } = {},
 ) {
   const repo = o.repo ?? makeRepo();
@@ -138,6 +139,7 @@ async function setup(
     ...(o.web ? { web: o.web } : {}),
     ...(o.codeIndex === false ? { codeIndex: false as const } : {}),
     ...(o.preflight ? { preflight: o.preflight } : {}),
+    ...(o.notes ? { notes: o.notes } : {}),
     ...(o.sessionId !== undefined ? { sessionId: o.sessionId } : {}),
     ...(o.maxTurns !== undefined ? { maxTurns: o.maxTurns } : {}),
   };
@@ -358,6 +360,19 @@ describe.skipIf(!sandboxAvailable())("ChatSession", () => {
     const result = p.requests[1]?.messages.find((m) => m.role === "tool");
     expect(result?.content).toContain("Write the test first.");
     expect(events).toContainEqual({ type: "skill_loaded", name: "tdd" });
+  });
+
+  test("AGENTS.md notes end the system prompt, read per turn: a change applies from the next turn (#50)", async () => {
+    const p = new FauxProvider([text("one"), text("two")]);
+    let notes = "";
+    const { session } = await setup(p, { notes: () => notes });
+    await session.send("hello");
+    const before = p.requests[0]?.system ?? "";
+    notes = "NOTES: use pnpm";
+    await session.send("again");
+    const after = p.requests[1]?.system ?? "";
+    expect(before).not.toContain("NOTES");
+    expect(after).toBe(`${before}\n\nNOTES: use pnpm`);
   });
 
   test("the system prompt and the record preface say only [user …] items speak for the user (final review I1)", async () => {

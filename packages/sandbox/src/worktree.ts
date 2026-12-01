@@ -114,7 +114,9 @@ const gitOk = (cwd: string, args: string[]): Promise<string> => trustedGitOk(cwd
 
 /**
  * Artifacts rewire itself writes into the target repo (runs, worktrees, cache, the TUI's chat
- * sessions and the code index's store); never "uncommitted changes".
+ * sessions and the code index's store); never "uncommitted changes". The root AGENTS.md is here
+ * too (design decision #50): rewire learns into it between commits, and a run reads it from this
+ * checkout, not from the commit it starts at, so an uncommitted edit is seen and never blocks.
  */
 const RUN_ARTIFACTS = [
   ".rewire/runs",
@@ -122,6 +124,7 @@ const RUN_ARTIFACTS = [
   ".rewire/cache",
   ".rewire/sessions",
   ".rewire/index",
+  "AGENTS.md",
 ].map((p) => `:(exclude,top)${p}`);
 
 /** Paths listed in a `dirty_tree` message before `+N more`. */

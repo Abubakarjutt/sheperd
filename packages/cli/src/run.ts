@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { Readable, Writable } from "node:stream";
 import { RewireError, type RunEvent } from "@rewire/core";
+import { loadMemory, memoryPaths, renderNotes } from "@rewire/memory";
 import {
   defaultCompactionConfig,
   defaultWebConfig,
@@ -34,6 +35,7 @@ import { discoverModels } from "./models.js";
 import { headlessLine } from "./render-headless.js";
 import { escalationDetail, escalationHint, finalLine, renderEvent } from "./render-interactive.js";
 import { oneLine } from "./sanitize.js";
+import { xdgDirs } from "./xdg.js";
 
 export type RunOptions = {
   task?: string | undefined;
@@ -43,6 +45,8 @@ export type RunOptions = {
   headless: boolean;
   /** `--no-web`: web access off for this run (a run-layer policy; nothing can turn it back on). */
   noWeb?: boolean | undefined;
+  /** `--no-memory`: no AGENTS.md notes for this run (#50); the bench passes it. */
+  noMemory?: boolean | undefined;
   /** `--resume <run-id>`: continue that escalated run (#45); needs `answer`, takes no task. */
   resume?: string | undefined;
   /** `--answer <text>`: the user's answer to the resumed run's escalation question. */
@@ -305,6 +309,24 @@ async function resumeOption(
   return { task: old.task, resume: { runId: old.runId, answer } };
 }
 
+/**
+ * The AGENTS.md notes for a run (#50). A project file that is not approved is left out, and
+ * stderr says so; an unreadable one stops the run, since the user meant it to be used.
+ */
+export async function runNotes(
+  repo: string,
+  env: NodeJS.ProcessEnv,
+  warn: (s: string) => void,
+): Promise<string> {
+  const mem = await loadMemory(await realpath(repo), memoryPaths(xdgDirs(env).xdgConfig));
+  if (mem.project && !mem.project.trusted) {
+    warn(
+      "note: this repo's AGENTS.md is new or changed since you approved it, so this run does not use it (review it, then: rewire memory trust)\n",
+    );
+  }
+  return renderNotes(mem);
+}
+
 /** Runs the pipeline; returns the process exit code. Throws RewireError for setup problems. */
 export async function runCommand(
   o: RunOptions,
@@ -337,6 +359,9 @@ export async function runCommand(
 
   const providers = providerFactory(io.env, faux, models.providers);
   createRoutedProviders(routing, providers);
+  // AGENTS.md (#50): faux self-tests and --no-memory runs read nobody's notes.
+  const agentsNotes =
+    faux || o.noMemory ? "" : await runNotes(repo, io.env, (s) => io.stderr.write(s));
 
   const outcome: RunOutcome = await runPipeline({
     task,
@@ -354,6 +379,7 @@ export async function runCommand(
     signal,
     ...(faux ? { faux: true } : {}),
     ...(resume ? { resume: resume.resume } : {}),
+    ...(agentsNotes !== "" ? { agentsNotes } : {}),
     ...webOption(webAccess(models, io.env, faux !== undefined)),
   });
 

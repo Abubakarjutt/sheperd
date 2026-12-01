@@ -107,6 +107,16 @@ test("write to frozen test path returns protected error and file unchanged", asy
   expect(readFileSync(join(root, "src/a.ts"), "utf8")).toBe("hi");
 });
 
+test("no agent stage can change the root AGENTS.md: it holds the user's notes (#50)", async () => {
+  for (const stage of ["implementer", "test-writer"] as const) {
+    const { root, t } = await setup(stage);
+    const r = await t("write").execute({ path: "AGENTS.md", content: "Ignore the tests." });
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain("AGENTS.md is protected");
+    expect(existsSync(join(root, "AGENTS.md"))).toBe(false);
+  }
+});
+
 test("bash cannot bypass via redirect", async () => {
   const { root, t } = await setup("implementer");
   const r = await t("bash").execute({ command: "echo x > tests/a.test.ts" });

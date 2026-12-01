@@ -428,6 +428,11 @@ export type ChatSessionOptions = {
    */
   preflight?: () => Promise<void>;
   /**
+   * The AGENTS.md notes (`renderNotes` from @rewire/memory, design decision #50), read before each
+   * turn: a note learned mid-session applies from the next message. "" or unset: none.
+   */
+  notes?: () => string;
+  /**
    * Served through one `skill` tool per ChatSession. The session does NOT own the set: the
    * caller disposes it (`disposeSkillSet`) when the TUI exits. Its root is never writable here.
    */
@@ -863,7 +868,10 @@ export class ChatSession {
       const code = this.codeIndex() ? `\n\n${CODE_NOTICE}` : "";
       this.systemText = `${chatPrompt()}${web}${code}\n\n${skillIndex(this.opts.skills)}`;
     }
-    return this.systemText;
+    // The notes change only when rewire learns or the user edits a file, so the prompt's bytes
+    // (and a server's prefix cache) stay the same from turn to turn otherwise.
+    const notes = this.opts.notes?.() ?? "";
+    return notes === "" ? this.systemText : `${this.systemText}\n\n${notes}`;
   }
 
   /** The repo's code index, or undefined when the code tools are off. */

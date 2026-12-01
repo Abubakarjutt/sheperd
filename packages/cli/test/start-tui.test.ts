@@ -128,7 +128,7 @@ describe("skills off by default (#48)", () => {
         ).toContain("u2:false");
         const change = await c?.toggle("u2", true);
         expect(change).toMatchObject({ ok: true, note: "u2 is on (1 on for this project)" });
-        expect(change && change.ok && change.session).toBeDefined();
+        expect(change?.ok && change.session).toBeDefined();
         return 0;
       },
     });

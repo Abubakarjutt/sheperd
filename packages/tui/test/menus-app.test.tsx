@@ -105,10 +105,10 @@ describe("/ command menu", () => {
     const { v, sent } = mount();
     v.stdin.write("/");
     let f = await waitText(v, "start a gated run directly");
-    expect(f).toContain("/clear");
+    expect(f).toContain("/continue");
     v.stdin.write("ru");
     f = await waitInput(v, "/ru");
-    expect(f).not.toContain("/clear");
+    expect(f).not.toContain("/continue");
     v.stdin.write(TAB);
     f = await waitInput(v, "/run ");
     // A space ends the name: the menu is closed.

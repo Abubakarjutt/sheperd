@@ -15,6 +15,7 @@ import { type ChatMessage, type ModelRef, type Provider, structured } from "@rew
 import { type CapabilityProfile, profileFor, SandboxClient } from "@rewire/sandbox";
 import type { SkillSet } from "@rewire/skills";
 import { CODE_NOTICE, type CodeAccess, createTools, type WebAccess } from "@rewire/tools";
+import { withNotes } from "../agents-notes.js";
 import { PACKAGE_ROOT } from "../assets.js";
 import { stageContext } from "../context-budget.js";
 import { authorSkills } from "../skills.js";
@@ -40,6 +41,11 @@ export type SpecInput = {
   signal?: AbortSignal;
   /** Claude skills: the index and the `skill` tool are added to the exploration agent. */
   skills?: SkillSet;
+  /**
+   * The AGENTS.md notes (`renderNotes` from @rewire/memory, design decision #50), appended to
+   * this stage's system prompt. Unset or "": the prompt is unchanged.
+   */
+  agentsNotes?: string;
   /** Required: the stage never invents a policy (#20). */
   policy: Policy;
   /** Web access: `web_search` and `web_fetch` for the exploration agent, when policy allows. */
@@ -225,7 +231,7 @@ async function explore(
   const explored = await runAgent({
     provider: input.provider,
     model: input.model.model,
-    system: sk.system(web.system(exploring)),
+    system: withNotes(sk.system(web.system(exploring)), input.agentsNotes),
     prompt: input.task,
     tools,
     maxTurns: MAX_TURNS,

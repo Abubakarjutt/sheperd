@@ -52,6 +52,7 @@ import {
   newLive,
   takeFinished,
 } from "./live-turn.js";
+import type { MemoryDep } from "./memory.js";
 import { ModelPicker } from "./model-picker.js";
 import { ClarifyPanel, ConfirmCard, ProposalCard } from "./proposal.js";
 import {
@@ -124,12 +125,14 @@ export type AppProps = {
   skills?: SkillsInfo | (() => SkillsInfo | undefined);
   /** The `rewire doctor` output, for `/doctor` (injected: the CLI depends on this package). */
   doctor?: () => Promise<string>;
+  /** `/skills` search, on/off per project and install (#48); see SkillsControlDep. */
+  skillsControl?: SkillsControlDep;
+  /** AGENTS.md memory (#50): `/memory`, `/remember`, `/forget`, and learning after each turn. */
+  memory?: MemoryDep;
   /**
    * Failure reports (#47), for `/report`: read a run's report, and file one as a GitHub issue
    * with the user's own login. Only ever called after the user answered y to the shown text.
    */
-  /** `/skills` search, on/off per project and install (#48); see SkillsControlDep. */
-  skillsControl?: SkillsControlDep;
   reports?: {
     /** Where issues are filed (`owner/repo`), for the question. */
     issueRepo: string;
@@ -238,6 +241,7 @@ export function App(props: AppProps) {
     bindInterrupt,
     reports,
     skillsControl,
+    memory,
   } = props;
   const routingControl = props.routingControl;
   const skillsProp = props.skills;
@@ -460,6 +464,37 @@ export function App(props: AppProps) {
     [add],
   );
 
+  /** Shows what a memory call returns (#50); its failure is shown, never thrown. */
+  const showMemory = useCallback(
+    (lines: Promise<string[]>) => {
+      lines.then(
+        (l) => {
+          if (l.length > 0) note(l.join("\n"));
+        },
+        (err: unknown) => add(errorEntry(err)),
+      );
+    },
+    [note, add],
+  );
+
+  /** Learning runs after the turn, from the user's own words only; quiet when nothing is learned. */
+  const learn = useCallback(
+    (words: string) => {
+      if (memory) showMemory(memory.learn(words));
+    },
+    [memory, showMemory],
+  );
+
+  // The project's AGENTS.md is used only once approved: say so at start when it is not.
+  useEffect(() => {
+    memory?.startNotice().then(
+      (line) => {
+        if (line !== undefined) note(line, true);
+      },
+      () => {},
+    );
+  }, [memory, note]);
+
   const onRunDone = useCallback(
     (outcome: RunDone) => {
       add({ kind: "note", text: outcomeMessage(outcome) });
@@ -570,6 +605,7 @@ export function App(props: AppProps) {
         setLive(liveRef.current);
         try {
           const turn = await sessionRef.current.send(text, ac.signal);
+          learn(text);
           const { rest, streamed } = endLive();
           // Streamed text is the turn's text (its last part is the final answer): shown once.
           const final: TranscriptEntry[] =
@@ -591,7 +627,7 @@ export function App(props: AppProps) {
           refreshStatus();
         }
       }),
-    [exclusive, add, note, endLive, refreshStatus],
+    [exclusive, add, note, endLive, refreshStatus, learn],
   );
 
   /** `/compact [focus]`: the live area shows the spinner; Esc (or Ctrl-C) cancels it. */
@@ -808,8 +844,18 @@ export function App(props: AppProps) {
               true,
             );
           }
+          learn(c.answer);
           return startRun(last.task, { runId: last.runId, answer: c.answer });
         }
+        case "memory":
+          if (!memory) return note("memory is not available here", true);
+          return showMemory(c.trust ? memory.trust() : memory.view());
+        case "remember":
+          if (!memory) return note("memory is not available here", true);
+          return showMemory(memory.remember(c.text, c.global));
+        case "forget":
+          if (!memory) return note("memory is not available here", true);
+          return showMemory(memory.forget(c.id));
         case "checkpoints":
           if (c.set) setCheckpoints(c.set);
           return note(describeCheckpoints(c.set ?? checkpoints));
@@ -890,6 +936,9 @@ export function App(props: AppProps) {
       add,
       compactNow,
       showContext,
+      memory,
+      showMemory,
+      learn,
     ],
   );
 

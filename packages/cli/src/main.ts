@@ -4,6 +4,7 @@ import { CALIBRATE_USAGE, calibrateCommand } from "./calibrate.js";
 import { runDoctor } from "./doctor.js";
 import { INDEX_USAGE, indexCommand } from "./index-command.js";
 import { isInteractive, tuiRequiresTty } from "./interactive.js";
+import { MEMORY_USAGE, memoryCommand } from "./memory-command.js";
 import { effectivePlatform, isSupported, PLATFORM_MESSAGE } from "./platform.js";
 import { REPORT_USAGE, reportCommand } from "./report-command.js";
 import { formatError, runCommand } from "./run.js";
@@ -14,13 +15,14 @@ import { SKILLS_USAGE, skillsCommand } from "./skills-command.js";
 const USAGE = `usage:
   rewire                      (on a terminal: the interactive session)
   rewire chat [--repo <path>] [--models <file>]
-  rewire run <task> [--repo <path>] [--models <file>] [--headless] [--no-web]
-  rewire run --task-file <path> [--repo <path>] [--models <file>] [--headless] [--no-web]
-  rewire run --resume <run-id> --answer <text> [--repo <path>] [--models <file>] [--headless] [--no-web]
+  rewire run <task> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
+  rewire run --task-file <path> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
+  rewire run --resume <run-id> --answer <text> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
   rewire doctor [--models <file>] [--repo <path>]
   rewire index [--repo <path>] [--rebuild]
   rewire report <run-id> [--repo <path>]
   rewire skills [list|search <words>|on <name>|off <name>|install <source>] [--repo <path>]
+  rewire memory [show|trust|remember [--global] <note>|forget <id>] [--repo <path>]
   rewire calibrate <provider:model> [--max <tokens>] [--yes] [--models <file>] [--fresh]
 `;
 
@@ -46,6 +48,7 @@ async function main(argv: string[]): Promise<number> {
   if (command === "index") return await index(rest);
   if (command === "report") return await report(rest);
   if (command === "skills") return await skills(rest);
+  if (command === "memory") return await memory(rest);
   if (command !== "run" && command !== "doctor") {
     process.stderr.write(`unknown command: ${JSON.stringify(command.slice(0, 40))}\n${USAGE}`);
     return 1;
@@ -60,6 +63,7 @@ async function main(argv: string[]): Promise<number> {
         "task-file": { type: "string" },
         headless: { type: "boolean", default: false },
         "no-web": { type: "boolean", default: false },
+        "no-memory": { type: "boolean", default: false },
         resume: { type: "string" },
         answer: { type: "string" },
       },
@@ -92,6 +96,7 @@ async function main(argv: string[]): Promise<number> {
         models: values.models,
         headless: values.headless === true,
         noWeb: values["no-web"] === true,
+        noMemory: values["no-memory"] === true,
         resume: values.resume,
         answer: values.answer,
       },
@@ -227,6 +232,46 @@ async function skills(args: string[]): Promise<number> {
         repo: values.repo,
         on: values.on === true,
         replace: values.replace === true,
+        yes: values.yes === true,
+      },
+      {
+        stdout: process.stdout,
+        stdin: process.stdin,
+        cwd: process.cwd(),
+        env: process.env,
+        interactive: isInteractive(process),
+      },
+    );
+  } catch (e) {
+    process.stderr.write(`${formatError(e)}\n`);
+    return 1;
+  }
+}
+
+/** `rewire memory …` (#50): show, approve and edit the AGENTS.md notes. */
+async function memory(args: string[]): Promise<number> {
+  try {
+    const { values, positionals } = parseArgs({
+      args,
+      allowPositionals: true,
+      options: {
+        repo: { type: "string" },
+        global: { type: "boolean", default: false },
+        yes: { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+    if (values.help === true) {
+      process.stdout.write(MEMORY_USAGE);
+      return 0;
+    }
+    const [action, ...rest] = positionals;
+    return await memoryCommand(
+      {
+        action,
+        args: rest,
+        repo: values.repo,
+        global: values.global === true,
         yes: values.yes === true,
       },
       {

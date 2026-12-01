@@ -221,6 +221,9 @@ works).
 | `/continue <answer>`                       | Resume the last escalated run with your answer (see "Resuming a run").        | no           |
 | `/report`                                  | Show the last failed run's report; file it as a GitHub issue if you answer y. | no           |
 | `/skills`                                  | Browse skills and their files; review pending repo skills.                    | browse only  |
+| `/memory [trust]`                          | Show the AGENTS.md notes; `trust` approves this repo's file (see "Memory").   | yes          |
+| `/remember [--global] <note>`              | Add a note to this repo's AGENTS.md (`--global`: to every project's).         | no           |
+| `/forget <id>`                             | Remove a learned note by the id `/memory` shows.                              | no           |
 | `/checkpoints [contract] [tests] [commit]` | Show or set where runs pause. `/checkpoints off` pauses nowhere.              | show only    |
 | `/model` (or `/models`)                    | Choose the model for each role (see "Choosing models").                       | show only    |
 | `/resume [id]`                             | List stored sessions, or resume one.                                          | no           |
@@ -552,6 +555,60 @@ with every skill you have in its context.
 Limits: `SKILL.md` up to 256 KiB. A repo skill directory up to 2 MiB and 200 files, with no
 symlinks. A user skill directory up to 64 MiB and 5000 files; its symlinks are followed only to
 targets inside your home directory that are not credential files.
+
+## Memory: AGENTS.md
+
+rewire keeps standing notes in `AGENTS.md` files, the same convention Codex and other agents
+read, and **learns into them from you over time**:
+
+- **Two files.** Your notes for every project in `$XDG_CONFIG_HOME/rewire/AGENTS.md` (default
+  `~/.config/rewire/AGENTS.md`), and each repo's own `AGENTS.md` at its root. Both go to the chat,
+  the spec stage, the test writer and the implementer. The reviewers and the verifier never get
+  them, so the independent check stays independent.
+- **What you write stays yours.** rewire adds to and removes from one section only, and never
+  touches the rest of the file:
+
+  ```markdown
+  <!-- rewire:learned -->
+  ## Learned by rewire
+
+  - Use pnpm, not npm. (from: you, 2026-12-01)
+  <!-- /rewire:learned -->
+  ```
+
+  A repo's `AGENTS.md` that is a symlink to a file in the same repo (to `CLAUDE.md`, say) is read
+  and written through the link; one pointing outside the repo is refused. Your own global file may
+  link anywhere (a dotfiles repo).
+- **It learns from you, and only you.** After a chat message of yours (or a `/continue` answer)
+  that states something lasting ("from now on…", "we use…", "don't…"), the chat model decides
+  whether it is a note and where it belongs: this project, or every project when you say so. You
+  see one line, `Learned [id] … · /forget <id> undoes it`. Messages without such a cue cost no
+  model call. Nothing is learned from code, tool output, web pages or a model's own text, so
+  nothing a repository or page says can write itself into a later prompt. When you change your
+  mind, it removes the old note.
+- **Notes never loosen verification.** The prompt says the notes never change the task, the
+  contract, the frozen tests, the policy or the gates, and a note that would (skip the tests,
+  silence lint, `--no-verify`, `@ts-ignore`, …) is refused, never written. No agent stage can
+  change the root `AGENTS.md` (it is a protected path).
+- **A repo's file needs your approval.** A repo's `AGENTS.md` may come from anyone who can push
+  to it, so rewire uses it only at a sha256 you approved (in
+  `$XDG_CONFIG_HOME/rewire/trusted-agents.json`). A file that is new, or changed by anything but
+  rewire (a pull, a teammate, your editor), is left out until you look at it and approve it:
+  `/memory` then `/memory trust`, or `rewire memory trust`, which prints the file and asks.
+  rewire's own edits keep it approved, and it never learns into a file you have not approved.
+- **Uncommitted is fine.** Learning edits the file between your commits; an uncommitted root
+  `AGENTS.md` never makes a run refuse with `dirty_tree`, and a run reads it from your checkout.
+  Commit it when you like, and your team gets the notes (each teammate approves them once).
+- **Limits.** 50 learned notes per file (a new one past that is refused, never evicted), 200
+  characters each, 64 KiB read per file, 16 000 characters of notes per prompt.
+  `rewire run --no-memory` leaves the notes out (the bench passes it), and faux runs never read them.
+
+```sh
+rewire memory                              # both files, their learned notes and ids
+rewire memory trust [--yes]                # show this repo's AGENTS.md, then approve it as it is
+rewire memory remember [--global] "Use pnpm, not npm."
+rewire memory forget <id>
+```
 
 ## Web access
 
@@ -890,19 +947,21 @@ resumed (`run_not_resumable`).
 ```sh
 rewire                                     # interactive session (on a TTY)
 rewire chat [--repo <path>] [--models <file>]
-rewire run "add a --json flag to the export command" [--repo <path>] [--models <file>] [--headless] [--no-web]
-rewire run --task-file task.md [--repo <path>] [--models <file>] [--headless] [--no-web]
-rewire run --resume <run-id> --answer <text> [--repo <path>] [--models <file>] [--headless] [--no-web]
+rewire run "add a --json flag to the export command" [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
+rewire run --task-file task.md [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
+rewire run --resume <run-id> --answer <text> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
 rewire index [--repo <path>] [--rebuild]   # build or refresh the code index (see "Code navigation")
 rewire report <run-id> [--repo <path>]     # show a failed run's report; file it as an issue on your yes
 rewire skills [list|search|on|off|install] # find, install and turn on skills per project (see "Skills")
+rewire memory [show|trust|remember|forget] # the AGENTS.md notes (see "Memory: AGENTS.md")
 ```
 
 `--repo` defaults to the current directory, which must be the root of a clean git repository
 (a package subdirectory of a monorepo is refused with `not_repo_root` in v0.1).
 `--headless` never asks questions (an ambiguous task escalates with reason
 `clarification_required`) and writes machine-readable events to stdout and the human summary to
-stderr. `--no-web` turns web access off for the run (see "Web access").
+stderr. `--no-web` turns web access off for the run (see "Web access"). `--no-memory` leaves the
+AGENTS.md notes out of the run (see "Memory: AGENTS.md").
 
 ### Failure reports
 
@@ -961,6 +1020,9 @@ Errors carry a stable code. The ones added with interactive mode and skills:
 | `report_not_found`                | `rewire report` named a run with no failure report.                                                         |
 | `report_not_filed`                | `gh issue create` failed or `gh` is not installed; nothing was filed.                                       |
 | `dirty_tree`                      | The repo has uncommitted or untracked changes; the message names them. A run starts from your last commit.  |
+| `agents_file_unreadable`          | An AGENTS.md is not a regular file, or is a symlink out of its folder.                                      |
+| `agents_file_not_approved`        | rewire will not learn into this repo's AGENTS.md: it changed since you approved it (`/memory trust`).       |
+| `agents_file_too_large`           | An AGENTS.md is over 64 KiB; rewire does not edit a file it cannot read whole.                              |
 
 ### Run directory
 

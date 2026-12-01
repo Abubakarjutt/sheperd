@@ -54,6 +54,11 @@ export type RunControllerOptions = {
   skills?: SkillSet;
   /** Web access for the spec and implementer stages (policy still decides). */
   web?: WebAccess;
+  /**
+   * The AGENTS.md notes (`renderNotes` from @rewire/memory, design decision #50) as they are when
+   * a run starts, for its author stages.
+   */
+  agentsNotes?: () => string;
   faux?: boolean;
   seams?: PipelineSeams;
   /** Test seam; defaults to `runPipeline`. */
@@ -169,6 +174,7 @@ export class RunController {
       settle(slot?.prompt.kind === "clarify" ? null : { action: "stop" });
     };
 
+    const notes = this.opts.agentsNotes?.() ?? "";
     const input: RunPipelineInput = {
       task,
       repo: this.opts.repo,
@@ -186,6 +192,7 @@ export class RunController {
       checkpointKinds: kinds,
       ...(opts.resume ? { resume: opts.resume } : {}),
       ...(this.opts.skills ? { skills: this.opts.skills } : {}),
+      ...(notes ? { agentsNotes: notes } : {}),
       ...(this.opts.web ? { web: this.opts.web } : {}),
       ...(this.opts.faux ? { faux: true } : {}),
       ...(this.opts.ollamaTimeout ? { ollamaTimeout: this.opts.ollamaTimeout } : {}),

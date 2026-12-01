@@ -89,6 +89,8 @@ export type StartDeps = {
   doctor?: () => Promise<string>;
   /** Failure reports for `/report` (#47); see AppProps.reports. */
   reports?: NonNullable<TuiDeps["reports"]>;
+  /** AGENTS.md memory (#50) for `/memory`, `/remember`, `/forget` and learning; see MemoryDep. */
+  memory?: NonNullable<TuiDeps["memory"]>;
   /** The routing text for `/model` (re-read on each use when a getter). */
   routing?: string | (() => string);
   /**
@@ -401,6 +403,7 @@ export async function startInteractive(d: StartDeps): Promise<number> {
       warnings: r.warnings,
       ...(d.doctor ? { doctor: d.doctor } : {}),
       ...(d.reports ? { reports: d.reports } : {}),
+      ...(d.memory ? { memory: d.memory } : {}),
       ...(skillsControl ? { skillsControl } : {}),
       ...(d.routing !== undefined ? { routing: d.routing } : {}),
       ...(routingControl ? { routingControl } : {}),

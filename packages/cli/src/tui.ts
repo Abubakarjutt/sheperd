@@ -1,5 +1,6 @@
 import { join, resolve } from "node:path";
 import { Writable } from "node:stream";
+import { memoryPaths } from "@rewire/memory";
 import {
   type CompactionConfig,
   ISSUE_REPO,
@@ -41,6 +42,7 @@ import { renderTrustPrompt, renderTui, routingLines } from "@rewire/tui";
 import { runDoctor } from "./doctor.js";
 import { loadFauxScript } from "./faux.js";
 import { isInteractive, tuiRequiresTty } from "./interactive.js";
+import { MemoryControl } from "./memory-control.js";
 import { effectivePlatform } from "./platform.js";
 import { ghIssueCreate, readFailureReport } from "./report-command.js";
 import { RoutingControl } from "./routing-control.js";
@@ -117,6 +119,8 @@ export type ChatSessionsOptions = {
   ollamaTimeoutMs?: number;
   /** The run preflight `propose_run` checks before asking (#44); see ChatSessionOptions. */
   preflight?: () => Promise<void>;
+  /** The AGENTS.md notes (#50), read before each turn; see ChatSessionOptions. */
+  notes?: () => string;
 };
 
 /**
@@ -152,6 +156,7 @@ export function chatSessions(o: ChatSessionsOptions): StartDeps["newSession"] {
     const opts = {
       repo: o.repo,
       ...(o.preflight ? { preflight: o.preflight } : {}),
+      ...(o.notes ? { notes: o.notes } : {}),
       model: chatModel,
       provider: o.providers(chatModel),
       policy: o.policy,
@@ -222,6 +227,13 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
   const trustFile = join(xdgConfig, "rewire", "trusted-skills.json");
   const skillStore = skillPaths(io.env);
   const store = new SessionStore();
+  // AGENTS.md memory (#50): the chat and every run read the notes; the chat model learns.
+  const memory = new MemoryControl({
+    repo,
+    paths: memoryPaths(xdgConfig),
+    learner: () => ({ provider: providers(control.current().spec), model: control.current().spec }),
+  });
+  await memory.load().catch(() => undefined); // an unreadable file: /memory says why
   // The chat model is the author model.
   const chatModel = routing.spec;
   const renderOptions = { stdin: io.stdin, stdout: io.stdout, stderr: io.stderr };
@@ -269,6 +281,7 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
             models.providers,
           ),
         }),
+      notes: () => memory.notes(),
       providers,
       policy,
       store,
@@ -296,9 +309,11 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
         ),
         policy,
         skills,
+        agentsNotes: () => memory.notes(),
         ...web,
         ...(faux ? { faux: true } : {}),
       }),
+    memory,
     reports: {
       issueRepo: ISSUE_REPO,
       read: (runId) => readFailureReport(repo, runId),

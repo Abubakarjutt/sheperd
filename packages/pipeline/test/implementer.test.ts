@@ -103,6 +103,7 @@ async function run(
     web?: ImplementerInput["web"];
     code?: ImplementerInput["code"];
     clientFactory?: (p: never) => SandboxClient;
+    agentsNotes?: string;
   } = {},
 ) {
   const root = over.root ?? makeRepo();
@@ -126,6 +127,7 @@ async function run(
     ...(over.feedback ? { feedback: over.feedback } : {}),
     ...(over.maxTurns ? { maxTurns: over.maxTurns } : {}),
     ...(over.signal ? { signal: over.signal } : {}),
+    ...(over.agentsNotes !== undefined ? { agentsNotes: over.agentsNotes } : {}),
   });
   return { root, provider, events, promise };
 }
@@ -471,6 +473,19 @@ test("a long implementer turn clears its oldest tool outputs to fit the model's 
     else process.env.REWIRE_FAUX_WINDOW = prev;
   }
 });
+
+test("AGENTS.md notes end the implementer's system prompt; without them it is unchanged (#50)", async () => {
+  const gates = () => [stub("tsc", [["pass"]])];
+  const plain = await run([text("ok")], { gates: gates() });
+  await plain.promise;
+  const noted = await run([text("ok")], { gates: gates(), agentsNotes: "NOTES: use pnpm" });
+  await noted.promise;
+  const empty = await run([text("ok")], { gates: gates(), agentsNotes: "" });
+  await empty.promise;
+  const base = plain.provider.requests[0]?.system ?? "";
+  expect(noted.provider.requests[0]?.system).toBe(`${base}\n\nNOTES: use pnpm`);
+  expect(empty.provider.requests[0]?.system).toBe(base);
+}, 60000);
 
 test("stage events are emitted and owned clients are disposed", async () => {
   const events: RunEvent[] = [];

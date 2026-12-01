@@ -19,11 +19,11 @@ describe("result file names", () => {
 });
 
 describe("rewireArgs: how the bench starts a run", () => {
-  test("every run passes --no-web, so no task can go online (a fixture policy cannot loosen it)", () => {
+  test("every run passes --no-web and --no-memory: no task goes online or reads anyone's notes", () => {
     const task = { id: "t", dir: "/x", meta: {} as never, taskFile: "/x/task.md" };
     for (const o of [{}, { models: "models.toml" }]) {
       const args = rewireArgs("/repo", task, o as never);
-      expect(args.slice(1, 4)).toEqual(["run", "--headless", "--no-web"]);
+      expect(args.slice(1, 5)).toEqual(["run", "--headless", "--no-web", "--no-memory"]);
       expect(args).toContain("/x/task.md");
     }
   });

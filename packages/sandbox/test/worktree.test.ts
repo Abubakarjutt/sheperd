@@ -93,6 +93,15 @@ test("run artifacts under .rewire/runs, worktrees and cache do not make the repo
   await expect(assertCleanRepo(dir)).rejects.toMatchObject({ code: "dirty_tree" });
 });
 
+test("an uncommitted root AGENTS.md does not make the repo dirty; a nested one does (#50)", async () => {
+  const dir = makeRepo();
+  writeFileSync(join(dir, "AGENTS.md"), "- Use pnpm.\n");
+  await expect(assertCleanRepo(dir)).resolves.toMatchObject({ branch: "main" });
+  mkdirSync(join(dir, "docs"));
+  writeFileSync(join(dir, "docs", "AGENTS.md"), "x\n");
+  await expect(assertCleanRepo(dir)).rejects.toMatchObject({ code: "dirty_tree" });
+});
+
 test("chat sessions under .rewire/sessions do not make the repo dirty (C1)", async () => {
   const dir = makeRepo();
   mkdirSync(join(dir, ".rewire", "sessions"), { recursive: true });

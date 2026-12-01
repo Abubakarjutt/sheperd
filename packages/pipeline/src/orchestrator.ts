@@ -145,6 +145,11 @@ export type RunPipelineInput = {
   /** Claude skills for the author stages (spec, test-writer, implementer) only. The caller owns the set. */
   skills?: SkillSet;
   /**
+   * The AGENTS.md notes (`renderNotes` from @rewire/memory, design decision #50) for the author
+   * stages only, read by the caller from the repo's checkout when the run starts.
+   */
+  agentsNotes?: string;
+  /**
    * Web access (`web_search`, `web_fetch`) for the spec and implementer agents only, when policy
    * has web on. Never the test-writer, reviewers or verifier. Unset: no stage has web tools.
    * `faux` does not turn it off: a caller running a faux self-test must leave this unset (the
@@ -982,6 +987,7 @@ async function execute(ctx: Ctx): Promise<void> {
         policy,
         ...(notes.length > 0 ? { reviewerNotes: [...notes] } : {}),
         ...(input.skills ? { skills: input.skills } : {}),
+        ...(input.agentsNotes ? { agentsNotes: input.agentsNotes } : {}),
         ...(input.web ? { web: input.web } : {}),
         ...codeFor("spec"),
         ...sig,
@@ -1018,6 +1024,7 @@ async function execute(ctx: Ctx): Promise<void> {
       policy,
       gateGuard: preGate(worktree, st, sig),
       ...(input.skills ? { skills: input.skills } : {}),
+      ...(input.agentsNotes ? { agentsNotes: input.agentsNotes } : {}),
       ...codeFor("test-writer"),
       ...sig,
       ...clientFactory,
@@ -1074,6 +1081,7 @@ async function execute(ctx: Ctx): Promise<void> {
       ...(input.seams?.implementerMaxTurns ? { maxTurns: input.seams.implementerMaxTurns } : {}),
       gateGuard: preGate(worktree, st, sig),
       ...(input.skills ? { skills: input.skills } : {}),
+      ...(input.agentsNotes ? { agentsNotes: input.agentsNotes } : {}),
       ...(input.web ? { web: input.web } : {}),
       ...codeFor("implementer"),
       ...sig,
