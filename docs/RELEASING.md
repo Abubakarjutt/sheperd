@@ -113,8 +113,8 @@ The workflow cannot do these for you; it refuses to publish until they are in pl
 
 ```sh
 git checkout main && git pull
-git tag v0.1.0-beta.5
-git push origin v0.1.0-beta.5
+git tag v0.1.0-beta.6
+git push origin v0.1.0-beta.6
 ```
 
 The tag push runs `release.yml`:
@@ -157,7 +157,7 @@ release:
 
 ```sh
 npm view sheperd dist-tags                    # see where latest and next point
-npm dist-tag add sheperd@0.1.0-beta.5 latest  # promote a release (or move latest back)
+npm dist-tag add sheperd@0.1.0-beta.6 latest  # promote a release (or move latest back)
 ```
 
 Later pre-releases only move `next`. To promote one, run `npm dist-tag add sheperd@<version>
