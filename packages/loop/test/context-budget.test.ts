@@ -6,6 +6,8 @@ import {
   type AgentTool,
   type ContextBudget,
   clearedStub,
+  fitRequest,
+  LOW_WATER_SHARE,
   runAgent,
   uncachedRead,
 } from "../src/index.js";
@@ -268,5 +270,61 @@ describe("runAgent context budget (#42)", () => {
     });
     expect((await done).endedBy).toBe("model");
     expect(observe).toHaveBeenCalledWith(expect.any(Number), 0);
+  });
+});
+
+describe("fitRequest clearing keeps the cached prefix long", () => {
+  /** A run: the task, then one read call per size, with a result of that many characters. */
+  const runOf = (sizes: number[]): ChatMessage[] => {
+    const out: ChatMessage[] = [{ role: "user", content: "task" }];
+    sizes.forEach((n, i) => {
+      out.push({
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: `c${i}`, name: "read", arguments: { path: `f${i}` } }],
+      });
+      out.push({ role: "tool", content: "x".repeat(n), toolCallId: `c${i}` });
+    });
+    return out;
+  };
+  const fit = (messages: ChatMessage[], limit: number, window = 1_000_000) =>
+    fitRequest({
+      system: "",
+      messages,
+      tools: [],
+      from: 0,
+      cleared: new Map(),
+      agentTools: [bigRead],
+      estimate: (s, m) => chars.estimate(s, m),
+      limit,
+      window,
+    });
+  const firstChanged = (before: ChatMessage[], after: ChatMessage[]) =>
+    after.findIndex((m, i) => m.content !== before[i]?.content);
+
+  test("small results are not stubbed by the limit pass, so the re-read starts later", () => {
+    // Limit 20,000: results saving under 5% of it (1,000 chars) are left as they are.
+    const messages = runOf([300, 300, 9000, 300, 9000, 6000, 6000, 6000]);
+    const r = fit(messages, 20_000);
+    expect(r.newly).toBeGreaterThan(0);
+    expect(firstChanged(messages, r.messages)).toBe(6);
+    expect(r.messages[2]?.content).toBe("x".repeat(300));
+    expect(r.messages[4]?.content).toBe("x".repeat(300));
+  });
+
+  test("a clearing goes down to half the limit (LOW_WATER_SHARE), so clearings are rarer", () => {
+    expect(LOW_WATER_SHARE).toBe(0.5);
+    const messages = runOf(Array.from({ length: 12 }, () => 3000));
+    const r = fit(messages, 30_000);
+    const after = chars.estimate("", r.messages);
+    expect(after).toBeLessThanOrEqual(15_000);
+    expect(after).toBeGreaterThan(12_000);
+  });
+
+  test("the window guarantee still clears small results when it must", () => {
+    const messages = runOf(Array.from({ length: 40 }, () => 400));
+    const r = fit(messages, 100_000, 10_000);
+    expect(chars.estimate("", r.messages)).toBeLessThanOrEqual(8_500);
+    expect(r.budget.reason).toBe("window");
   });
 });
