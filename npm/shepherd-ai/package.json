@@ -1,6 +1,6 @@
 {
   "name": "shepherd-ai",
-  "version": "0.1.0-beta.7",
+  "version": "0.1.0-beta.8",
   "description": "rewire: an anti-slop coding harness. Tests first, frozen; a sandboxed implementer; hard gates and an independent multi-model review before anything is committed.",
   "license": "Apache-2.0",
   "type": "module",
@@ -22,10 +22,10 @@
     "linux"
   ],
   "optionalDependencies": {
-    "shepherd-ai-darwin-arm64": "0.1.0-beta.7",
-    "shepherd-ai-darwin-x64": "0.1.0-beta.7",
-    "shepherd-ai-linux-arm64": "0.1.0-beta.7",
-    "shepherd-ai-linux-x64": "0.1.0-beta.7"
+    "shepherd-ai-darwin-arm64": "0.1.0-beta.8",
+    "shepherd-ai-darwin-x64": "0.1.0-beta.8",
+    "shepherd-ai-linux-arm64": "0.1.0-beta.8",
+    "shepherd-ai-linux-x64": "0.1.0-beta.8"
   },
   "repository": {
     "type": "git",
