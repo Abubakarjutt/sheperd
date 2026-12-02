@@ -6,6 +6,8 @@ import { domainWithin } from "./web.js";
 export type PolicyOverlay = Partial<Omit<Policy, "web">> & { web?: Partial<WebPolicy> };
 
 const ARRAY_FIELDS = ["testGlobs", "protectedGlobs", "credentialDenyGlobs", "gates"] as const;
+/** Built-in gates added after v0.1 policies were written (see the gates merge below). */
+const LATER_GATES: readonly string[] = ["suppressions"];
 const LOWER_ONLY = ["maxFixRounds", "noProgressRounds", "gateTimeoutMs"] as const;
 
 /**
@@ -42,7 +44,11 @@ export function mergeTightenOnly(base: Policy, overlay: PolicyOverlay): Policy {
   for (const f of ARRAY_FIELDS) {
     const v = overlay[f];
     if (v === undefined) continue;
-    const missing = base[f].filter((x) => !v.includes(x));
+    // A gate added to the built-ins after a repo wrote its list is kept (the union below), not
+    // read as a removal: an older `gates = [...]` does not name it and must keep loading.
+    const missing = base[f].filter(
+      (x) => !v.includes(x) && !(f === "gates" && LATER_GATES.includes(x)),
+    );
     if (missing.length > 0)
       throw loosening(f, `must be a superset of the base (missing: ${missing.join(", ")})`);
     out[f] = [...new Set([...base[f], ...v])];

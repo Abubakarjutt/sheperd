@@ -137,6 +137,28 @@ describe("semgrep gate", () => {
     expect(r.summary).toBe("no changed files");
   });
 
+  test("a finding on a line that existed at baseRef does not block; one on an added line does", async () => {
+    const { root, ctx } = makeRepo({
+      "src/h.js": "export function h(req) { return eval(req.query.x); }\n",
+    });
+    write(
+      root,
+      "src/h.js",
+      "export function h(req) { return eval(req.query.x); }\nexport const ok = 1;\n",
+    );
+    const pre = await semgrepGate.run(ctx);
+    expect(pre.status).toBe("pass");
+    expect(JSON.stringify(pre.details)).toContain("preexistingFindings");
+    write(
+      root,
+      "src/h.js",
+      "export function h(req) { return eval(req.query.x); }\nexport const g = (req) => eval(req.body.y);\n",
+    );
+    const r = await semgrepGate.run(ctx);
+    expect(r.status).toBe("fail");
+    expect(r.summary).toContain("src/h.js:2");
+  });
+
   test("a nosemgrep comment does not suppress a finding", async () => {
     const { root, ctx } = makeRepo();
     write(root, "a.js", "export const f = (req) => eval(req.body.x); // nosemgrep\n");

@@ -81,9 +81,7 @@ test("the repo layer may raise gateTimeoutMs up to the 30-minute cap", async () 
 test("the repo layer may set testGateExclude; a later layer may only drop entries", async () => {
   const p = await loadPolicy(await repoWith('testGateExclude = ["e2e/**", "tests/ai/**"]'));
   expect(p.testGateExclude).toEqual(["e2e/**", "tests/ai/**"]);
-  expect(mergeTightenOnly(p, { testGateExclude: ["e2e/**"] }).testGateExclude).toEqual([
-    "e2e/**",
-  ]);
+  expect(mergeTightenOnly(p, { testGateExclude: ["e2e/**"] }).testGateExclude).toEqual(["e2e/**"]);
   expect(() => mergeTightenOnly(p, { testGateExclude: ["src/**"] })).toThrow(/testGateExclude/);
   expect(() => mergeTightenOnly(DEFAULT_POLICY, { testGateExclude: ["x/**"] })).toThrow(
     /testGateExclude/,

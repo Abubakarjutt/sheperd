@@ -358,6 +358,9 @@ export async function runTestFiles(
     };
     if (ctx.pack.testRunner === "vitest") {
       const cfg = join(gateDir, "vitest.harness.config.mjs");
+      // vite writes the bundled config into the node_modules nearest the config file: give it
+      // a private, writable one here (never the worktree's, which is read-only to the gates).
+      await mkdir(join(gateDir, "node_modules"), { mode: 0o700 });
       const pc = projectConfigFile(VITEST_CONFIGS, baseList, changed);
       if (pc.changed) {
         throw new TestRunError(`${pc.changed} differs from ${ctx.baseRef}; the tests cannot run`);
@@ -429,8 +432,12 @@ export async function runTestFiles(
     try {
       raw = await readFile(outFile, "utf8");
     } catch {
+      // The harness config refused to run (a setup file changed since baseRef, ...).
+      const refused = /rewire harness: ([^\n]+)/.exec(stripAnsi(`${r.stdout}\n${r.stderr}`))?.[1];
       throw new TestRunError(
-        `test runner wrote no JSON report (exit ${r.exitCode})${opts.hint?.(`${r.stdout}\n${r.stderr}`) ?? ""}`,
+        refused !== undefined
+          ? `tests not run: ${refused.slice(0, 300)}`
+          : `test runner wrote no JSON report (exit ${r.exitCode})${opts.hint?.(`${r.stdout}\n${r.stderr}`) ?? ""}`,
         {
           exitCode: r.exitCode,
           output: tail(`${r.stdout}\n${r.stderr}`),
@@ -530,11 +537,20 @@ export async function runTestFiles(
       scope = undefined;
     }
     const own = (f: string) => f !== probeFile;
+    // The probe fails by design, so the runner exits 1 even when everything else passed. When
+    // the probe is the only failure (no other failing test, broken suite or unhandled error),
+    // the exit code is the one the project's own tests would give: 0.
+    const onlyProbeFailed =
+      assertionProbe?.enforced === true &&
+      r.exitCode === 1 &&
+      !tests.some((t) => own(t.file) && t.status === "failed") &&
+      !brokenSuites.some((b) => own(b.file)) &&
+      !/Unhandled (?:Errors?|Rejection)/i.test(stripAnsi(`${r.stdout}\n${r.stderr}`));
     return {
       tests: tests.filter((t) => own(t.file)),
       ranFiles: new Map([...ranFiles].filter(([f]) => own(f))),
       brokenSuites: brokenSuites.filter((b) => own(b.file)),
-      exitCode: r.exitCode,
+      exitCode: onlyProbeFailed ? 0 : r.exitCode,
       stdout: r.stdout,
       stderr: r.stderr,
       ...(assertionProbe ? { assertionProbe } : {}),
@@ -735,7 +751,13 @@ async function runIn(ctx: GateContext): Promise<GateOutput> {
         test: t.fullName,
         status: t.status,
         ...(t.failureMessages[0]
-          ? { message: stripAnsi(t.failureMessages[0]).split("\n").slice(0, 3).join(" ").slice(0, 300) }
+          ? {
+              message: stripAnsi(t.failureMessages[0])
+                .split("\n")
+                .slice(0, 3)
+                .join(" ")
+                .slice(0, 300),
+            }
           : {}),
       }));
     }
@@ -782,6 +804,7 @@ async function runIn(ctx: GateContext): Promise<GateOutput> {
     // failures; new ones are listed above.
     if (exitCode !== 0 && !(base?.failed && preexisting.length > 0)) {
       reasons.push(`test command exited ${exitCode}`);
+      if (reasons.length === 1) details.output = tail(stripAnsi(`${stdout}\n${stderr}`));
     }
 
     if (reasons.length > 0) {

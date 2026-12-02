@@ -472,7 +472,7 @@ async function redCheck(
     throw new RewireError(
       "assertion_rule_unenforced",
       `the ${ctx.pack.testRunner} runner did not fail the harness's no-assertion probe test: ${run.assertionProbe?.detail ?? "no probe result"}`,
-      "the red check needs a test runner that fails a test with no assertion: a vitest with expect.requireAssertions (vitest 5 has it), or jest with expect.hasAssertions",
+      "the red check needs a test runner that fails a test with no assertion: vitest 3.2 or later (expect.requireAssertions), or jest with expect.hasAssertions",
     );
   }
   const problems: Problem[] = [];

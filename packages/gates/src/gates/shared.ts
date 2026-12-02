@@ -64,6 +64,14 @@ export const PNPM_NO_INSTALL = "--config.verify-deps-before-run=false";
  * script calls `pnpm exec eslint`) inherits it too. */
 export const PNPM_NO_INSTALL_ENV = "pnpm_config_verify_deps_before_run=false";
 export function noInstall(argv: string[]): string[] {
+  // `/usr/bin/env VAR=value … pnpm …`: look past the env wrapper and its assignments.
+  if (argv[0] === ENV_BIN) {
+    let i = 1;
+    while (i < argv.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(argv[i] as string)) i++;
+    const inner = noInstall(argv.slice(i));
+    if (inner[0] === ENV_BIN) return [...inner.slice(0, 1), ...argv.slice(1, i), ...inner.slice(1)];
+    return argv;
+  }
   const [bin, ...rest] = argv;
   if (bin === undefined || basename(bin) !== "pnpm") return argv;
   return [ENV_BIN, PNPM_NO_INSTALL_ENV, bin, PNPM_NO_INSTALL, ...rest];

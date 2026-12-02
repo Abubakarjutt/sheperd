@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { diagKey, newEntries, parseLint, parseTsc } from "../src/findings.js";
 import { nextLintArgs } from "../src/gates/lint.js";
+import { noInstall, PNPM_NO_INSTALL, PNPM_NO_INSTALL_ENV } from "../src/gates/shared.js";
 
 const ROOT = "/work/tree";
 
@@ -95,6 +96,24 @@ test("next lint gets --no-cache (its .next/cache is read-only to the gates)", ()
   expect(nextLintArgs("pnpm", "next lint --dir src")).toEqual(["--no-cache"]);
   expect(nextLintArgs("pnpm", "eslint .")).toEqual([]);
   expect(nextLintArgs("pnpm", "next lint && tsc")).toEqual([]);
+});
+
+test("noInstall reaches pnpm behind an env wrapper (the tests gate sets TMPDIR and CI)", () => {
+  expect(noInstall(["/usr/bin/env", "CI=1", "pnpm", "exec", "vitest"])).toEqual([
+    "/usr/bin/env",
+    "CI=1",
+    PNPM_NO_INSTALL_ENV,
+    "pnpm",
+    PNPM_NO_INSTALL,
+    "exec",
+    "vitest",
+  ]);
+  expect(noInstall(["/usr/bin/env", "CI=1", "npm", "exec"])).toEqual([
+    "/usr/bin/env",
+    "CI=1",
+    "npm",
+    "exec",
+  ]);
 });
 
 test("newEntries is a multiset difference that ignores positions", () => {

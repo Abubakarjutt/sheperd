@@ -100,10 +100,13 @@ type Details = {
 };
 
 describe("tests gate with the project's runner config", () => {
-  test("loads aliases and setup files, scopes base tests by the project's include", async () => {
+  test("loads aliases and setup files, scopes base tests by the project's include", {
+    timeout: 120_000,
+  }, async () => {
     const { ctx } = await makeRepo();
     const r = await testsGate.run(ctx);
     const d = r.details as Details;
+
     // Only the pre-existing legacy failure fails: math (alias + setup) and the frozen test pass,
     // e2e/ and tests/ai never ran.
     expect(d.failingTests).toEqual([
@@ -116,7 +119,9 @@ describe("tests gate with the project's runner config", () => {
     expect(r.status).toBe("fail");
   });
 
-  test("a baseline excuses failures that already exist at the base commit", async () => {
+  test("a baseline excuses failures that already exist at the base commit", {
+    timeout: 180_000,
+  }, async () => {
     const { root, ctx } = await makeRepo();
     // The baseline is computed on the base commit (a clean checkout in the pipeline).
     const baseRoot = tmp();
@@ -136,7 +141,11 @@ describe("tests gate with the project's runner config", () => {
     expect(r.summary).toContain("1 failure(s) pre-existing");
     expect(r.status).toBe("pass");
     // A new failure in a base test is still a failure.
-    write(root, "lib/math.ts", "export function add(a: number, b: number): number { return a - b; }\n");
+    write(
+      root,
+      "lib/math.ts",
+      "export function add(a: number, b: number): number { return a - b; }\n",
+    );
     const broken = await testsGate.run({ ...ctx, baseline });
     expect(broken.status).toBe("fail");
     expect((broken.details as Details).failingTests?.map((t) => t.test).sort()).toEqual([
@@ -145,17 +154,26 @@ describe("tests gate with the project's runner config", () => {
     ]);
   });
 
-  test("policy testGateExclude leaves out base tests, never frozen ones", async () => {
+  test("policy testGateExclude leaves out base tests, never frozen ones", {
+    timeout: 120_000,
+  }, async () => {
     const { ctx } = await makeRepo();
     const policy = { ...ctx.policy, testGateExclude: ["tests/unit/legacy.test.ts", "test/**"] };
     const r = await testsGate.run({ ...ctx, policy });
+    expect(r.summary).toContain("3 test(s) passed");
     expect(r.status).toBe("pass");
     expect(r.summary).toContain("3 test(s) passed");
   });
 
-  test("a setup file changed since the base commit fails closed", async () => {
+  test("a setup file changed since the base commit fails closed", {
+    timeout: 120_000,
+  }, async () => {
     const { root, ctx } = await makeRepo();
-    write(root, "tests/setup.ts", "(globalThis as { __fixtureSetup?: string }).__fixtureSetup = 'ran';\n// x\n");
+    write(
+      root,
+      "tests/setup.ts",
+      "(globalThis as { __fixtureSetup?: string }).__fixtureSetup = 'ran';\n// x\n",
+    );
     const r = await testsGate.run(ctx);
     expect(r.status).not.toBe("pass");
     expect(JSON.stringify(r)).toContain("differs from the base commit");

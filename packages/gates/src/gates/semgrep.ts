@@ -15,6 +15,7 @@ import {
   resolveBin,
   SCAN_CHUNK,
 } from "./shared.js";
+import { addedLinesOf } from "./suppressions.js";
 
 /** rewire's own original ruleset (Apache-2.0); never registry rules (licence, ruling R20). */
 export const SEMGREP_RULES_FILE = join(PACKAGE_ROOT, "rules", "semgrep-default.yml");
@@ -65,6 +66,7 @@ const SemgrepOut = z.object({
       check_id: z.string(),
       path: z.string(),
       start: z.object({ line: z.number() }),
+      end: z.object({ line: z.number() }).optional(),
       extra: z.object({ severity: z.string(), message: z.string().optional() }),
     }),
   ),
@@ -246,7 +248,14 @@ const err = (summary: string, details: Record<string, unknown> = {}): GateOutput
   details: { network: NET, ...details },
 });
 
-type Finding = { rule: string; file: string; line: number; severity: string; message: string };
+type Finding = {
+  rule: string;
+  file: string;
+  line: number;
+  endLine?: number;
+  severity: string;
+  message: string;
+};
 
 /**
  * semgrep over the changed files with rewire's own rules, in two passes: pass 1 the JS/TS
@@ -379,6 +388,7 @@ export const semgrepGate: Gate = {
             rule: x.check_id.replace(/^.*?(rewire\.)/, "$1"),
             file: norm(x.path),
             line: x.start.line,
+            ...(x.end && x.end.line > x.start.line ? { endLine: x.end.line } : {}),
             severity: x.extra.severity,
             message: x.extra.message ?? "",
           };
@@ -437,10 +447,35 @@ export const semgrepGate: Gate = {
         errors: hardErrors.slice(0, 10),
       });
     }
-    const blocking = findings.filter((f) => f.severity === "ERROR");
+    // Only a finding that touches a line added since baseRef blocks: one in an untouched part
+    // of a changed file was there before the run and is reported as context.
+    const errors = findings.filter((f) => f.severity === "ERROR");
+    let added: Map<string, Set<number>>;
+    try {
+      const lines = await addedLinesOf(ctx, g, [...new Set(errors.map((f) => f.file))]);
+      added = new Map([...lines].map(([f, l]) => [f, new Set(l.map((x) => x.line))]));
+    } catch (e) {
+      return err(`cannot diff against ${ctx.baseRef}: ${errMsg(e)}`, details);
+    }
+    const touchesAdded = (f: Finding): boolean => {
+      const set = added.get(f.file);
+      if (!set) return false;
+      for (let l = f.line; l <= (f.endLine ?? f.line); l++) if (set.has(l)) return true;
+      return false;
+    };
+    const blocking = errors.filter(touchesAdded);
+    const preexisting = errors.filter((f) => !touchesAdded(f));
+    if (preexisting.length > 0) {
+      Object.assign(details, { preexistingFindings: preexisting.slice(0, MAX_FINDINGS) });
+    }
     if (blocking.length > 0 || unscanned.length > 0) {
       const parts = [
-        blocking.length > 0 ? `${blocking.length} security finding(s)` : "",
+        blocking.length > 0
+          ? `${blocking.length} security finding(s): ${blocking
+              .slice(0, 3)
+              .map((f) => `${f.file}:${f.line} ${f.rule}`)
+              .join("; ")}`
+          : "",
         unscanned.length > 0
           ? `${unscanned.length} file(s) not scanned or errored: ${unscanned
               .slice(0, 3)

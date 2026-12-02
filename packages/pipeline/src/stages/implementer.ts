@@ -13,6 +13,7 @@ import {
 import {
   frozenTestsGate,
   type Gate,
+  type GateBaseline,
   type GateContext,
   GateExec,
   inNodeModules,
@@ -53,6 +54,8 @@ export type ImplementerInput = {
   pack: TsPack;
   /** Reviewer findings from the fix loop, prepended under "Required fixes". */
   feedback?: string;
+  /** What the gates found at the base commit: the fast gates fail only on new problems. */
+  gateBaseline?: Readonly<Record<string, GateBaseline>>;
   emit: (e: RunEvent) => void;
   runId: string;
   /** Default 60. */
@@ -272,6 +275,7 @@ async function run(
       policy,
       manifest: input.manifest,
       contract: input.contract,
+      ...(input.gateBaseline ? { baseline: input.gateBaseline } : {}),
       scratch,
       runId: input.runId,
       stage: STAGE,

@@ -185,7 +185,7 @@ export const DEFAULT_POLICY: Policy = deepFreeze({
     "**/id_rsa*",
     "**/id_ed25519*",
   ],
-  gates: ["frozen-tests", "tsc", "lint", "tests", "semgrep", "gitleaks", "audit"],
+  gates: ["frozen-tests", "tsc", "lint", "tests", "suppressions", "semgrep", "gitleaks", "audit"],
   reviewerMinConfidence: 0.5,
   maxFixRounds: 6,
   noProgressRounds: 2,
