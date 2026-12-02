@@ -687,7 +687,14 @@ describe("process", () => {
     "headless with clarifying questions: ask returns null, no non-JSON on stdout",
     async () => {
       const repo = makeRepo();
-      const faux = writeScript({ m: [{ text: "explored" }, { text: contract(["which one?"]) }] });
+      // The third turn: with no one to ask, the stage tries to decide, and keeps the question.
+      const faux = writeScript({
+        m: [
+          { text: "explored" },
+          { text: contract(["which one?"]) },
+          { text: contract(["which one?"]) },
+        ],
+      });
       const r = await exec(
         ["run", "--headless", "--repo", repo, "do thing"],
         cleanEnv({ REWIRE_FAUX_SCRIPT: faux }),

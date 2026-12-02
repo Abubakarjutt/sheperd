@@ -79,13 +79,6 @@ test("reappearing fingerprint is oscillation (no_progress disabled)", () => {
   expect(c.record(st(3, [], [A])).kind).toBe("replan");
 });
 
-test("oscillation fires even when every round strictly improves", () => {
-  const c = new FixLoopController(wide);
-  expect(c.record(st(1, [gate("g")], [finding("A", 3)])).kind).toBe("fix"); // 18
-  expect(c.record(st(2, [], [finding("B", 2)])).kind).toBe("fix"); // 5
-  expect(c.record(st(3, [], [finding("A", 0)])).kind).toBe("replan"); // 1
-});
-
 test("errored gate is never clean; pass-only gate is done", () => {
   const err = { ...gate("e"), status: "error" as const };
   const d = new FixLoopController(DEFAULT_POLICY).record(st(1, [err]));
@@ -136,16 +129,108 @@ test("history resets on replan: old absence does not create oscillation", () => 
   expect(c.record(st(5, [], [A])).kind).toBe("fix");
 });
 
-test("exceeding maxFixRounds replans, then escalates budget", () => {
+test("a recurring item does not stop a round that is the best so far", () => {
+  const c = new FixLoopController(wide);
+  expect(c.record(st(1, [gate("g")], [finding("A", 3)])).kind).toBe("fix"); // gates fail
+  expect(c.record(st(2, [], [finding("B", 2)])).kind).toBe("fix"); // reached review: 5
+  expect(c.record(st(3, [], [finding("A", 0)])).kind).toBe("fix"); // A is back, but 1 is the best
+  // A recurring item in a round that is not the best is oscillation.
+  expect(c.record(st(4, [], [finding("B", 3)])).kind).toBe("replan");
+});
+
+test("exceeding maxFixRounds at the best round replans without a reset; the replan has its own budget", () => {
   const p = { ...DEFAULT_POLICY, maxFixRounds: 2, noProgressRounds: 99 };
   const c = new FixLoopController(p);
   expect(c.record(st(1, [gate("a"), gate("b"), gate("c")])).kind).toBe("fix");
   expect(c.record(st(2, [gate("a"), gate("b")])).kind).toBe("fix");
-  expect(c.record(st(3, [gate("a")])).kind).toBe("replan");
-  // budget is NOT reset by replan
-  expect(c.record(st(4, [gate("a")]))).toMatchObject({
+  // Round 3 is the best so far: its work is kept.
+  expect(c.record(st(3, [gate("a")]))).toMatchObject({ kind: "replan", reset: false });
+  // The replan gets maxFixRounds rounds of its own.
+  expect(c.record(st(4, [gate("a")])).kind).toBe("fix");
+  expect(c.record(st(5, [gate("a")])).kind).toBe("fix");
+  expect(c.record(st(6, [gate("a")]))).toMatchObject({ kind: "escalate", reason: "budget" });
+});
+
+test("a budget replan at a round worse than an earlier one resets", () => {
+  const p = { ...DEFAULT_POLICY, maxFixRounds: 2, noProgressRounds: 99 };
+  const c = new FixLoopController(p);
+  c.record(st(1, [gate("a")]));
+  c.record(st(2, [gate("a"), gate("b")]));
+  expect(c.record(st(3, [gate("a"), gate("b")]))).toMatchObject({ kind: "replan", reset: true });
+});
+
+const testsGate = (names: string[], summary = `${names.length} test(s) failed`): GateResult => ({
+  ...gate("tests", summary),
+  details: { failingTests: names.map((n) => ({ file: "t.test.ts", test: n, status: "failed" })) },
+});
+
+test("fewer failing tests in the same gate is progress", () => {
+  const ten = Array.from({ length: 10 }, (_, i) => `AC-${i}`);
+  expect(score(st(1, [testsGate(ten)]))).toBeGreaterThan(score(st(1, [testsGate(["AC-0"])])));
+  const c = new FixLoopController({ ...wide, noProgressRounds: 1 });
+  expect(c.record(st(1, [testsGate(ten)])).kind).toBe("fix");
+  expect(c.record(st(2, [testsGate(ten.slice(0, 5))])).kind).toBe("fix");
+  expect(c.record(st(3, [testsGate(["AC-0"])])).kind).toBe("fix");
+});
+
+test("a capped failing-test list still counts every failure the summary names", () => {
+  const listed = Array.from({ length: 20 }, (_, i) => `AC-${i}`);
+  expect(score(st(1, [testsGate(listed, "50 test(s) failed")]))).toBe(10 + 50 - 1);
+});
+
+test("tsc diagnostics count one each", () => {
+  const tsc: GateResult = {
+    ...gate("tsc", "tsc exited 2 with 3 output line(s)"),
+    details: {
+      exitCode: 2,
+      diagnostics: [
+        "src/a.ts(1,2): error TS2322: x",
+        "src/b.ts(3,4): error TS2345: y",
+        "Found 2 errors.",
+      ],
+    },
+  };
+  // "Found 2 errors." is not a diagnostic: 10 + 2 - 1.
+  expect(score(st(1, [tsc]))).toBe(11);
+});
+
+test("all gates passing with review findings is progress over failing gates", () => {
+  const c = new FixLoopController({ ...wide, noProgressRounds: 1 });
+  expect(c.record(st(1, [gate("tests")])).kind).toBe("fix"); // 10
+  // 3 critical findings score 24, but the gates now pass: that is progress.
+  const d = c.record(st(2, [], [finding("A", 3), finding("B", 3), finding("C", 3)]));
+  expect(d.kind).toBe("fix");
+});
+
+test("oscillation is keyed on failing test names, not the gate", () => {
+  const c = new FixLoopController({ ...wide, noProgressRounds: 99 });
+  c.record(st(1, [testsGate(["AC-1", "AC-2", "AC-3"])]));
+  c.record(st(2, [testsGate(["AC-2"])]));
+  // the tests gate failed every round, but no single test came back: no oscillation
+  expect(c.record(st(3, [testsGate(["AC-4"])])).kind).toBe("fix");
+  // AC-2 failed in round 2, passed in round 3 and fails again (a worse round): oscillation
+  expect(c.record(st(4, [testsGate(["AC-2", "AC-5", "AC-6"])])).kind).toBe("replan");
+});
+
+test("feedback carries each failing gate's details (file:line:rule)", () => {
+  const tsc: GateResult = {
+    ...gate("tsc", "tsc exited 2 with 1 output line(s)"),
+    details: { diagnostics: ["src/a.ts(12,5): error TS2322: Type 'string' is not assignable"] },
+  };
+  const d = new FixLoopController(DEFAULT_POLICY).record(st(1, [tsc]));
+  if (d.kind !== "fix") throw new Error("expected fix");
+  expect(d.feedback).toContain("src/a.ts(12,5): error TS2322");
+});
+
+test("a fixable incomplete review gets one fix round with its reasons, then escalates", () => {
+  const c = new FixLoopController(DEFAULT_POLICY);
+  const reasons = ["diff was truncated; part of it was not reviewed"];
+  const d = c.record(st(1, [], [], reasons));
+  if (d.kind !== "fix") throw new Error("expected fix");
+  expect(d.feedback).toContain("diff was truncated");
+  expect(c.record(st(2, [], [], reasons))).toMatchObject({
     kind: "escalate",
-    reason: "budget",
+    reason: "review_incomplete",
   });
 });
 

@@ -1,13 +1,15 @@
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Finding, type Plan, parsePlan, type RunEvent } from "@rewire/core";
 import { DEFAULT_POLICY } from "@rewire/policy";
@@ -61,7 +63,11 @@ type Call = { input: RunPipelineInput; runId: string };
  * A scripted pipeline: each call commits one file on `rewire/<runId>` from its base (or, resumed,
  * from the base its first attempt used) and ends as the script says.
  */
-function fakePipeline(repo: string, script: Array<"verified" | "escalated" | "clarify">) {
+function fakePipeline(
+  repo: string,
+  script: Array<"verified" | "escalated" | "clarify" | "crash">,
+  o: { noContract?: number } = {},
+) {
   const calls: Call[] = [];
   const bases = new Map<string, string>();
   const fn = async (input: RunPipelineInput): Promise<RunOutcome> => {
@@ -69,6 +75,22 @@ function fakePipeline(repo: string, script: Array<"verified" | "escalated" | "cl
     const runId = `20261201-000000-${String(n).padStart(6, "0")}`;
     calls.push({ input, runId });
     const step = script[n] ?? "verified";
+    if (step === "crash") throw new Error("the process died");
+    if (o.noContract !== n) {
+      const dir = join(repo, ".rewire", "runs", runId);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, "contract.json"),
+        JSON.stringify({
+          id: runId,
+          title: `task ${n}`,
+          criteria: [{ id: "AC-1", kind: n === 0 ? "preserve" : "change", statement: `does ${n}` }],
+          nonGoals: [],
+          affectedAreas: [],
+          openQuestions: [],
+        }),
+      );
+    }
     if (step === "clarify") {
       // The spec stage met open questions: the plan's `ask` decides them.
       const answers = await input.ask(["Which file should hold it?"]);
@@ -136,7 +158,7 @@ function plan(
 ) {
   const events: RunEvent[] = [];
   let r = 0;
-  const reviewCalls: Array<{ base: string; head: string }> = [];
+  const reviewCalls: Array<{ base: string; head: string; task: string; ids: string[] }> = [];
   const providers = (ref: ModelRef) => {
     if (ref.model === "spec" && over.spec) return over.spec;
     throw new Error(`no provider for ${ref.model}`);
@@ -150,7 +172,12 @@ function plan(
     emit: (e) => events.push(e),
     pipeline,
     review: async (o) => {
-      reviewCalls.push({ base: o.base, head: o.head });
+      reviewCalls.push({
+        base: o.base,
+        head: o.head,
+        task: o.task,
+        ids: o.contract.criteria.map((c) => c.id),
+      });
       return { blocking: reviews[r++] ?? [], escalationReasons: [] };
     },
     seams: { retryDelays: [] },
@@ -184,7 +211,7 @@ describe("runPlan", () => {
     expect(git(repo, "ls-tree", "--name-only", tip).split("\n")).toEqual(
       expect.arrayContaining(["task-0.txt", "task-1.txt", "task-2.txt"]),
     );
-    expect(reviewCalls).toEqual([{ base, head: tip }]);
+    expect(reviewCalls).toMatchObject([{ base, head: tip }]);
     expect(events.map((e) => e.type)).toEqual([
       "plan_start",
       "plan_task_start",
@@ -301,6 +328,60 @@ describe("runPlan", () => {
     expect(out.escalation?.unresolved).toHaveLength(1);
     expect(p.calls).toHaveLength(5); // three tasks, two fix runs
     expect(existsSync(out.reportPath)).toBe(true);
+  });
+});
+
+describe("plan resume and the whole-branch review", () => {
+  test("criteria are ordered by task, and the reviewers are told later tasks win", async () => {
+    const repo = makeRepo();
+    const p = fakePipeline(repo, []);
+    const { done, reviewCalls } = plan(repo, p.fn);
+    expect((await done).status).toBe("verified");
+    expect(reviewCalls[0]?.ids).toEqual(["T1-AC-1", "T2-AC-1", "T3-AC-1"]);
+    expect(reviewCalls[0]?.task).toMatch(/the later task wins/);
+  });
+
+  test("a task whose contract cannot be read stops the plan instead of reviewing without it", async () => {
+    const repo = makeRepo();
+    const p = fakePipeline(repo, [], { noContract: 1 });
+    const { done, reviewCalls } = plan(repo, p.fn);
+    const out = await done;
+    expect(out.status).toBe("escalated");
+    expect(out.escalation?.hypothesis).toMatch(/task 2's contract/);
+    expect(reviewCalls).toHaveLength(0);
+  });
+
+  test("the answer to a review stop reaches the next fix run and the reviewers", async () => {
+    const repo = makeRepo();
+    const p = fakePipeline(repo, []);
+    const F = [finding("F1")];
+    const first = await plan(repo, p.fn, [F, F, F]).done;
+    expect(first.status).toBe("escalated");
+    const { done, reviewCalls } = plan(repo, p.fn, [F, []], {
+      resume: { planId: first.runId, answer: "keep the old file names" },
+    });
+    expect((await done).status).toBe("verified");
+    expect(reviewCalls[0]?.task).toContain("keep the old file names");
+    expect(p.calls.at(-1)?.input.task).toContain("keep the old file names");
+  });
+
+  test("a plan whose process died is stopped where it was, and resumes there", async () => {
+    const repo = makeRepo();
+    const p = fakePipeline(repo, ["verified", "crash"]);
+    const first = plan(repo, p.fn);
+    await expect(first.done).rejects.toThrow("the process died");
+    const planId = readdirSync(join(repo, ".rewire", "plans"))[0] as string;
+    // The process that ran it is gone.
+    writeFileSync(
+      join(repo, ".rewire", "plans", planId, "process.json"),
+      JSON.stringify({ pid: 2 ** 22 + 12345, host: hostname() }),
+    );
+    const { done } = plan(repo, p.fn, [[]], { resume: { planId, answer: "go on" } });
+    const out = await done;
+    expect(out.status).toBe("verified");
+    // Task 1 was not run again: tasks 2 and 3 ran after the crash.
+    expect(p.calls).toHaveLength(4);
+    expect(p.calls[2]?.input.task).toContain("task 2 of 3");
   });
 });
 
