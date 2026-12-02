@@ -187,6 +187,9 @@ export const exec: Exec = (cmd, args, o) =>
           ...((err as NodeJS.ErrnoException | null)?.code === "ENOENT" ? { missing: true } : {}),
         }),
     );
+    // A command that exits without reading its stdin (git does) makes this write fail with
+    // EPIPE; that is not an error of the command, and must not become an uncaught exception.
+    child.stdin?.on("error", () => {});
     child.stdin?.end(o.input ?? "");
   });
 
