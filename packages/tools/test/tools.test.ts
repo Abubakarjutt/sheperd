@@ -235,7 +235,7 @@ test("grep finds matches, no matches is not an error", async () => {
   expect(hit.content).toContain("src/x.ts");
   const miss = await t("grep").execute({ pattern: "nonexistent_zzz" });
   expect(miss.isError).toBe(false);
-  expect(miss.content).toBe("no matches");
+  expect(miss.content).toMatch(/^no matches \(gitignored files were not searched/);
   const bad = await t("grep").execute({ pattern: "(" });
   expect(bad.isError).toBe(true);
 });
@@ -292,6 +292,43 @@ test("find lists files when a read-denied directory is in the tree", async () =>
   expect(r.isError).toBe(false);
   expect(r.content).toContain("src/x.ts");
   expect(r.content).not.toMatch(/rg failed/);
+});
+
+test("grep and find see hidden files; a model-written .ignore hides nothing (#5)", async () => {
+  const { root, t } = await setup("implementer", {
+    files: {
+      ".github/workflows/ci.yml": "run: needle\n",
+      ".eslintrc.json": '{"needle": 1}\n',
+      ".gitignore": "gen/\n",
+      "src/x.ts": "const needle = 1;\n",
+    },
+  });
+  writeFileSync(join(root, ".ignore"), "src/\n");
+  writeFileSync(join(root, ".rgignore"), ".github/\n");
+  const g = await t("grep").execute({ pattern: "needle" });
+  expect(g.content).toContain(".github/workflows/ci.yml");
+  expect(g.content).toContain(".eslintrc.json");
+  expect(g.content).toContain("src/x.ts");
+  // Never the git metadata (the worktree's `.git` file names the gitdir).
+  expect(g.content.split("\n").some((l) => l.startsWith(".git:") || l.startsWith(".git/"))).toBe(
+    false,
+  );
+  const f = await t("find").execute({ glob: "**/*.yml" });
+  expect(f.content).toContain(".github/workflows/ci.yml");
+});
+
+test("gitignored files are searched only with includeIgnored; an empty result says so", async () => {
+  const { root, t } = await setup("implementer", { files: { ".gitignore": "gen/\n" } });
+  mkdirSync(join(root, "gen"));
+  writeFileSync(join(root, "gen", "api.ts"), "export const generated_zz = 1;\n");
+  const miss = await t("grep").execute({ pattern: "generated_zz" });
+  expect(miss.content).toContain("includeIgnored");
+  const hit = await t("grep").execute({ pattern: "generated_zz", includeIgnored: true });
+  expect(hit.content).toContain("gen/api.ts");
+  const f = await t("find").execute({ glob: "gen/**", includeIgnored: true });
+  expect(f.content).toContain("gen/api.ts");
+  const fm = await t("find").execute({ glob: "gen/**" });
+  expect(fm.content).toMatch(/^no matches \(gitignored/);
 });
 
 test("grep rejects absolute and escaping paths", async () => {

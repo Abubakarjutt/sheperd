@@ -155,6 +155,14 @@ describe("code navigation tools", () => {
     expect(m.content).toMatch(/^Repo map: /);
   });
 
+  test("code_search text hits include hidden indexed files (#5)", async () => {
+    const { t } = await setup("implementer", {
+      ".storybook/main.ts": "// zebra_marker_q\nexport const cfg = 1;\n",
+    });
+    const s = await t("code_search").execute({ query: "zebra_marker_q" });
+    expect(s.content).toContain(".storybook/main.ts");
+  });
+
   test("results are sanitized and redacted: escape sequences and keys from repo text never reach the model", async () => {
     const key = `sk-ant-${"A".repeat(30)}`;
     const hostile = [
