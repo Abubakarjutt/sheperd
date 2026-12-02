@@ -20,12 +20,12 @@ describe("command menu", () => {
   });
 
   it("filters by prefix first, then by substring", () => {
-    expect(names("ru")).toEqual(["run"]);
-    expect(names("s")).toEqual(["skills", "skip", "publish", "checkpoints", "resume"]);
+    expect(names("ru")).toEqual(["run", "runs"]);
+    expect(names("s")).toEqual(["skills", "skip", "runs", "publish", "checkpoints", "resume"]);
     expect(names("e")[0]).toBe("exit");
     expect(names("e")).toContain("resume");
     expect(names("zz")).toEqual([]);
-    expect(names("RU")).toEqual(["run"]);
+    expect(names("RU")).toEqual(["run", "runs"]);
   });
 
   it("lists every command for a bare slash, in table order", () => {
@@ -37,10 +37,12 @@ describe("command menu", () => {
     expect(inRun.sort()).toEqual([
       "checkpoints",
       "context",
+      "diff",
       "help",
       "memory",
       "model",
       "publish",
+      "runs",
       "skills",
       "skip",
     ]);
@@ -48,7 +50,7 @@ describe("command menu", () => {
       const cmd = parseCommand(`/${n}`);
       expect(cmd && allowedInRun(cmd)).toBe(true);
     }
-    expect(names("ru", true)).toEqual([]);
+    expect(names("ru", true)).toEqual(["runs"]);
     // /compact is idle-only: not listed in a run, and refused there.
     expect(names("comp", true)).toEqual([]);
     expect(names("comp")).toEqual(["compact"]);

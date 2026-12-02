@@ -28,7 +28,7 @@ import {
   TEXT_MAX,
   toolResultNames,
 } from "./record.js";
-import type { StoredMessage } from "./store.js";
+import { type StoredMessage, withoutFences } from "./store.js";
 
 /**
  * The compactor: the model proposes operations on the session record, code checks and applies
@@ -473,7 +473,9 @@ function checkEvidence(raw: readonly Evidence[] | undefined, ctx: ApplyContext):
     if (quote === "") rejectAuthority(`evidence for ${id} has an empty quote`);
     if (quote.length > QUOTE_MAX)
       rejectAuthority(`a quote from ${id} is over ${QUOTE_MAX} characters`);
-    const content = cleanText(m.content);
+    // In a user message only the user's own words count: a fenced span in it (rewire's run
+    // notes, which quote model-written questions) is never quotable as theirs.
+    const content = cleanText(m.role === "user" ? withoutFences(m.content) : m.content);
     if (!content.includes(quote)) rejectAuthority(`the quote is not found in ${id}`);
     if (quote.length < Math.min(QUOTE_MIN, content.length)) {
       rejectAuthority(`the quote from ${id} is too short to identify what was said`);
@@ -819,7 +821,7 @@ function collectPending(op: CompactionOp, ctx: ApplyContext, into: Set<string>):
     const m = ctx.byId.get(e.messageId);
     if (m?.role !== "user" || !ctx.userCitable.has(m.id)) continue;
     const quote = cleanText(e.quote);
-    if (quote !== "" && cleanText(m.content).includes(quote)) into.add(m.id);
+    if (quote !== "" && cleanText(withoutFences(m.content)).includes(quote)) into.add(m.id);
   }
 }
 

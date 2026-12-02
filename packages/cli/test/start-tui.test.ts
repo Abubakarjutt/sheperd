@@ -362,10 +362,11 @@ describe("startInteractive wiring", () => {
     expect(ids).toEqual([undefined, "s1"]);
   });
 
-  test("Ctrl-C wiring: Ink key and SIGINT feed one machine; run abort, then idle exit", async () => {
+  test("Ctrl-C wiring: Ink key and SIGINT feed one machine; warn, run abort, then idle exit", async () => {
     let target: InterruptTarget | undefined;
     const state = { activity: "run" as "run" | "turn" | "idle" };
     const aborted: string[] = [];
+    const warned: string[] = [];
     let now = 0;
     const f = fakeDeps({
       now: () => now,
@@ -377,15 +378,23 @@ describe("startInteractive wiring", () => {
             abortRun: () => aborted.push("run"),
             abortTurn: () => aborted.push("turn"),
             run: () => undefined,
+            notify: (t) => warned.push(t),
           };
           d.bindInterrupt?.(target);
           d.onInterrupt?.(); // Ink key
           now += 5;
           f.sigint[0]?.(); // the same press, also seen as SIGINT
+          expect(aborted).toEqual([]);
+          expect(warned).toHaveLength(1);
+          now += 500;
+          f.sigint[0]?.();
           expect(aborted).toEqual(["run"]);
           state.activity = "idle";
           now += 5000;
           f.sigint[0]?.();
+          expect(warned).toHaveLength(2);
+          now += 500;
+          d.onInterrupt?.();
         }),
     });
     expect(await startInteractive(f.deps)).toBe(0);

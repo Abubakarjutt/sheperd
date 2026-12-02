@@ -19,6 +19,7 @@ import { locateSandboxBinary } from "@rewire/sandbox";
 import {
   ChatSession,
   compactionDeps,
+  LiveRuns,
   PrefillMeter,
   RunController,
   type RunControllerOptions,
@@ -123,6 +124,8 @@ export type ChatSessionsOptions = {
   preflight?: () => Promise<void>;
   /** The AGENTS.md notes (#50), read before each turn; see ChatSessionOptions. */
   notes?: () => string;
+  /** The chat's read-only `run_status` text; see ChatSessionOptions. */
+  runStatus?: () => Promise<string>;
 };
 
 /**
@@ -159,6 +162,7 @@ export function chatSessions(o: ChatSessionsOptions): StartDeps["newSession"] {
       repo: o.repo,
       ...(o.preflight ? { preflight: o.preflight } : {}),
       ...(o.notes ? { notes: o.notes } : {}),
+      ...(o.runStatus ? { runStatus: o.runStatus } : {}),
       model: chatModel,
       provider: o.providers(chatModel),
       policy: o.policy,
@@ -197,6 +201,21 @@ export function routedRunController(
   };
 }
 
+/** {@link routedRunController} whose runs `live` follows (the chat's `run_status`). */
+export function followed(
+  live: LiveRuns,
+  o: Parameters<typeof routedRunController>[0],
+): Pick<RunController, "start"> {
+  const rc = routedRunController(o);
+  return {
+    start: (task, opts) => {
+      const h = rc.start(task, opts);
+      live.follow(h, task);
+      return h;
+    },
+  };
+}
+
 /**
  * `rewire` on a TTY and `rewire chat`: the same preflight as `rewire run` (policy, models, routing,
  * sandbox binary; any failure throws, so the caller prints it and exits 1 before any UI), then the
@@ -229,6 +248,8 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
   const trustFile = join(xdgConfig, "rewire", "trusted-skills.json");
   const skillStore = skillPaths(io.env);
   const store = new SessionStore();
+  /** The run in progress, for the chat's `run_status` tool. */
+  const liveRuns = new LiveRuns();
   // AGENTS.md memory (#50): the chat and every run read the notes; the chat model learns.
   const memory = new MemoryControl({
     repo,
@@ -284,6 +305,8 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
           ),
         }),
       notes: () => memory.notes(),
+      // What runs are doing, from their logs and the run in progress (never from git log).
+      runStatus: () => liveRuns.status(repo),
       providers,
       policy,
       store,
@@ -299,7 +322,7 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
     }),
     listSessions: () => store.list(repo),
     newRunController: (skills) =>
-      routedRunController({
+      followed(liveRuns, {
         repo,
         routing: () => control.current(),
         providers,

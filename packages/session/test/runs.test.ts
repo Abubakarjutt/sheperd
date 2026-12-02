@@ -37,9 +37,11 @@ import { createSkillSet, disposeSkillSet } from "@rewire/skills";
 import { afterAll, describe, expect, test } from "vitest";
 import {
   ChatSession,
+  continuable,
   isPlanId,
   outcomeMessage,
   type PendingPrompt,
+  RESUMABLE_REASONS,
   RunController,
   type RunHandle,
   SessionStore,
@@ -406,7 +408,31 @@ describe("RunController /continue on a run stopped before its tests were frozen 
         },
       }),
     );
-    expect(msg).toContain("/continue <your answer>");
+    expect(msg).toContain("/continue r1 <your answer>");
+  });
+
+  test("stage_error with a real question is continuable; a thrown error asks nothing", async () => {
+    const asked = outcome({
+      status: "escalated",
+      escalation: {
+        reason: "stage_error",
+        tried: [],
+        unresolved: [],
+        hypothesis: "",
+        question: "Which import path?",
+      },
+    });
+    expect(continuable(asked)).toBe(true);
+    expect(outcomeMessage(asked)).toContain("/continue r1 <your answer>");
+    const c = controller(fakePipeline({ throws: new RewireError("boom_code", "it broke") }));
+    const thrown = await c.start("t", { checkpoints: NONE }).done;
+    expect(thrown.escalation?.question).toBe("");
+    expect(continuable(thrown)).toBe(false);
+    const m = outcomeMessage(thrown);
+    expect(m).not.toContain("Question:");
+    expect(m).not.toContain("/continue");
+    expect(RESUMABLE_REASONS.has("oscillation")).toBe(true);
+    expect(RESUMABLE_REASONS.has("interrupted")).toBe(false);
   });
 });
 

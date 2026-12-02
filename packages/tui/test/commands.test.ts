@@ -90,4 +90,45 @@ describe("confirmWord", () => {
       expect(confirmWord(x)).toBeUndefined();
     }
   });
+
+  it("takes a line that starts with a yes/no phrase (seen live: these set proposals aside)", () => {
+    for (const y of [
+      "Yes go ahead",
+      "yes, go ahead",
+      "yes please",
+      "ok go",
+      "go for it",
+      "yes run it",
+      "Sure, do it.",
+    ]) {
+      expect(confirmWord(y)).toBe("yes");
+    }
+    for (const n of ["no, wait", "No thanks", "nope not yet", "cancel that"]) {
+      expect(confirmWord(n)).toBe("no");
+    }
+    // Unsure: the caller keeps the question and asks again.
+    for (const x of ["yes but change the name first", "ok?", "yes, why not run tests first?"]) {
+      expect(confirmWord(x)).toBeUndefined();
+    }
+  });
+});
+
+describe("run commands", () => {
+  it("parses /continue with a run id, /runs, /diff and /merge", () => {
+    const id = "20261201-192938-783568";
+    expect(parseCommand(`/continue ${id} use the server path`)).toEqual({
+      kind: "continue",
+      runId: id,
+      answer: "use the server path",
+    });
+    expect(parseCommand("/continue use the server path")).toEqual({
+      kind: "continue",
+      answer: "use the server path",
+    });
+    expect(parseCommand(`/continue ${id}`)).toMatchObject({ kind: "error" });
+    expect(parseCommand("/runs")).toEqual({ kind: "runs" });
+    expect(parseCommand("/diff")).toEqual({ kind: "diff" });
+    expect(parseCommand(`/merge ${id}`)).toEqual({ kind: "merge", runId: id });
+    expect(parseCommand("/merge main")).toMatchObject({ kind: "error" });
+  });
 });

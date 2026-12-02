@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +13,7 @@ import type {
 import { discoverSkills, loadTrust, resolveSkills, type Skill, trustKey } from "@rewire/skills";
 import { render } from "ink-testing-library";
 import { describe, expect, it, vi } from "vitest";
-import { App, type AppProps } from "../src/app.js";
+import { App, type AppProps, PROPOSAL_DECLINED, PROPOSAL_RUN } from "../src/app.js";
 
 const tick = (ms = 40) => new Promise((r) => setTimeout(r, ms));
 const enter = async (stdin: { write: (s: string) => void }, text: string) => {
@@ -52,16 +53,25 @@ type Msg = { role: "user" | "assistant" | "tool"; content: string };
 
 function fakeSession(opts: { send?: (t: string) => Promise<ChatTurn>; history?: Msg[] } = {}) {
   const sent: string[] = [];
+  /** Run notes told to the chat (`addNote`); a turn that succeeds carries them. */
+  const notes: string[] = [];
+  const carried: string[][] = [];
   const dispose = vi.fn(async () => {});
   const session = {
-    send: (t: string) => {
+    send: async (t: string) => {
       sent.push(t);
-      return (opts.send ?? (async () => ({ text: "ok" })))(t);
+      const turn = await (opts.send ?? (async () => ({ text: "ok" })))(t);
+      carried.push(notes.splice(0));
+      return turn;
     },
+    addNote: async (n: string) => {
+      notes.push(n);
+    },
+    pendingNotes: () => [...notes],
     history: () => opts.history ?? [],
     dispose,
   } as unknown as ChatSession;
-  return { session, sent, dispose };
+  return { session, sent, dispose, notes, carried };
 }
 
 function fakeRun(prompt: () => PendingPrompt | undefined, accept = true) {
@@ -220,7 +230,7 @@ describe("slash commands", () => {
     expect(v.lastFrame()).not.toContain(secret);
   });
 
-  it("a line that arrives right after /run, before a re-render, is not sent to the model", async () => {
+  it("a line that arrives right after /run, before a re-render, is read-only chat in the run", async () => {
     const { session, sent } = fakeSession();
     const { run } = fakeRun(() => undefined);
     const { rc, start } = controller(run);
@@ -232,7 +242,9 @@ describe("slash commands", () => {
     v.stdin.write("\r");
     await tick(100);
     expect(start).toHaveBeenCalledTimes(1);
-    expect(sent).toEqual([]);
+    // Never a second run, never a command: the line is a chat message during the run.
+    expect(sent).toEqual(["h"]);
+    expect(v.lastFrame()).toContain("chatting during a run: read-only");
   });
 
   it("/exit calls onExit(0)", async () => {
@@ -253,7 +265,7 @@ describe("/continue (#45)", () => {
     const start = vi.fn(() => runs.shift() as RunHandle);
     const v = mount({ session, runController: { start } as unknown as RunController });
     await enter(v.stdin, "/continue too early");
-    expect(v.lastFrame()).toContain("no escalated run in this session to continue");
+    expect(v.lastFrame()).toContain("no escalated run with a question to continue");
     await enter(v.stdin, "/run add sum");
     first.finish({
       runId: "20261201-000000-aaaaaa",
@@ -271,7 +283,7 @@ describe("/continue (#45)", () => {
     });
     for (let i = 0; i < 50 && !(v.lastFrame() ?? "").includes("/continue <your answer>"); i++)
       await tick(20);
-    expect(v.lastFrame()).toContain("/continue <your answer> resumes this run");
+    expect(v.lastFrame()).toContain("/continue <your answer> answers its question");
     await enter(v.stdin, "/continue use plain addition");
     expect(start).toHaveBeenLastCalledWith("add sum", {
       checkpoints: new Set(["contract", "tests"]),
@@ -454,11 +466,46 @@ describe("proposal card", () => {
     expect(start).not.toHaveBeenCalled();
     expect(v.lastFrame()).not.toContain("Run the task above as a gated task?");
   });
+
+  it("an unsure line keeps the card and asks again; the chat learns the answer", async () => {
+    const { session, sent, notes } = fakeSession({
+      send: async () => ({ text: "", proposal: { task: "t" }, endedBy: "proposal" }),
+    });
+    const { run } = fakeRun(() => undefined);
+    const { rc, start } = controller(run);
+    const v = mount({ session, runController: rc });
+    await enter(v.stdin, "go");
+    for (let i = 0; i < 100 && !(v.lastFrame() ?? "").includes("Run the task above"); i++)
+      await tick(20);
+    await enter(v.stdin, "yes but rename it first?");
+    await tick(50);
+    expect(v.lastFrame()).toContain("the proposal is still waiting");
+    expect(v.lastFrame()).toContain("Run the task above as a gated task?");
+    expect(sent).toEqual(["go"]);
+    expect(start).not.toHaveBeenCalled();
+    await enter(v.stdin, "Yes go ahead");
+    await tick(80);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(notes).toEqual([PROPOSAL_RUN]);
+  });
+
+  it("a declined proposal is told to the chat", async () => {
+    const { session, notes } = fakeSession({
+      send: async () => ({ text: "", proposal: { task: "t" }, endedBy: "proposal" }),
+    });
+    const v = mount({ session });
+    await enter(v.stdin, "go");
+    for (let i = 0; i < 100 && !(v.lastFrame() ?? "").includes("Run the task above"); i++)
+      await tick(20);
+    await enter(v.stdin, "no, wait");
+    await tick(50);
+    expect(notes).toEqual([PROPOSAL_DECLINED]);
+  });
 });
 
 describe("during a run", () => {
-  it("chat text and most commands are refused; /help still works", async () => {
-    const { session, sent } = fakeSession();
+  it("chat text is read-only chat; most commands are refused; /help still works", async () => {
+    const { session, sent, notes, carried } = fakeSession();
     const { run, finish } = fakeRun(() => undefined);
     const create = vi.fn();
     const deploy = { name: "deploy", description: "d", source: "repo" } as Skill;
@@ -470,12 +517,14 @@ describe("during a run", () => {
     });
     await tick(80);
     await enter(v.stdin, "hello");
-    expect(v.lastFrame()).toContain("a run is active; answer its prompt or press Ctrl-C to abort");
-    expect(sent).toEqual([]);
+    expect(v.lastFrame()).toContain("chatting during a run: read-only");
+    await tick(50);
+    expect(sent).toEqual(["hello"]);
     await enter(v.stdin, "/help");
     expect(v.lastFrame()).toContain("/resume");
     await enter(v.stdin, "/clear");
     expect(create).not.toHaveBeenCalled();
+    expect(v.lastFrame()).toContain("that command waits until the run ends");
     await enter(v.stdin, "/checkpoints off");
     await enter(v.stdin, "/checkpoints");
     expect(v.lastFrame()).toContain("checkpoints: contract, tests");
@@ -488,11 +537,37 @@ describe("during a run", () => {
     await pressUntilGone(v, "\x1b", "repo · pending trust");
     finish({ status: "verified", runId: "r", branch: "b", reportPath: "p" });
     await tick(100);
+    expect(notes[0]).toMatch(/^Run r verified/);
     await enter(v.stdin, "after");
-    // The chat model is told how the run ended (#54), fenced as data, before the user's words.
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatch(/^<untrusted_run_result id="[0-9a-f-]+">\nRun r /);
-    expect(sent[0]).toMatch(/<\/untrusted_run_result id="[0-9a-f-]+">\n\nafter$/);
+    await tick(50);
+    // The chat model is told how the run ended (#54) through the session's run notes (fenced
+    // by the session), never inside the user's own text.
+    expect(sent).toEqual(["hello", "after"]);
+    expect(carried.at(-1)?.[0]).toMatch(/^Run r verified/);
+  });
+
+  it("a failed turn keeps the run's outcome for the next one", async () => {
+    let fail = true;
+    const { session, sent, notes, carried } = fakeSession({
+      send: async () => {
+        if (fail) {
+          fail = false;
+          throw new Error("provider down");
+        }
+        return { text: "ok" };
+      },
+    });
+    const { run, finish } = fakeRun(() => undefined);
+    const v = mount({ session, run });
+    finish({ status: "verified", runId: "r", branch: "b", reportPath: "p" });
+    await tick(100);
+    await enter(v.stdin, "is it done?");
+    await tick(50);
+    expect(notes).toHaveLength(1);
+    await enter(v.stdin, "is it done?");
+    await tick(50);
+    expect(sent).toHaveLength(2);
+    expect(carried.at(-1)?.[0]).toMatch(/^Run r verified/);
   });
 
   it("a clarify prompt shows its questions and takes one typed answer per question", async () => {
@@ -678,5 +753,88 @@ describe("startup warnings (M1, M3)", () => {
     expect(f).toContain("skill evil skipped: skill_invalid symlink [redacted]");
     expect(f.indexOf("skill evil")).toBeLessThan(f.indexOf("earlier"));
     expect(f).not.toContain("\x1b]52");
+  });
+});
+
+describe("runs on disk: /runs, /continue <id>, /diff, /merge", () => {
+  const sh = (cwd: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd, encoding: "utf8" });
+  const waitFrame = async (v: ReturnType<typeof mount>, text: string) => {
+    for (let i = 0; i < 150 && !(v.lastFrame() ?? "").includes(text); i++) await tick(20);
+    expect(v.lastFrame()).toContain(text);
+  };
+  async function repoWithRuns(): Promise<string> {
+    const repo = await realpath(await mkdtemp(join(tmpdir(), "rewire-tui-runs-")));
+    await writeFile(join(repo, "a.txt"), "a\n");
+    await writeFile(join(repo, ".gitignore"), ".rewire/\n");
+    sh(repo, "init", "-q", "-b", "main");
+    sh(repo, "config", "user.email", "t@example.com");
+    sh(repo, "config", "user.name", "t");
+    sh(repo, "config", "commit.gpgsign", "false");
+    sh(repo, "add", "-A");
+    sh(repo, "commit", "-qm", "base");
+    const write = async (id: string, events: object[]) => {
+      const dir = join(repo, ".rewire", "runs", id);
+      await mkdir(dir, { recursive: true });
+      const lines = events.map((e) =>
+        JSON.stringify({ runId: id, ts: "2026-12-01T10:00:00.000Z", ...e }),
+      );
+      await writeFile(join(dir, "events.jsonl"), `${lines.join("\n")}\n`);
+    };
+    await write("20261201-100000-aaaaaa", [
+      { type: "run_start", task: "make b", repo },
+      { type: "run_end", status: "verified", reportPath: "" },
+    ]);
+    await write("20261201-110000-bbbbbb", [
+      { type: "run_start", task: "asks first", repo },
+      { type: "escalation", reason: "stage_error", question: "Which import path?" },
+      { type: "run_end", status: "escalated", reportPath: "" },
+    ]);
+    sh(repo, "checkout", "-q", "-b", "rewire/20261201-100000-aaaaaa");
+    await writeFile(join(repo, "a.txt"), "b\n");
+    sh(repo, "commit", "-qam", "run");
+    sh(repo, "checkout", "-q", "main");
+    return repo;
+  }
+
+  it("lists runs and continues one from disk after a restart", async () => {
+    const repo = await repoWithRuns();
+    try {
+      const { session } = fakeSession();
+      const { run } = fakeRun(() => undefined);
+      const { rc, start } = controller(run);
+      const v = mount({ session, runController: rc, config: { repo } });
+      await enter(v.stdin, "/runs");
+      await waitFrame(v, "question: Which import path?");
+      expect(v.lastFrame()).toContain("20261201-100000-aaaaaa  verified");
+      // No escalated run in this session: the newest one with a question, from disk.
+      await enter(v.stdin, "/continue use src/x");
+      for (let i = 0; i < 50 && start.mock.calls.length === 0; i++) await tick(20);
+      expect(start).toHaveBeenLastCalledWith("asks first", {
+        checkpoints: new Set(["contract", "tests"]),
+        resume: { runId: "20261201-110000-bbbbbb", answer: "use src/x" },
+      });
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("/diff shows the patch; /merge asks, then merges on y", async () => {
+    const repo = await repoWithRuns();
+    try {
+      const { session } = fakeSession();
+      const v = mount({ session, config: { repo } });
+      await enter(v.stdin, "/diff");
+      await waitFrame(v, "+b");
+      expect(v.lastFrame()).toContain("a.txt");
+      await enter(v.stdin, "/merge 20261201-100000-aaaaaa");
+      await waitFrame(v, "Merge rewire/20261201-100000-aaaaaa into main?");
+      expect(sh(repo, "show", "HEAD:a.txt")).toBe("a\n");
+      await enter(v.stdin, "y");
+      await waitFrame(v, "merged rewire/20261201-100000-aaaaaa into main");
+      expect(sh(repo, "show", "HEAD:a.txt")).toBe("b\n");
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
   });
 });

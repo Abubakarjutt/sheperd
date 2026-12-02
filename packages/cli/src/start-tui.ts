@@ -182,6 +182,12 @@ export async function startInteractive(d: StartDeps): Promise<number> {
     },
     abortTurn: () => target?.abortTurn(),
     exit,
+    // The warning of a first press. With no TUI to show it (the trust prompt, or the TUI is
+    // already closing) a press acts at once, as before: exit, or force-quit while exiting.
+    notify: (text) => {
+      if (exiting !== undefined || !target) exit(0);
+      else target.notify(text);
+    },
     ...(d.now ? { now: d.now } : {}),
   });
   const offSigint = d.onSigint(() => machine.press("signal"));

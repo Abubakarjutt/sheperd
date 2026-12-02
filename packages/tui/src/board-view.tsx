@@ -89,8 +89,8 @@ export function BoardLine({ state }: { state: BoardState }) {
 /** Below this many rows, an open checkpoint card shows the board as one line ({@link BoardLine}). */
 export const FULL_BOARD_MIN_ROWS = 20;
 /** Rows outside the card with the full board (8) or the board line (1), plus the status line. */
-const OUTSIDE_FULL = 9;
-const OUTSIDE_COMPACT = 2;
+const OUTSIDE_FULL = 10;
+const OUTSIDE_COMPACT = 3;
 
 function isCheckpoint(p: PendingPrompt | undefined): p is CheckpointPrompt {
   return p?.kind === "checkpoint";
@@ -109,6 +109,33 @@ function withFacts(b: BoardState, p: CheckpointPrompt): BoardState {
   if (cp.kind === "tests")
     return withCheckpoint(b, { kind: "tests", files: cp.manifest.files.length });
   return b;
+}
+
+/** Quiet for at least this long, the progress line says so (a long model call, or a hang). */
+export const QUIET_AFTER_MS = 30_000;
+
+/** `1m 05s`, `42s`. */
+export function duration(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+}
+
+/**
+ * Under the board while the run goes: the stage and how long it has run, how long nothing has
+ * been heard from it (a model call can take minutes), or what it waits for.
+ */
+export function progressLine(
+  a: { stage?: string; since?: number; last: number },
+  now: number,
+  pending: PendingPrompt | undefined,
+): string {
+  const head = a.stage ? `${a.stage} · ${duration(now - (a.since ?? now))}` : "starting";
+  if (pending?.kind === "clarify") return `${head} · waiting for your answer below`;
+  if (pending?.kind === "checkpoint") return `${head} · waiting for you at the checkpoint`;
+  const quiet = now - a.last;
+  return quiet >= QUIET_AFTER_MS
+    ? `${head} · no activity for ${duration(quiet)} (a model call can take minutes)`
+    : head;
 }
 
 /** What `RunHandle.done` resolves with. */
@@ -147,6 +174,16 @@ export function RunView({
   useEffect(() => {
     stageRef.current?.(stage);
   }, [stage]);
+  /** The current stage, when it started and the run's last event (ms since the epoch). */
+  const activity = useRef<{ stage?: string; since?: number; last: number }>({ last: Date.now() });
+  // A once-a-second tick while the run is going, for the elapsed and quiet times.
+  const [now, setNow] = useState(Date.now());
+  const ended = board.ended !== undefined;
+  useEffect(() => {
+    if (ended) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [ended]);
 
   useEffect(() => {
     let live = true;
@@ -154,10 +191,16 @@ export function RunView({
     setBoard(initialBoard());
     setPending(undefined);
     last.current = undefined;
+    activity.current = { last: Date.now() };
     (async () => {
       try {
         for await (const e of run.events as AsyncIterable<RunEvent>) {
           if (!live) return;
+          // Event times, not arrival times: a replay (a remount) keeps the real elapsed times.
+          const at = Date.parse(e.ts);
+          const t = Number.isFinite(at) ? at : Date.now();
+          activity.current = { ...activity.current, last: t };
+          if (e.type === "stage_start") activity.current = { stage: e.stage, since: t, last: t };
           setBoard((b) => reduceBoard(b, e));
         }
       } catch {
@@ -198,6 +241,11 @@ export function RunView({
         </Safe>
       ) : null}
       {compact ? <BoardLine state={board} /> : <Board state={board} />}
+      {ended ? null : (
+        <Safe wrap="truncate" color={theme.dim}>
+          {progressLine(activity.current, now, pending)}
+        </Safe>
+      )}
       {board.publish ? (
         <Safe wrap="truncate" color={theme.busy}>
           {board.publish}

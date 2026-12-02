@@ -84,14 +84,30 @@ export type Publisher = {
   progress(planId: string, branch: string, emit: (e: RunEvent) => void): Promise<void>;
 };
 
-/** Escalations a `/continue` answer resumes (the user's answer is what the run lacked). */
-const RESUMABLE = new Set([
+/**
+ * Escalations a `/continue` answer resumes (the user's answer is what the run lacked): from its
+ * frozen tests, or before the freeze as a restart with the answer (#54). The one set: the TUI's
+ * `/continue` hint and the chat note both use {@link continuable}.
+ */
+export const RESUMABLE_REASONS: ReadonlySet<string> = new Set([
   "clarification_required",
   "no_progress",
+  "oscillation",
   "budget",
   "dispute",
+  "review_incomplete",
+  "implementer_truncated",
   "stopped_by_user",
+  "stage_error",
 ]);
+
+/** True when `/continue <answer>` can resume this outcome: an escalated run (or plan) with a question. */
+export function continuable(o: RunOutcome): boolean {
+  if (o.status !== "escalated" || o.runId === "") return false;
+  if (o.plan) return true;
+  const esc = o.escalation;
+  return esc !== undefined && esc.question.trim() !== "" && RESUMABLE_REASONS.has(esc.reason);
+}
 
 /** A plan's id (design decision #52): `/continue` on one resumes the plan, not a single run. */
 export const isPlanId = (id: string): boolean => id.startsWith("plan-");
@@ -348,7 +364,9 @@ function thrownOutcome(e: unknown, runId: string, aborted: boolean): RunOutcome 
       tried: [],
       unresolved: [],
       hypothesis: "The run stopped on an unexpected error; no report was written.",
-      question: "Check the error and re-run the task.",
+      // No question: nothing for the user to answer, so no `/continue` is offered (it would only
+      // meet the same error), and the chat is not told to ask one.
+      question: "",
       details: [detail],
     },
   };
@@ -379,9 +397,9 @@ export function outcomeMessage(o: RunOutcome): string {
   if (esc?.question) lines.push(`Question: ${esc.question}`);
   // The run keeps its work and its question (#45): an answer resumes it; re-running the same task
   // starts over and meets the same question (#54, seen live).
-  if (esc?.question && o.runId && RESUMABLE.has(esc.reason)) {
+  if (continuable(o)) {
     lines.push(
-      "Answer it with /continue <your answer>; running the same task again would ask the same question.",
+      `Answer it with /continue ${o.runId} <your answer>; running the same task again would ask the same question.`,
     );
   }
   // With no report, the error text (already redacted and capped) exists only here.

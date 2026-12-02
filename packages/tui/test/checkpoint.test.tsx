@@ -4,7 +4,12 @@ import { render } from "ink-testing-library";
 import { describe, expect, it, vi } from "vitest";
 import { type BoardState, initialBoard } from "../src/board.js";
 import { Board } from "../src/board-view.js";
-import { CheckpointPanel, type CheckpointPrompt, diffStat } from "../src/checkpoint.js";
+import {
+  CheckpointPanel,
+  type CheckpointPrompt,
+  checkpointTiming,
+  diffStat,
+} from "../src/checkpoint.js";
 import { width } from "../src/fit.js";
 import { Transcript, type TranscriptEntry } from "../src/transcript.js";
 
@@ -82,7 +87,37 @@ describe("CheckpointPanel keys", () => {
     await tick(60);
     expect(lastFrame()).not.toContain("revise:");
     await type(stdin, "s");
+    await type(stdin, "s");
     expect(answer).toHaveBeenCalledWith(contractPrompt, { action: "stop" });
+  });
+
+  it("one s only asks; a second s stops; another key in between keeps the run", async () => {
+    const { handle, answer } = fakeRun(contractPrompt);
+    const { stdin, lastFrame } = render(<CheckpointPanel run={handle} prompt={contractPrompt} />);
+    await type(stdin, "s");
+    expect(answer).not.toHaveBeenCalled();
+    expect(lastFrame()).toContain("press s again to stop");
+    await type(stdin, "x");
+    await type(stdin, "s");
+    expect(answer).not.toHaveBeenCalled();
+    await type(stdin, "s");
+    expect(answer).toHaveBeenCalledWith(contractPrompt, { action: "stop" });
+  });
+
+  it("keys typed in the card's first moments are ignored (a chat line being typed)", async () => {
+    checkpointTiming.graceMs = 600;
+    try {
+      const { handle, answer } = fakeRun(contractPrompt);
+      const { stdin } = render(<CheckpointPanel run={handle} prompt={contractPrompt} />);
+      await type(stdin, "a");
+      await type(stdin, "ss");
+      expect(answer).not.toHaveBeenCalled();
+      await tick(650);
+      await type(stdin, "a");
+      expect(answer).toHaveBeenCalledWith(contractPrompt, { action: "approve" });
+    } finally {
+      checkpointTiming.graceMs = 0;
+    }
   });
 
   it("an empty note is rejected locally and a too-long note is rejected with a message", async () => {
@@ -168,6 +203,7 @@ describe("CheckpointPanel keys", () => {
     expect(f).toContain("a approve · v view · s stop");
     await type(stdin, "e");
     expect(lastFrame()).not.toContain("revise:");
+    await type(stdin, "s");
     await type(stdin, "s");
     expect(answer).toHaveBeenCalledWith(prompt, { action: "stop" });
   });
@@ -302,7 +338,9 @@ describe("narrow terminals and resize (Review Focus 4)", () => {
     expect(ls[0]?.endsWith("…")).toBe(true); // user echo, first line
     expect(ls[1]).toContain("second line");
     expect(ls[2]?.endsWith("…")).toBe(true); // tool
-    expect(ls[3]?.endsWith("…")).toBe(true); // error
+    // An error wraps (read in full), never cut.
+    expect(ls[3]?.endsWith("…")).toBe(false);
+    expect(ls[3]).toContain("some_code");
     expect(ls.slice(0, 4).every((l) => width(l) <= 40)).toBe(true);
     expect(ls.length).toBeGreaterThan(5); // the assistant prose wraps over several lines
     for (const n of [5, 1, 0, 200]) {
