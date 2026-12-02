@@ -4,7 +4,7 @@ import { RewireError } from "@rewire/core";
 import { parse } from "smol-toml";
 import { z } from "zod";
 import { DEFAULT_POLICY, type Policy } from "./defaults.js";
-import { mergeTightenOnly, type PolicyOverlay } from "./merge.js";
+import { mergeTightenOnly, type PolicyOverlay, withRepoGateTimeout } from "./merge.js";
 import { selfTestRules } from "./rules.js";
 import { domainProblem, normalizeHost } from "./web.js";
 
@@ -48,6 +48,7 @@ const overlaySchema = z
     maxFixRounds: z.number().int().positive(),
     noProgressRounds: z.number().int().positive(),
     gateTimeoutMs: z.number().int().positive(),
+    testGateExclude: z.array(z.string().min(1)),
     commandRules: z.array(commandRule),
     web: webSchema,
   })
@@ -77,7 +78,12 @@ export async function loadPolicy(repoRoot: string): Promise<Policy> {
       "policy_invalid",
       `.rewire/policy.toml: ${z.prettifyError(parsed.error)}`,
     );
-  const policy = mergeTightenOnly(DEFAULT_POLICY, parsed.data as PolicyOverlay);
+  // The repo's own layer may raise gateTimeoutMs, up to a hard cap (GATE_TIMEOUT_MAX_MS).
+  // The repo layer alone sets testGateExclude (the built-in layer has none to tighten).
+  const { gateTimeoutMs, testGateExclude, ...rest } = parsed.data as PolicyOverlay;
+  let policy = mergeTightenOnly(DEFAULT_POLICY, rest);
+  if (gateTimeoutMs !== undefined) policy = withRepoGateTimeout(policy, gateTimeoutMs);
+  if (testGateExclude !== undefined) policy.testGateExclude = [...new Set(testGateExclude)];
   selfTestRules(policy.commandRules);
   return policy;
 }

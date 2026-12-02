@@ -1,17 +1,23 @@
 import {
   type CheckpointDecision,
   type CheckpointKind,
+  logEvent,
+  type Plan,
   RewireError,
   type RunEvent,
   redact,
 } from "@rewire/core";
 import {
   type Checkpoint,
+  type OutputConfig,
   type PipelineSeams,
+  type PlanInput,
   type RoleRouting,
   type RunOutcome,
   type RunPipelineInput,
+  restartWithAnswer,
   runPipeline,
+  runPlan,
 } from "@rewire/pipeline";
 import type { Policy } from "@rewire/policy";
 import type { ModelRef, OllamaTimeout, Provider } from "@rewire/providers";
@@ -47,6 +53,8 @@ export type RunControllerOptions = {
   repo: string;
   routing: RoleRouting;
   providers: (ref: ModelRef) => Provider;
+  /** Passed to the pipeline as `output` (models.toml `[output]`). */
+  output?: OutputConfig;
   /** Passed to the pipeline as `ollamaTimeout` (its preflight smoke test). */
   ollamaTimeout?: OllamaTimeout;
   policy: Policy;
@@ -63,7 +71,49 @@ export type RunControllerOptions = {
   seams?: PipelineSeams;
   /** Test seam; defaults to `runPipeline`. */
   pipeline?: (input: RunPipelineInput) => Promise<RunOutcome>;
+  /** Test seam; defaults to `runPlan`. */
+  planner?: (input: PlanInput) => Promise<RunOutcome>;
+  /** Auto-publish (design decision #53); the CLI's `autoPublisher`. */
+  publish?: Publisher;
 };
+
+/**
+ * Auto-publish (design decision #53). `outcome` pushes a verified run's or plan's branch (maybe
+ * opening a pull request) and returns the outcome with `published` set; `progress` pushes a
+ * plan's branch after each verified task. Both emit `publish_start`/`publish_end` and never throw.
+ */
+export type Publisher = {
+  outcome(o: RunOutcome, emit: (e: RunEvent) => void): Promise<RunOutcome>;
+  progress(planId: string, branch: string, emit: (e: RunEvent) => void): Promise<void>;
+};
+
+/**
+ * Escalations a `/continue` answer resumes (the user's answer is what the run lacked): from its
+ * frozen tests, or before the freeze as a restart with the answer (#54). The one set: the TUI's
+ * `/continue` hint and the chat note both use {@link continuable}.
+ */
+export const RESUMABLE_REASONS: ReadonlySet<string> = new Set([
+  "clarification_required",
+  "no_progress",
+  "oscillation",
+  "budget",
+  "dispute",
+  "review_incomplete",
+  "implementer_truncated",
+  "stopped_by_user",
+  "stage_error",
+]);
+
+/** True when `/continue <answer>` can resume this outcome: an escalated run (or plan) with a question. */
+export function continuable(o: RunOutcome): boolean {
+  if (o.status !== "escalated" || o.runId === "") return false;
+  if (o.plan) return true;
+  const esc = o.escalation;
+  return esc !== undefined && esc.question.trim() !== "" && RESUMABLE_REASONS.has(esc.reason);
+}
+
+/** A plan's id (design decision #52): `/continue` on one resumes the plan, not a single run. */
+export const isPlanId = (id: string): boolean => id.startsWith("plan-");
 
 const ERROR_TEXT_CAP = 500;
 const OVERLAP_TEXT = "a prompt is already pending for this run";
@@ -134,8 +184,16 @@ export class RunController {
     task: string,
     opts: {
       checkpoints: Set<CheckpointKind>;
-      /** Continue this escalated run with the user's answer (#45). */
+      /**
+       * Continue this escalated run with the user's answer (#45); a plan's id (`isPlanId`)
+       * continues the stopped plan.
+       */
       resume?: { runId: string; answer: string };
+      /**
+       * Run this plan (design decision #52), approved by the user: its tasks run without
+       * checkpoints, and their open questions become rulings instead of prompts.
+       */
+      plan?: Plan;
     },
   ): RunHandle {
     if (this.active) {
@@ -196,13 +254,58 @@ export class RunController {
       ...(this.opts.web ? { web: this.opts.web } : {}),
       ...(this.opts.faux ? { faux: true } : {}),
       ...(this.opts.ollamaTimeout ? { ollamaTimeout: this.opts.ollamaTimeout } : {}),
+      ...(this.opts.output ? { output: this.opts.output } : {}),
       ...(this.opts.seams ? { seams: this.opts.seams } : {}),
     };
     const pipeline = this.opts.pipeline ?? runPipeline;
+    const planner = this.opts.planner ?? runPlan;
+    const resumePlan = opts.resume && isPlanId(opts.resume.runId) ? opts.resume : undefined;
+    const asPlan = (): Promise<RunOutcome> => {
+      const {
+        task: _task,
+        ask: _ask,
+        checkpoint: _checkpoint,
+        checkpointKinds: _kinds,
+        resume: _resume,
+        ...rest
+      } = input;
+      return planner({
+        ...rest,
+        ...(resumePlan ? { resume: { planId: resumePlan.runId, answer: resumePlan.answer } } : {}),
+        ...(opts.plan ? { plan: opts.plan } : {}),
+        // The plan's own events carry the plan id; its tasks' runs carry theirs.
+        emit: (e) => {
+          if (e.type === "plan_start") runId = e.runId;
+          stream.push(e);
+        },
+        ...(this.opts.pipeline ? { pipeline: this.opts.pipeline } : {}),
+        ...(this.opts.publish
+          ? {
+              onProgress: (branch: string) =>
+                (this.opts.publish as Publisher).progress(runId, branch, (e) => stream.push(e)),
+            }
+          : {}),
+      });
+    };
 
     const done = (async (): Promise<RunOutcome> => {
       try {
-        return await Promise.resolve().then(() => pipeline(input));
+        const outcome = await Promise.resolve().then(async () => {
+          if (opts.plan || resumePlan) return asPlan();
+          // A run that stopped before its tests were frozen runs again with the answer (#54).
+          const restart = opts.resume
+            ? await restartWithAnswer(this.opts.repo, opts.resume.runId, opts.resume.answer)
+            : undefined;
+          if (restart) {
+            const { resume: _resume, ...fresh } = input;
+            return pipeline({ ...fresh, task: restart.task });
+          }
+          return pipeline(input);
+        });
+        if (outcome.status !== "verified" || !this.opts.publish || ac.signal.aborted) {
+          return outcome;
+        }
+        return await this.opts.publish.outcome(outcome, (e) => stream.push(e));
       } catch (e) {
         return thrownOutcome(e, runId, ac.signal.aborted);
       } finally {
@@ -217,6 +320,17 @@ export class RunController {
       pending: () => slot?.prompt,
       answer: (p, value) => {
         if (slot === undefined || slot.prompt !== p) return false;
+        // The user's decision at a pause (#55): which prompt, and what they chose (never text).
+        logEvent("run_prompt_answer", {
+          runId,
+          prompt: p.kind === "checkpoint" ? p.checkpoint.kind : "clarify",
+          answer:
+            p.kind === "clarify"
+              ? value === null
+                ? "skipped"
+                : "answered"
+              : ((value as CheckpointDecision | null)?.action ?? "none"),
+        });
         const fits =
           p.kind === "clarify"
             ? value === null || (Array.isArray(value) && value.every((a) => typeof a === "string"))
@@ -254,7 +368,9 @@ function thrownOutcome(e: unknown, runId: string, aborted: boolean): RunOutcome 
       tried: [],
       unresolved: [],
       hypothesis: "The run stopped on an unexpected error; no report was written.",
-      question: "Check the error and re-run the task.",
+      // No question: nothing for the user to answer, so no `/continue` is offered (it would only
+      // meet the same error), and the chat is not told to ask one.
+      question: "",
       details: [detail],
     },
   };
@@ -265,17 +381,69 @@ function thrownOutcome(e: unknown, runId: string, aborted: boolean): RunOutcome 
  * and the report path. Not sanitized: the UI does that before rendering.
  */
 export function outcomeMessage(o: RunOutcome): string {
+  if (o.plan) return planMessage(o, o.plan);
   const id = o.runId ? ` ${o.runId}` : "";
   const report = o.reportPath ? `Report: ${o.reportPath}` : "Report: none (no report was written)";
   if (o.status === "verified") {
-    return [`Run${id} verified.`, `Branch: ${o.branch}`, report].join("\n");
+    return [
+      `Run${id} verified.`,
+      `The task is done: committed to ${o.branch} (your checkout is unchanged; merge it when you have read the report).`,
+      `Branch: ${o.branch}`,
+      ...publishLines(o),
+      report,
+    ].join("\n");
   }
   const esc = o.escalation;
-  const lines = [`Run${id} escalated (${esc?.reason ?? "unknown"}).`];
+  const lines = [
+    `Run${id} escalated (${esc?.reason ?? "unknown"}).`,
+    `The task is NOT done: the run stopped${esc?.reason === "interrupted" ? " because you interrupted it" : " before a verified result"}, and nothing reached your branch.`,
+  ];
   if (esc?.question) lines.push(`Question: ${esc.question}`);
+  // The run keeps its work and its question (#45): an answer resumes it; re-running the same task
+  // starts over and meets the same question (#54, seen live).
+  if (continuable(o)) {
+    lines.push(
+      `Answer it with /continue ${o.runId} <your answer>; running the same task again would ask the same question.`,
+    );
+  }
   // With no report, the error text (already redacted and capped) exists only here.
   const detail = esc?.details?.[0];
   if (!o.reportPath && detail) lines.push(`Error: ${detail}`);
   lines.push(report);
   return lines.join("\n");
+}
+
+function planMessage(o: RunOutcome, p: NonNullable<RunOutcome["plan"]>): string {
+  const report = o.reportPath ? `Report: ${o.reportPath}` : "Report: none";
+  if (o.status === "verified") {
+    return [
+      `Plan ${o.runId} verified: ${p.total} of ${p.total} tasks and the whole-branch review.`,
+      `Branch: ${o.branch}`,
+      ...publishLines(o),
+      report,
+    ].join("\n");
+  }
+  const esc = o.escalation;
+  const lines = [
+    `Plan ${o.runId} stopped (${esc?.reason ?? "unknown"}) after ${p.done} of ${p.total} verified tasks.`,
+  ];
+  if (esc?.question) lines.push(`Question: ${esc.question}`);
+  lines.push(`Branch so far: ${o.branch}`, report);
+  return lines.join("\n");
+}
+
+/** What auto-publish (#53) did with a verified branch, one fact per line; none when it was off. */
+export function publishLines(o: RunOutcome): string[] {
+  const p = o.published;
+  if (!p) return [];
+  const lines: string[] = [];
+  if (p.pushed) lines.push(`Pushed: ${o.branch} to ${p.remote}`);
+  if (p.prUrl) lines.push(`Pull request: ${p.prUrl}`);
+  if (p.autoMerge === "on") lines.push("Auto-merge: on (merges when the required checks pass)");
+  else if (p.autoMerge) lines.push(`Auto-merge: ${p.autoMerge}`);
+  if (p.error) {
+    lines.push(`Not published: ${p.error}`);
+    if (!p.pushed && p.remote) lines.push(`Push it yourself: git push ${p.remote} ${o.branch}`);
+  }
+  return lines;
 }

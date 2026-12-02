@@ -23,6 +23,22 @@ export type BoardState = {
   /** `revise` decisions seen at the contract checkpoint. */
   revisions: number;
   ended?: "verified" | "escalated";
+  /** A plan's progress (design decision #52); the rows above are its current task's run. */
+  plan?: PlanProgress;
+  /** Auto-publish (#53): what the last push did, or that one is going. */
+  publish?: string;
+};
+
+export type PlanProgress = {
+  title: string;
+  tasks: string[];
+  /** The task running now (0-based), or undefined before the first and during the review. */
+  current?: number;
+  done: number;
+  rulings: number;
+  /** Set once the whole-branch review has reported: its last finding count. */
+  review?: number;
+  ended?: "verified" | "escalated";
 };
 
 const row = (status: StageStatus = "pending", detail = ""): StageRow => ({ status, detail });
@@ -112,6 +128,39 @@ export function runClearedDetail(e: Extract<RunEvent, { type: "context_cleared" 
 
 export function reduceBoard(state: BoardState, e: RunEvent): BoardState {
   switch (e.type) {
+    case "plan_start":
+      return {
+        ...state,
+        plan: { title: e.title, tasks: e.tasks, done: e.from, rulings: 0 },
+      };
+    case "plan_task_start":
+      // Each task is a new run: a fresh board under the same plan.
+      return state.plan
+        ? {
+            ...initialBoard(),
+            plan: { ...state.plan, current: e.index },
+            ...(state.publish ? { publish: state.publish } : {}),
+          }
+        : state;
+    case "publish_start":
+      return { ...state, publish: `Pushing ${e.branch} to ${e.remote}…` };
+    case "publish_end":
+      return { ...state, publish: publishDetail(e) };
+    case "plan_task_end":
+      return state.plan && e.status === "verified"
+        ? { ...state, plan: { ...state.plan, done: state.plan.done + 1 } }
+        : state;
+    case "plan_ruling":
+      return state.plan
+        ? { ...state, plan: { ...state.plan, rulings: state.plan.rulings + 1 } }
+        : state;
+    case "plan_review": {
+      if (!state.plan) return state;
+      const { current: _current, ...plan } = state.plan;
+      return { ...state, plan: { ...plan, review: e.findings } };
+    }
+    case "plan_end":
+      return state.plan ? { ...state, plan: { ...state.plan, ended: e.status } } : state;
     case "stage_start": {
       if (REVIEW_STAGES.has(e.stage)) {
         const s = settleGates(state);
@@ -270,4 +319,33 @@ export function currentStage(state: BoardState): string | undefined {
     rows.find((n) => state.rows[n].status === "running") ??
     rows.find((n) => state.rows[n].status !== "pending");
   return name?.toLowerCase();
+}
+
+/** One line for a plan's progress: `Plan "T" · task 2/5: title · 1 done · 1 ruling`. */
+export function planLine(p: PlanProgress): string {
+  const parts = [`Plan "${p.title}"`];
+  if (p.ended === "verified") parts.push("verified");
+  else if (p.ended === "escalated") parts.push("stopped");
+  else if (p.current !== undefined) {
+    parts.push(`task ${p.current + 1}/${p.tasks.length}: ${p.tasks[p.current] ?? ""}`);
+  } else if (p.review !== undefined || p.done === p.tasks.length) {
+    parts.push("whole-branch review");
+  }
+  parts.push(`${p.done}/${p.tasks.length} done`);
+  if (p.rulings > 0) parts.push(`${p.rulings} ruling${p.rulings === 1 ? "" : "s"}`);
+  if (p.review !== undefined) {
+    parts.push(`review: ${p.review} finding${p.review === 1 ? "" : "s"}`);
+  }
+  return parts.join(" · ");
+}
+
+/** The board's publish line for a finished push (#53). Sanitized by the view. */
+export function publishDetail(e: Extract<RunEvent, { type: "publish_end" }>): string {
+  if (e.error) return `Not published: ${e.error}`;
+  if (e.prUrl) {
+    const merge =
+      e.autoMerge === "on" ? " · auto-merge on" : e.autoMerge ? ` · auto-merge ${e.autoMerge}` : "";
+    return `Pull request ${e.prUrl}${merge}`;
+  }
+  return `Pushed ${e.branch} to ${e.remote}${e.progress ? " (plan progress)" : ""}`;
 }

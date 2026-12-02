@@ -290,3 +290,25 @@ test("a skill name is autolink-escaped like inline text", () => {
   expect(md).not.toContain("- http://x.test");
   expect(md).toContain("- http");
 });
+
+test("criteria not verified by tests, assumptions and frozen helpers are shown", () => {
+  const b = base();
+  const out = renderReport({
+    ...b,
+    contract: {
+      ...(b.contract as NonNullable<ReportData["contract"]>),
+      criteria: [
+        { id: "AC-1", kind: "change", statement: "adds" },
+        { id: "AC-2", kind: "change", statement: "Box is generic", verification: "typecheck" },
+      ],
+      assumptions: [{ what: "uses sqlite", why: "the repo uses it", criteria: ["AC-1"] }],
+    },
+    manifest: {
+      ...(b.manifest as NonNullable<ReportData["manifest"]>),
+      helpers: [{ path: "src/test-utils.ts", sha256: "y" }],
+    },
+  });
+  expect(out).toContain("not verified by tests: verified by typecheck");
+  expect(out).toMatch(/uses sqlite \(why: the repo uses it\) \[AC-1\]/);
+  expect(out).toContain("Frozen helper modules: src/test-utils.ts");
+});

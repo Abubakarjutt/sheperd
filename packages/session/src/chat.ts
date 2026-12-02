@@ -6,10 +6,16 @@ import { join, resolve } from "node:path";
 import {
   assetRoot,
   fenceUntrusted,
+  logEvent,
+  type Plan,
+  parsePlan,
   RewireError,
   type RunEvent,
   redact,
+  renderPlan,
   sanitizeTerminal,
+  timed,
+  withLogContext,
 } from "@rewire/core";
 import { type AgentTool, type RunAgentResult, runAgent, type ToolResult } from "@rewire/loop";
 import { type CompactionConfig, compactionLimitOverride, type RoleRouting } from "@rewire/pipeline";
@@ -71,6 +77,7 @@ import {
   atTurnBoundary,
   type CompactionEntry,
   type CompactionFailure,
+  RUN_NOTE_TAG,
   type SessionStore,
   type StoredMessage,
 } from "./store.js";
@@ -88,6 +95,8 @@ const STAGE = "chat";
 const DEFAULT_MAX_TURNS = 40;
 const SUMMARY_ARG_CAP = 200;
 const TASK_MAX = 20_000;
+/** A plan holds up to 30 tasks (PLAN_TASK_LIMIT); its Markdown may be longer than one task. */
+const PLAN_MAX = 100_000;
 const PREVIEW_LINES = 4;
 const PREVIEW_LINE_CAP = 300;
 
@@ -409,9 +418,11 @@ export function toolPreview(content: string): { preview: string[]; more: number 
 export type ChatTurn = {
   /** The model's final text for the turn, redacted. */
   text: string;
-  proposal?: { task: string };
+  /** `plan` is set when `propose_plan` ended the turn; `task` is then the plan as Markdown. */
+  proposal?: { task: string; plan?: Plan };
   /**
-   * Set when the turn did not end with a plain model answer: `proposal` (propose_run ended it;
+   * Set when the turn did not end with a plain model answer: `proposal` (propose_run or
+   * propose_plan ended it;
    * stored with PROPOSAL_NOTE) or `turn_limit` (the per-turn model-call cap; TURN_LIMIT_NOTE).
    */
   endedBy?: "proposal" | "turn_limit";
@@ -475,6 +486,18 @@ export type ChatSessionOptions = {
    * and the prompt and tools are those of a chat without them.
    */
   codeIndex?: CodeIndex | false;
+  /**
+   * The read-only `run_status` tool's text (the run in progress and the recent runs, e.g.
+   * `LiveRuns.status`), so the chat never infers run state from `git log`. Unset: no such tool.
+   */
+  runStatus?: () => Promise<string>;
+};
+
+const RUN_STATUS_SPEC: ToolSpec = {
+  name: "run_status",
+  description:
+    "Read-only: the gated run in progress (stage, what it waits for) and the recent runs with their status and open question. Use it whenever run state matters; never infer it from git history.",
+  inputSchema: { type: "object", properties: {} },
 };
 
 let promptCache: string | undefined;
@@ -491,6 +514,18 @@ const PROPOSE_SPEC: ToolSpec = {
     type: "object",
     properties: { task: { type: "string", description: "the task for the gated run" } },
     required: ["task"],
+  },
+};
+
+const PLAN_SPEC: ToolSpec = {
+  name: "propose_plan",
+  description:
+    "Propose a plan of several gated runs (one per task, run in order on one branch, then a whole-branch review), for a change too large for one run. Ends your turn; the user approves the plan once. `plan`: Markdown, `# Title`, shared context, then one `## Task N: <title>` section per self-contained task.",
+
+  inputSchema: {
+    type: "object",
+    properties: { plan: { type: "string", description: "the plan, as Markdown" } },
+    required: ["plan"],
   },
 };
 
@@ -566,6 +601,8 @@ export class ChatSession {
   private readonly opts: ChatSessionOptions;
   private readonly skill: AgentTool;
   private messages: ChatMessage[] = [];
+  /** Run notes not yet carried to the model by a successful turn (see `addNote`). */
+  private notes: string[] = [];
   /**
    * Store-only fields of each entry of `messages` (its stable id `m<n>`, and `isError` on a
    * failed tool result), kept beside them so they never reach a provider request (`messages`
@@ -664,8 +701,11 @@ export class ChatSession {
       messages: loaded,
       compactions,
       lastFailure,
+      pendingNotes,
     } = await this.opts.store.loadSession(this.sid);
     this.lastFailure = lastFailure;
+    // Notes stored after the last turn (and any added before this load) are still to be told.
+    this.notes = [...(pendingNotes ?? []), ...this.notes];
     this.messages = loaded.map(({ id: _id, isError: _e, ...m }) => m);
     this.meta = loaded.map((m) => ({
       id: m.id,
@@ -675,6 +715,29 @@ export class ChatSession {
     this.compaction = compactions.at(-1);
     for (const c of compactions) this.addArchive(c.record);
     this.resumed = true;
+  }
+
+  /**
+   * Tell the model `text` (how a run ended, what became of a proposal) with the next message:
+   * it goes before that message, fenced as `untrusted_run_result` data (never the user's
+   * words), and is dropped only once a turn carrying it succeeds. Stored at once (a new session
+   * gets its file now), so a restart or `/resume` still tells it. Queued behind any turn.
+   */
+  addNote(text: string): Promise<void> {
+    const run = this.queue.then(async () => {
+      if (this.life.signal.aborted) throw disposedError();
+      await this.open();
+      this.sid ??= await this.opts.store.create(this.opts.repo);
+      await this.opts.store.appendNote(this.sid, text);
+      this.notes.push(text);
+    });
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  /** The notes the next message will carry (see {@link addNote}). */
+  pendingNotes(): string[] {
+    return [...this.notes];
   }
 
   /** The stored session id; undefined until the first completed turn of a new session. */
@@ -824,7 +887,21 @@ export class ChatSession {
   }
 
   send(text: string, signal?: AbortSignal): Promise<ChatTurn> {
-    const run = this.queue.then(() => this.turn(text, signal));
+    // Each turn is logged (#55) with its session, length and how it ended; never its text.
+    const run = this.queue.then(() =>
+      withLogContext({ session: this.sid ?? "new" }, () =>
+        timed(
+          "chat_turn",
+          { model: this.opts.model.model, userChars: text.length },
+          () => this.turn(text, signal),
+          (t) => ({
+            replyChars: t.text.length,
+            ...(t.endedBy ? { endedBy: t.endedBy } : {}),
+            ...(t.proposal ? { proposal: t.proposal.plan ? "plan" : "run" } : {}),
+          }),
+        ),
+      ),
+    );
     this.queue = run.catch(() => {});
     return run;
   }
@@ -850,6 +927,11 @@ export class ChatSession {
   }
 
   private emit(e: ChatEvent): void {
+    // The diagnostics log (#55) keeps what explains a session's behaviour: compactions, web
+    // requests, skills and truncation warnings; never streamed text or tool output.
+    if (e.type !== "assistant_delta" && e.type !== "assistant_text" && e.type !== "tool_result") {
+      logEvent("chat_event", e as unknown as Record<string, unknown>);
+    }
     try {
       this.opts.emit(e);
     } catch {
@@ -1247,7 +1329,7 @@ export class ChatSession {
   private async specs(): Promise<ToolSpec[]> {
     if (this.specCache) return this.specCache;
     const client = await this.client();
-    this.specCache = [...this.baseTools(client).map((t) => t.spec), PROPOSE_SPEC];
+    this.specCache = [...this.baseTools(client).map((t) => t.spec), PROPOSE_SPEC, PLAN_SPEC];
     return this.specCache;
   }
 
@@ -1277,6 +1359,31 @@ export class ChatSession {
         () => ({ messages: this.historyWithIds(), archive: [...this.archived.values()] }),
         this.recallCache,
       ),
+      ...this.runStatusTool(),
+    ];
+  }
+
+  /** `run_status` when the caller gave a status source: read-only, its text fenced as data. */
+  private runStatusTool(): AgentTool[] {
+    const status = this.opts.runStatus;
+    if (!status) return [];
+    return [
+      {
+        spec: RUN_STATUS_SPEC,
+        execute: async () => {
+          try {
+            return {
+              content: fenceUntrusted("untrusted_run_status", redact(await status())),
+              isError: false,
+            };
+          } catch (e) {
+            return {
+              content: `run status unavailable: ${redact(e instanceof Error ? e.message : String(e))}`,
+              isError: true,
+            };
+          }
+        },
+      },
     ];
   }
 
@@ -1612,7 +1719,12 @@ export class ChatSession {
     const root = await realpath(resolve(this.opts.repo));
     const scratch = await realpath(await mkdtemp(join(tmpdir(), "rewire-chat-")));
     try {
-      const client = new SandboxClient(profileFor("chat", root, this.opts.policy, scratch));
+      // TMPDIR in the session's scratch (#54): git's xcrun shim needs a writable cache dir.
+      const client = new SandboxClient(
+        profileFor("chat", root, this.opts.policy, scratch),
+        undefined,
+        { tmpdirInScratch: true },
+      );
       this.sandbox = { client, scratch };
       return client;
     } catch (e) {
@@ -1621,7 +1733,7 @@ export class ChatSession {
     }
   }
 
-  private async turn(text: string, signal: AbortSignal | undefined): Promise<ChatTurn> {
+  private async turn(typed: string, signal: AbortSignal | undefined): Promise<ChatTurn> {
     const life = this.life.signal;
     const check = (): void => {
       if (life.aborted) throw disposedError();
@@ -1630,6 +1742,12 @@ export class ChatSession {
     check();
     await this.open();
     check();
+    // Pending run notes go before the user's words, fenced as data; dropped only on success.
+    const carried = [...this.notes];
+    const text =
+      carried.length === 0
+        ? typed
+        : `${fenceUntrusted(RUN_NOTE_TAG, carried.join("\n\n"))}\n\n${typed}`;
     const client = await this.client();
     check();
     // The turn is live until it is aborted or the session is disposed; an abandoned turn's
@@ -1639,7 +1757,7 @@ export class ChatSession {
       if (live()) this.emit(e);
     };
 
-    let proposal: { task: string } | undefined;
+    let proposal: ChatTurn["proposal"];
     const end = new AbortController();
     const repo = this.opts.repo;
     const runPreflight = this.opts.preflight ?? (async () => void (await assertCleanRepo(repo)));
@@ -1683,6 +1801,50 @@ export class ChatSession {
         };
       },
     };
+    const proposePlan: AgentTool = {
+      spec: PLAN_SPEC,
+      async execute(args) {
+        const text = typeof args.plan === "string" ? args.plan.trim() : "";
+        if (text === "") return { content: "propose_plan needs a non-empty plan", isError: true };
+        if (text.length > PLAN_MAX) {
+          return { content: `the plan is too long (max ${PLAN_MAX} characters)`, isError: true };
+        }
+        // I1, as for propose_run: what runs must be exactly what the user approves.
+        if (sanitizeTerminal(text) !== text) {
+          return {
+            content:
+              "the plan contains control characters or escape sequences that the user would not see; resend it as plain text",
+            isError: true,
+          };
+        }
+        if (proposal !== undefined) {
+          return { content: "a run or plan was already proposed in this turn", isError: true };
+        }
+        let plan: Plan;
+        try {
+          plan = parsePlan(redact(text));
+        } catch (e) {
+          if (!(e instanceof RewireError)) throw e;
+          return { content: `Not proposed: ${e.message}. ${e.hint ?? ""}`.trim(), isError: true };
+        }
+        try {
+          await runPreflight();
+        } catch (e) {
+          if (!(e instanceof RewireError)) throw e;
+          return {
+            content: `Not proposed: the plan cannot start. ${e.code}: ${e.message}.${e.hint ? ` ${e.hint}.` : ""} Tell the user why, with these details, and propose the plan again once it is fixed.`,
+            isError: true,
+          };
+        }
+        // The card shows the plan as it will run: rendered from what was parsed.
+        proposal = { task: renderPlan(plan), plan };
+        end.abort();
+        return {
+          content: `Plan recorded (${plan.tasks.length} task${plan.tasks.length === 1 ? "" : "s"}). The user will be asked to approve it.`,
+          isError: false,
+        };
+      },
+    };
     const shared = this.skill;
     const skill: AgentTool = {
       spec: shared.spec,
@@ -1706,6 +1868,7 @@ export class ChatSession {
         saved.calls++;
       }),
       propose,
+      proposePlan,
     ];
     this.specCache ??= tools.map((t) => t.spec);
     const system = this.system();
@@ -1917,6 +2080,7 @@ export class ChatSession {
     );
     this.messages = [...this.messages, ...added];
     this.meta = [...this.meta, ...ids.map((id, i) => ({ id, ...flags[i] }))];
+    this.notes.splice(0, carried.length);
     if (deps !== undefined && (!this.refreshedOnce || reload)) {
       // The loaded window is known only after real traffic (Ollama /api/ps), and may change
       // when the model reloads.

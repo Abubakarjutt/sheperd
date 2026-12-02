@@ -1,17 +1,33 @@
 import { homedir } from "node:os";
-import { type CheckpointKind, RewireError, redact } from "@rewire/core";
+import {
+  type CheckpointKind,
+  logEvent,
+  type Plan,
+  RewireError,
+  redact,
+  renderPlan,
+} from "@rewire/core";
 import {
   type ChatEvent,
   type ChatSession,
   type CompactionView,
   type ContextStatus,
+  continuable,
+  lastContinuable,
+  mergeCheck,
+  mergeRun,
   outcomeMessage,
   type PendingPrompt,
   PROPOSAL_NOTE,
   type RunController,
   type RunHandle,
+  type RunSummary,
+  readRunSummary,
+  recentRuns,
+  runDiff,
   type SessionSummary,
   TURN_LIMIT_NOTE,
+  userWords,
 } from "@rewire/session";
 import type { Skill } from "@rewire/skills";
 import { Box, type DOMElement, measureElement } from "ink";
@@ -22,6 +38,7 @@ import {
   age,
   allowedInRun,
   type Command,
+  confirmWord,
   DEFAULT_CHECKPOINTS,
   describeCheckpoints,
   HELP,
@@ -106,6 +123,8 @@ export type InterruptTarget = {
   abortTurn(): void;
   /** The active run, if any. */
   run(): RunHandle | undefined;
+  /** Shows a warning line (a first Ctrl-C that armed a second one). */
+  notify(text: string): void;
 };
 
 export type AppProps = {
@@ -125,10 +144,17 @@ export type AppProps = {
   skills?: SkillsInfo | (() => SkillsInfo | undefined);
   /** The `rewire doctor` output, for `/doctor` (injected: the CLI depends on this package). */
   doctor?: () => Promise<string>;
+  /**
+   * `/publish [push|pr|off|<run-id>] [flags]` (design decision #53): the CLI's `rewire publish`,
+   * returning its output (injected: the CLI depends on this package).
+   */
+  publish?: (args: string[]) => Promise<string>;
   /** `/skills` search, on/off per project and install (#48); see SkillsControlDep. */
   skillsControl?: SkillsControlDep;
   /** AGENTS.md memory (#50): `/memory`, `/remember`, `/forget`, and learning after each turn. */
   memory?: MemoryDep;
+  /** Reads a plan file for `/plan <file>` (design decision #52), relative to the repo. */
+  loadPlan?: (path: string) => Promise<Plan>;
   /**
    * Failure reports (#47), for `/report`: read a run's report, and file one as a GitHub issue
    * with the user's own login. Only ever called after the user answered y to the shown text.
@@ -168,7 +194,8 @@ export type AppProps = {
 
 const HIDDEN_NOTES = new Set([PROPOSAL_NOTE, TURN_LIMIT_NOTE]);
 
-export const RUN_ACTIVE = "a run is active; answer its prompt or press Ctrl-C to abort";
+/** A command refused during a run (it would race the run or swap the session). */
+export const RUN_ACTIVE = "that command waits until the run ends";
 const SEPARATOR = "───";
 export const TRUSTED_LATER = "trusted; takes effect in a new session (/clear)";
 export const PICK_IN_RUN = "model picks are refused while a run is active; pick after it ends";
@@ -177,7 +204,8 @@ export const PICK_IN_RUN = "model picks are refused while a run is active; pick 
 export function historyEntries(session: ChatSession): TranscriptEntry[] {
   const out: TranscriptEntry[] = [];
   for (const m of session.history()) {
-    if (m.role === "user") out.push({ kind: "user", text: m.content });
+    // The run notes a message carried to the model are rewire's, not what the user typed.
+    if (m.role === "user") out.push({ kind: "user", text: userWords(m.content) });
     else if (m.role === "assistant" && m.content.trim() !== "" && !HIDDEN_NOTES.has(m.content)) {
       out.push({ kind: "assistant", text: m.content });
     }
@@ -185,10 +213,11 @@ export function historyEntries(session: ChatSession): TranscriptEntry[] {
   return out;
 }
 
-function errorEntry(err: unknown): TranscriptEntry {
+export function errorEntry(err: unknown): TranscriptEntry {
   const code = err instanceof RewireError ? err.code : "error";
   const message = redact(err instanceof Error ? err.message : String(err));
-  return { kind: "error", code, message };
+  const hint = err instanceof RewireError && err.hint ? redact(err.hint) : undefined;
+  return { kind: "error", code, message, ...(hint ? { hint } : {}) };
 }
 
 /** `contextStatus()`, or undefined (compaction off, or a session without it). Never throws. */
@@ -220,15 +249,39 @@ function checkpointsShort(set: ReadonlySet<CheckpointKind>): string {
   return on.length > 0 ? on.join(",") : "off";
 }
 
-/** Escalations that always come after the tests are frozen, so `/continue` is worth offering. */
-const RESUMABLE = new Set([
-  "no_progress",
-  "oscillation",
-  "budget",
-  "dispute",
-  "review_incomplete",
-  "implementer_truncated",
-]);
+/** The first lines of a long patch shown by `/diff`; the rest is counted. */
+const DIFF_LINES = 400;
+
+/** What the chat is told when the user answers its proposal (#54: it used to never learn). */
+export const PROPOSAL_RUN = "The user approved your proposal: it started as a gated run.";
+export const PROPOSAL_DECLINED = "The user declined your proposal: it was not run.";
+export const PROPOSAL_ASK_AGAIN =
+  "the proposal is still waiting: type y and Enter to run it, or n to decline it and keep chatting";
+/** Said once per run when the user chats during it. */
+export const CHAT_IN_RUN =
+  "chatting during a run: read-only; when the chat and the run share a local model, each waits for the other";
+
+/** `/runs`: one line per run (status, stage, reason), its question indented below. */
+export function runsText(list: readonly RunSummary[]): string {
+  return list
+    .flatMap((r) => {
+      const status =
+        r.status === "running" ? `running or stopped at ${r.stage ?? "start"}` : r.status;
+      const head = `${r.runId}  ${status}${r.reason ? ` (${r.reason})` : ""}  ${sanitize(r.task)}`;
+      return r.status === "escalated" && r.question
+        ? [head, `    question: ${sanitize(r.question)}`]
+        : [head];
+    })
+    .join("\n");
+}
+
+/** `/diff`: the stat, then the patch, its first DIFF_LINES lines. */
+export function diffText(runId: string, stat: string, patch: string): string {
+  const lines = patch.split("\n");
+  const shown = lines.slice(0, DIFF_LINES).join("\n");
+  const more = lines.length > DIFF_LINES ? `\n… ${lines.length - DIFF_LINES} more lines` : "";
+  return `rewire/${runId}\n${stat || "(no changes)"}\n\n${shown}${more}`;
+}
 
 export function App(props: AppProps) {
   const {
@@ -236,12 +289,14 @@ export function App(props: AppProps) {
     runController,
     sessions,
     doctor,
+    publish,
     routing,
     onExit,
     bindInterrupt,
     reports,
     skillsControl,
     memory,
+    loadPlan,
   } = props;
   const routingControl = props.routingControl;
   const skillsProp = props.skills;
@@ -328,7 +383,7 @@ export function App(props: AppProps) {
     clarifyRef.current = c;
     setClarifyState(c);
   }, []);
-  const [proposal, setProposal] = useState<string | undefined>(undefined);
+  const [proposal, setProposal] = useState<{ task: string; plan?: Plan } | undefined>(undefined);
   const [checkpoints, setCheckpoints] = useState<ReadonlySet<CheckpointKind>>(
     () => props.checkpoints ?? DEFAULT_CHECKPOINTS,
   );
@@ -377,6 +432,8 @@ export function App(props: AppProps) {
   }, []);
   /** The active run's stage, from its board (status line). */
   const [stage, setStage] = useState<string | undefined>(undefined);
+  const stageRef = useRef<string | undefined>(undefined);
+  stageRef.current = stage;
   const [trustedLater, setTrustedLater] = useState(false);
   /**
    * The in-flight chat turn's live area. Events fold into `liveRef` at once. Finished items (a
@@ -438,10 +495,12 @@ export function App(props: AppProps) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: bound once; the target reads refs
   useEffect(() => {
     bindInterrupt?.({
-      activity: () => (runRef.current ? "run" : turnAbort.current ? "turn" : "idle"),
+      // A chat turn during a run is what Ctrl-C stops first: the run is far costlier to lose.
+      activity: () => (turnAbort.current ? "turn" : runRef.current ? "run" : "idle"),
       abortRun: () => runRef.current?.abort(),
       abortTurn: () => turnAbort.current?.abort(),
       run: () => runRef.current,
+      notify: (text) => setEntries((cur) => [...cur, { kind: "line", tone: "warn", text }]),
     });
   }, []);
 
@@ -459,8 +518,37 @@ export function App(props: AppProps) {
   const [reportDraft, setReportDraft] = useState<{ title: string; body: string } | undefined>(
     undefined,
   );
+  /** A merge shown and waiting for y/n (`/merge`). */
+  const [mergeDraft, setMergeDraft] = useState<{ runId: string; question: string } | undefined>(
+    undefined,
+  );
+  const mergeDraftRef = useRef<{ runId: string; question: string } | undefined>(undefined);
+  const onMergeRef = useRef<(yes: boolean) => void>(() => {});
+  /** The last verified run of this session (the default of `/diff` and `/merge`). */
+  const lastVerified = useRef<string | undefined>(undefined);
+  /** The chat-during-a-run line was shown for this run. */
+  const chatInRunShown = useRef<RunHandle | undefined>(undefined);
+  // The pending y/n questions and their handlers, for `submit` (kept current every render).
+  const proposalRef = useRef<{ task: string; plan?: Plan } | undefined>(undefined);
+  const reportDraftRef = useRef<{ title: string; body: string } | undefined>(undefined);
+  const onProposalRef = useRef<(yes: boolean, setAside?: boolean) => void>(() => {});
+  const onReportRef = useRef<(yes: boolean, setAside?: boolean) => void>(() => {});
   const note = useCallback(
     (text: string, error = false) => add({ kind: "note", text, ...(error ? { error } : {}) }),
+    [add],
+  );
+
+  /**
+   * Tells the chat model `text` with the next message (a run's outcome, what became of its
+   * proposal): stored in the session at once, fenced as data, dropped only once a turn carrying
+   * it succeeds (#54). Never the user's words.
+   */
+  const tellChat = useCallback(
+    (text: string) => {
+      const s = sessionRef.current;
+      if (typeof s.addNote !== "function") return;
+      s.addNote(text).catch((err: unknown) => add(errorEntry(err)));
+    },
     [add],
   );
 
@@ -498,12 +586,16 @@ export function App(props: AppProps) {
   const onRunDone = useCallback(
     (outcome: RunDone) => {
       add({ kind: "note", text: outcomeMessage(outcome) });
+      // The chat model learns how the run ended with the next message (#54): it used to have no
+      // idea, so "is it done?" got a guess. Stored in the session, so a restart keeps it.
+      tellChat(outcomeMessage(outcome));
+      if (outcome.status === "verified" && outcome.runId !== "" && !outcome.plan) {
+        lastVerified.current = outcome.runId;
+      }
       // `/continue` resumes the last escalated run (#45); a verified one leaves nothing to resume.
       const task = runTask.current;
       lastEscalated.current =
-        outcome.status === "escalated" && outcome.runId !== "" && task !== undefined
-          ? { runId: outcome.runId, task }
-          : undefined;
+        continuable(outcome) && task !== undefined ? { runId: outcome.runId, task } : undefined;
       if (outcome.failureReport) {
         lastReport.current = outcome.runId;
         add({
@@ -512,12 +604,15 @@ export function App(props: AppProps) {
           text: "a failure report was written: /report shows it and files it as a GitHub issue if you confirm",
         });
       }
-      // Only fix-loop escalations come after the freeze; others may have nothing to resume.
-      if (lastEscalated.current && RESUMABLE.has(outcome.escalation?.reason ?? "")) {
+      // A stopped plan always resumes where it stopped (#52); a run with a question resumes from
+      // its frozen tests, or runs again with the answer when it stopped before them (#54).
+      if (lastEscalated.current) {
         add({
           kind: "line",
           tone: "dim",
-          text: "/continue <your answer> resumes this run from its frozen tests",
+          text: outcome.plan
+            ? "/continue <your answer> resumes the plan where it stopped"
+            : "/continue <your answer> answers its question and resumes this run",
         });
       }
       setRun(undefined);
@@ -525,7 +620,7 @@ export function App(props: AppProps) {
       setClarify(undefined);
       setStage(undefined);
     },
-    [add, setRun, setClarify],
+    [add, setRun, setClarify, tellChat],
   );
   const onPending = useCallback(
     (p: PendingPrompt | undefined) => {
@@ -604,6 +699,8 @@ export function App(props: AppProps) {
         liveRef.current = newLive(pickVerb(), Date.now());
         setLive(liveRef.current);
         try {
+          // Runs that ended since the last message reach the model through the session's run
+          // notes (`tellChat`), fenced as data before this text, and stay until a turn succeeds.
           const turn = await sessionRef.current.send(text, ac.signal);
           learn(text);
           const { rest, streamed } = endLive();
@@ -612,9 +709,8 @@ export function App(props: AppProps) {
             !streamed && turn.text.trim() !== "" ? [{ kind: "assistant", text: turn.text }] : [];
           add(...rest, ...final);
           if (turn.proposal) {
-            const task = turn.proposal.task;
-            add({ kind: "proposal", task });
-            setProposal(task);
+            add({ kind: "proposal", task: turn.proposal.task });
+            setProposal(turn.proposal);
           } else if (turn.endedBy === "turn_limit") {
             note("(the turn stopped at its tool-call limit; send a message to continue)");
           }
@@ -680,11 +776,12 @@ export function App(props: AppProps) {
   }, [note]);
 
   const startRun = useCallback(
-    (task: string, resume?: { runId: string; answer: string }) => {
+    (task: string, resume?: { runId: string; answer: string }, plan?: Plan) => {
       try {
         const handle = runController.start(task, {
           checkpoints: new Set(checkpoints),
           ...(resume ? { resume } : {}),
+          ...(plan ? { plan } : {}),
         });
         runTask.current = task;
         setPending(undefined);
@@ -711,6 +808,13 @@ export function App(props: AppProps) {
     ): ChatSession => {
       const old = sessionRef.current;
       sessionRef.current = next;
+      // Run notes the old session had not yet told go on in the new one (`/clear`, `/resume`).
+      if (region && typeof old.pendingNotes === "function" && typeof next.addNote === "function") {
+        const known = new Set(next.pendingNotes());
+        for (const n of old.pendingNotes()) {
+          if (!known.has(n)) next.addNote(n).catch(() => {});
+        }
+      }
       if (region) {
         // The old transcript stays in the terminal's scrollback above this separator.
         setEntries([
@@ -826,11 +930,44 @@ export function App(props: AppProps) {
     [sessions, swapSession, note, add],
   );
 
+  /** `/diff` and `/merge`: the given run, else this session's last verified run, else the newest. */
+  const withRunId = useCallback(
+    (id: string | undefined, then: (id: string) => void) => {
+      if (id !== undefined) return then(id);
+      if (lastVerified.current !== undefined) return then(lastVerified.current);
+      recentRuns(filesRepo, 20).then(
+        (list) => {
+          const v = list.find((r) => r.status === "verified");
+          if (!v) return note("no verified run in this repo (/runs lists the runs)", true);
+          then(v.runId);
+        },
+        (err: unknown) => add(errorEntry(err)),
+      );
+    },
+    [filesRepo, note, add],
+  );
+
   const runCommand = useCallback(
     (c: Command) => {
+      // Which commands get used, and which fail to parse (#55): the name only, never arguments.
+      logEvent("ui_command", {
+        command: c.kind === "unknown" ? `unknown:${c.name.slice(0, 20)}` : c.kind,
+      });
       switch (c.kind) {
         case "run":
           return startRun(c.task);
+        case "plan": {
+          if (!loadPlan) return note("plans are not available here", true);
+          loadPlan(c.path).then(
+            (plan) => {
+              const task = renderPlan(plan);
+              add({ kind: "proposal", task });
+              setProposal({ task, plan });
+            },
+            (err: unknown) => add(errorEntry(err)),
+          );
+          return;
+        }
         case "skills": {
           const skills = skillsNow();
           if (!skills || skills.found.length === 0) return note("no skills found");
@@ -838,15 +975,71 @@ export function App(props: AppProps) {
         }
         case "continue": {
           const last = lastEscalated.current;
-          if (!last) {
-            return note(
-              "no escalated run in this session to continue (rewire run --resume <run-id> --answer <text> resumes any)",
-              true,
+          const go = (runId: string, task: string): void => {
+            learn(c.answer);
+            startRun(task, { runId, answer: c.answer });
+          };
+          if (c.runId !== undefined) {
+            if (c.runId.startsWith("plan-")) return go(c.runId, c.runId);
+            if (last?.runId === c.runId) return go(last.runId, last.task);
+            readRunSummary(filesRepo, c.runId).then(
+              (s) => {
+                if (!s) return note(`no run ${c.runId} in this repo (/runs lists them)`, true);
+                if (s.status !== "escalated") {
+                  return note(
+                    `run ${c.runId} is ${s.status}: only an escalated run continues`,
+                    true,
+                  );
+                }
+                go(s.runId, s.task);
+              },
+              (err: unknown) => add(errorEntry(err)),
             );
+            return;
           }
-          learn(c.answer);
-          return startRun(last.task, { runId: last.runId, answer: c.answer });
+          if (last) return go(last.runId, last.task);
+          // None in this session (a restart): the newest escalated run with a question, on disk.
+          lastContinuable(filesRepo).then(
+            (s) => {
+              if (!s) {
+                return note(
+                  "no escalated run with a question to continue (/runs lists the runs; /continue <run-id> <answer> picks one)",
+                  true,
+                );
+              }
+              note(`continuing run ${s.runId}`);
+              go(s.runId, s.task);
+            },
+            (err: unknown) => add(errorEntry(err)),
+          );
+          return;
         }
+        case "runs":
+          recentRuns(filesRepo).then(
+            (list) => note(list.length === 0 ? "no runs in this repo yet" : runsText(list)),
+            (err: unknown) => add(errorEntry(err)),
+          );
+          return;
+        case "diff":
+          withRunId(c.runId, (id) =>
+            runDiff(filesRepo, id).then(
+              (d) => note(diffText(id, d.stat, d.patch)),
+              (err: unknown) => add(errorEntry(err)),
+            ),
+          );
+          return;
+        case "merge":
+          withRunId(c.runId, (id) =>
+            mergeCheck(filesRepo, id).then(
+              (m) =>
+                setMergeDraft({
+                  runId: id,
+                  question: `Merge ${m.branch} into ${m.into}? Type y and Enter to merge, n to skip.`,
+                }),
+              (err: unknown) => add(errorEntry(err)),
+            ),
+          );
+          return;
         case "memory":
           if (!memory) return note("memory is not available here", true);
           return showMemory(c.trust ? memory.trust() : memory.view());
@@ -901,6 +1094,13 @@ export function App(props: AppProps) {
           );
           return;
         }
+        case "publish":
+          if (!publish) return note("publishing is not available here", true);
+          publish(c.args).then(
+            (out) => note(out), // the note renders through <Safe>, which redacts
+            (err: unknown) => add(errorEntry(err)),
+          );
+          return;
         case "doctor":
           if (!doctor) return note("doctor is not available here", true);
           doctor().then(
@@ -930,6 +1130,7 @@ export function App(props: AppProps) {
       sessions,
       swapSession,
       doctor,
+      publish,
       reports,
       onExit,
       note,
@@ -939,6 +1140,9 @@ export function App(props: AppProps) {
       memory,
       showMemory,
       learn,
+      loadPlan,
+      filesRepo,
+      withRunId,
     ],
   );
 
@@ -965,14 +1169,49 @@ export function App(props: AppProps) {
       if (inFlight.current) return;
       add({ kind: "user", text: line });
       const cmd = parseCommand(line);
+      // A pending y/n question takes a line: one that is or starts with a yes/no word answers it.
+      // When unsure (a question, "yes but …") the question stays open and is asked again; a slash
+      // command still runs.
+      const draft = mergeDraftRef.current;
+      if (
+        proposalRef.current !== undefined ||
+        reportDraftRef.current !== undefined ||
+        draft !== undefined
+      ) {
+        const answer = confirmWord(line);
+        const decide =
+          proposalRef.current !== undefined
+            ? onProposalRef.current
+            : reportDraftRef.current !== undefined
+              ? onReportRef.current
+              : onMergeRef.current;
+        if (answer !== undefined) return decide(answer === "yes");
+        if (cmd === undefined) {
+          return note(
+            proposalRef.current !== undefined
+              ? PROPOSAL_ASK_AGAIN
+              : "still waiting: type y and Enter, or n to skip",
+            true,
+          );
+        }
+      }
       const clarify = clarifyRef.current;
-      if (runRef.current) {
+      const run = runRef.current;
+      if (run) {
         if (cmd === undefined) {
           if (clarify) return answerClarify(clarify, literalText(line));
-          return note(RUN_ACTIVE, true);
+          // Read-only chat during a run (the chat sandbox cannot write); the model learns the
+          // stage through `run_status` and, at the end, the outcome note.
+          if (chatInRunShown.current !== run) {
+            chatInRunShown.current = run;
+            add({ kind: "line", tone: "dim", text: CHAT_IN_RUN });
+          }
+          return sendChat(literalText(line));
         }
         if (cmd.kind === "skip" && clarify) return answerClarify(clarify, null);
-        if (!allowedInRun(cmd)) return note(RUN_ACTIVE, true);
+        if (!allowedInRun(cmd)) {
+          return note(`${RUN_ACTIVE} (it is at ${stageRef.current ?? "its start"})`, true);
+        }
         return runCommand(cmd);
       }
       if (cmd === undefined) return sendChat(literalText(line));
@@ -982,14 +1221,44 @@ export function App(props: AppProps) {
   );
 
   const onProposal = useCallback(
-    (yes: boolean) => {
-      const task = proposal;
+    (yes: boolean, setAside = false) => {
+      const p = proposal;
       setProposal(undefined);
-      if (task === undefined) return;
-      if (yes) startRun(task);
-      else note("not run");
+      if (p === undefined) return;
+      logEvent("ui_proposal", {
+        kind: p.plan ? "plan" : "run",
+        answer: yes ? "yes" : setAside ? "set_aside" : "no",
+      });
+      if (yes) {
+        startRun(p.task, undefined, p.plan);
+        if (runRef.current) tellChat(PROPOSAL_RUN);
+      } else if (setAside) {
+        note("not run: the proposal was set aside (ask again, or /run the task)");
+        tellChat("The user set your proposal aside: it was not run.");
+      } else {
+        note("not run");
+        tellChat(PROPOSAL_DECLINED);
+      }
     },
-    [proposal, startRun, note],
+    [proposal, startRun, note, tellChat],
+  );
+
+  const onMerge = useCallback(
+    (yes: boolean) => {
+      const draft = mergeDraftRef.current;
+      mergeDraftRef.current = undefined;
+      setMergeDraft(undefined);
+      if (!draft) return;
+      if (!yes) return note("not merged");
+      mergeRun(filesRepo, draft.runId).then(
+        (out) => {
+          note(out);
+          tellChat(`The user merged run ${draft.runId}: ${out}.`);
+        },
+        (err: unknown) => add(errorEntry(err)),
+      );
+    },
+    [filesRepo, note, add, tellChat],
   );
 
   /** A skill turned on or off, or installed: the rebuilt session takes over (same conversation). */
@@ -1007,7 +1276,7 @@ export function App(props: AppProps) {
   );
 
   const onReport = useCallback(
-    (yes: boolean) => {
+    (yes: boolean, _setAside = false) => {
       const draft = reportDraft;
       setReportDraft(undefined);
       if (!draft || !reports) return;
@@ -1020,6 +1289,13 @@ export function App(props: AppProps) {
     },
     [reportDraft, reports, note, add],
   );
+
+  proposalRef.current = proposal;
+  reportDraftRef.current = reportDraft;
+  mergeDraftRef.current = mergeDraft;
+  onMergeRef.current = onMerge;
+  onProposalRef.current = onProposal;
+  onReportRef.current = onReport;
 
   const onTrust = useCallback(
     (trusted: boolean) => {
@@ -1039,10 +1315,8 @@ export function App(props: AppProps) {
   }, []);
 
   /** Esc in the live area: aborts the turn's signal, like the Ctrl-C machine's abortTurn. */
-  // Reads the synchronous run mirror, not `interruptible` alone: in the render between a run
-  // starting and LiveTurn re-rendering, Esc must already be inert (Ctrl-C owns the run).
+  // Esc stops only the chat turn, also during a run (a run is stopped by Ctrl-C, twice).
   const abortTurn = useCallback(() => {
-    if (runRef.current !== undefined) return;
     turnAbort.current?.abort();
   }, []);
   const trustSkills = trustOpen ? skillsNow() : undefined;
@@ -1056,19 +1330,12 @@ export function App(props: AppProps) {
   // The /skills list gives way to a run's prompt (checkpoint or clarification), which also closes
   // it (`onPending`); it is read-only during a run.
   const skillsListOpen = listSkills !== undefined && !checkpointOpen && clarify === undefined;
-  const inputOff =
-    proposal !== undefined ||
-    reportDraft !== undefined ||
-    trustOpen ||
-    checkpointOpen ||
-    contextOpen ||
-    pickerOpen ||
-    skillsListOpen;
+  const inputOff = trustOpen || checkpointOpen || contextOpen || pickerOpen || skillsListOpen;
   const mode =
     run !== undefined && pending?.kind === "checkpoint"
       ? `checkpoint: ${pending.checkpoint.kind}`
       : run !== undefined
-        ? `run: ${stage ?? "starting"}`
+        ? `run: ${stage ?? "starting"}${live !== undefined ? " · chat thinking" : ""}`
         : live !== undefined
           ? live.compacting !== undefined
             ? "compacting"
@@ -1086,13 +1353,15 @@ export function App(props: AppProps) {
           <ClarifyPanel questions={clarify.prompt.questions} index={clarify.answers.length} />
         ) : null}
       </Box>
-      {proposal !== undefined ? <ProposalCard onAnswer={onProposal} /> : null}
+      {proposal !== undefined ? (
+        <ProposalCard {...(proposal.plan ? { planTasks: proposal.plan.tasks.length } : {})} />
+      ) : null}
       {reportDraft !== undefined && reports ? (
         <ConfirmCard
-          question={`File the report above as an issue on ${reports.issueRepo} with your gh login? [y/n]`}
-          onAnswer={onReport}
+          question={`File the report above as an issue on ${reports.issueRepo} with your gh login? Type y and Enter to file it, n to skip.`}
         />
       ) : null}
+      {mergeDraft !== undefined ? <ConfirmCard question={mergeDraft.question} /> : null}
       {trustOpen && trustSkills ? (
         <TrustPrompt
           pending={trustSkills.pendingRepo}
@@ -1135,7 +1404,7 @@ export function App(props: AppProps) {
           state={live}
           onInterrupt={abortTurn}
           interruptible={
-            run === undefined &&
+            !checkpointOpen &&
             proposal === undefined &&
             reportDraft === undefined &&
             !trustOpen &&

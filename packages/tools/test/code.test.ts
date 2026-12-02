@@ -155,6 +155,14 @@ describe("code navigation tools", () => {
     expect(m.content).toMatch(/^Repo map: /);
   });
 
+  test("code_search text hits include hidden indexed files (#5)", async () => {
+    const { t } = await setup("implementer", {
+      ".storybook/main.ts": "// zebra_marker_q\nexport const cfg = 1;\n",
+    });
+    const s = await t("code_search").execute({ query: "zebra_marker_q" });
+    expect(s.content).toContain(".storybook/main.ts");
+  });
+
   test("results are sanitized and redacted: escape sequences and keys from repo text never reach the model", async () => {
     const key = `sk-ant-${"A".repeat(30)}`;
     const hostile = [
@@ -291,7 +299,9 @@ describe("outline-first read", () => {
     const a = await t("read").execute({ path: "src/big.ts", offset: 1 });
     expect(a.content).toBe(all.slice(0, 440).join("\n"));
     const b = await t("read").execute({ path: "src/big.ts", offset: 430, limit: 3 });
-    expect(b.content).toBe(`${all.slice(429, 432).join("\n")}\n[truncated: 8 more lines]`);
+    expect(b.content).toBe(
+      `${all.slice(429, 432).join("\n")}\n[truncated: 8 more lines; showing lines 430-432 of 440; next: offset=433]`,
+    );
     const c = await t("read").execute({ path: "src/big.ts", limit: 2000 });
     expect(c.content).toBe(all.slice(0, 440).join("\n"));
   });
@@ -320,6 +330,53 @@ describe("index registries", () => {
     await w.dispose();
     const ls = await t("bash").execute({ command: "ls -a .rewire 2>/dev/null || echo none" });
     expect(ls.content).not.toContain("index");
+  });
+
+  test("a worktree index skips refreshes until a tool may have written (#12)", async () => {
+    const { root } = await setup();
+    const w = await worktreeCodeIndex(root, DEFAULT_POLICY);
+    cleanups.push(() => w.dispose());
+    let refreshes = 0;
+    const real = w.index.refresh.bind(w.index);
+    w.index.refresh = (signal?: AbortSignal) => {
+      refreshes++;
+      return real(signal);
+    };
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "rewire-code-scratch-")));
+    const client = new SandboxClient(profileFor("implementer", root, DEFAULT_POLICY, scratch));
+    const tools = createTools(client, {
+      policy: DEFAULT_POLICY,
+      stage: "implementer",
+      allow: ["bash", "edit"],
+      code: { index: w.index },
+    });
+    const t = (n: string) => tools.find((x) => x.spec.name === n) as AgentTool;
+    await t("code_map").execute({});
+    await t("outline").execute({ path: "src/big.ts" });
+    await t("symbol").execute({ name: "add3" });
+    expect(refreshes).toBe(1);
+    await t("bash").execute({
+      command: "printf 'export function fresh_q(): void {}\\n' > src/new.ts",
+    });
+    const s = await t("symbol").execute({ name: "fresh_q" });
+    expect(refreshes).toBe(2);
+    expect(s.content).toContain("src/new.ts");
+    await t("symbol").execute({ name: "fresh_q" });
+    expect(refreshes).toBe(2);
+  });
+
+  test("a run worktree's index is seeded from the repo's records: unchanged files are not re-parsed", async () => {
+    const { root } = await setup();
+    const repo = join(root, "..", "..", "..");
+    const repoIndex = openIndex(repo, { policy: DEFAULT_POLICY });
+    await repoIndex.refresh();
+    await repoIndex.close();
+    expect(repoIndex.parses).toBeGreaterThan(0);
+    const w = await worktreeCodeIndex(root, DEFAULT_POLICY);
+    cleanups.push(() => w.dispose());
+    await w.index.refresh();
+    expect(w.index.file("src/big.ts")?.lang).toBe("typescript");
+    expect(w.index.parses).toBe(0);
   });
 });
 

@@ -137,6 +137,28 @@ describe("semgrep gate", () => {
     expect(r.summary).toBe("no changed files");
   });
 
+  test("a finding on a line that existed at baseRef does not block; one on an added line does", async () => {
+    const { root, ctx } = makeRepo({
+      "src/h.js": "export function h(req) { return eval(req.query.x); }\n",
+    });
+    write(
+      root,
+      "src/h.js",
+      "export function h(req) { return eval(req.query.x); }\nexport const ok = 1;\n",
+    );
+    const pre = await semgrepGate.run(ctx);
+    expect(pre.status).toBe("pass");
+    expect(JSON.stringify(pre.details)).toContain("preexistingFindings");
+    write(
+      root,
+      "src/h.js",
+      "export function h(req) { return eval(req.query.x); }\nexport const g = (req) => eval(req.body.y);\n",
+    );
+    const r = await semgrepGate.run(ctx);
+    expect(r.status).toBe("fail");
+    expect(r.summary).toContain("src/h.js:2");
+  });
+
   test("a nosemgrep comment does not suppress a finding", async () => {
     const { root, ctx } = makeRepo();
     write(root, "a.js", "export const f = (req) => eval(req.body.x); // nosemgrep\n");
@@ -688,6 +710,7 @@ describe("gitleaks gate", () => {
     expect(text).not.toContain(AWS_KEY);
     expect(text).toContain("aws-access-token");
     expect(text).toContain("src/cfg.js");
+    expect(r.summary).toContain("src/cfg.js:1 aws-access-token");
     expect((r.details as { network: string }).network).toBe("deny");
   });
 
@@ -978,6 +1001,22 @@ describe("audit gate", () => {
     expect(JSON.stringify(r.details)).toContain("lodash");
   });
 
+  test("an advisory the project already had at baseRef does not fail an unrelated manifest edit", async () => {
+    const { root, ctx } = makeRepo({
+      "package.json": NPM_PKG({ lodash: "^4.0.0" }),
+      "package-lock.json": NPM_LOCK({ lodash: "4.0.0" }),
+    });
+    // A script edit changes the manifest; lodash's advisory is old.
+    const pj = JSON.parse(NPM_PKG({ lodash: "^4.0.0" }));
+    write(root, "package.json", JSON.stringify({ ...pj, scripts: { x: "true" } }));
+    const { client, calls } = registryStub(NPM_HIGH, 1);
+    const r = await auditGate.run({ ...ctx, registryClient: client });
+    expect(calls).toHaveLength(2);
+    expect(r.status).toBe("pass");
+    expect(r.summary).toContain("no new advisories");
+    expect(JSON.stringify(r.details)).toContain("preexistingAdvisories");
+  });
+
   test("a critical pnpm finding fails, with pnpmfile loading disabled", async () => {
     const { root, ctx } = makeRepo({
       "package.json": NPM_PKG(),
@@ -1060,8 +1099,9 @@ describe("audit gate", () => {
       },
     } as unknown as SandboxClient;
     const r = await auditGate.run({ ...ctx, registryClient: client });
-    expect(prefixes).toHaveLength(2);
-    expect(new Set(prefixes).size).toBe(2);
+    // Two projects, plus tools/b once more with its baseRef manifests (the advisory baseline).
+    expect(prefixes).toHaveLength(3);
+    expect(new Set(prefixes).size).toBe(3);
     expect(r.status).toBe("fail");
     expect(JSON.stringify(r.details)).toContain("lodash");
     expect(JSON.stringify(r.details)).toContain("tools/b");

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   accessSync,
@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BUNDLE_SANDBOX_SHA256, BUNDLE_VERSION, RewireError } from "@rewire/core";
+import { BUNDLE_SANDBOX_SHA256, BUNDLE_VERSION, logEvent, RewireError } from "@rewire/core";
 import type { CapabilityProfile } from "./profiles.js";
 
 export type CheckResult = { allowed: true } | { allowed: false; canonical: string; rule: string };
@@ -24,6 +24,8 @@ export type ExecResult = {
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  /** The output cap was hit: the command was stopped and stdout/stderr hold head + tail. */
+  outputCapped?: boolean;
 };
 
 const EXIT_DENY = 3;
@@ -96,6 +98,38 @@ export type SandboxBinarySource = "env" | "checkout" | "platform-package" | "pat
 export type SandboxBinary = { path: string; source: SandboxBinarySource; detail?: string };
 
 const defaultPackageRoot = (): string => dirname(dirname(fileURLToPath(import.meta.url)));
+
+/**
+ * Why the npm install this process runs from is no longer the one it started from (an upgrade, a
+ * rename or an uninstall while a session was open): its sandbox binary is then gone or another
+ * version's, and every tool call would fail. Undefined when unchanged, or from a source checkout.
+ */
+export function installChange(
+  packageRoot: string = defaultPackageRoot(),
+  version: string | undefined = BUNDLE_VERSION,
+): string | undefined {
+  if (version === undefined) return undefined;
+  let now: unknown;
+  try {
+    now = (
+      JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")) as { version?: unknown }
+    ).version;
+  } catch {
+    return `rewire ${version} was removed while it was running`;
+  }
+  return now === version
+    ? undefined
+    : `rewire was upgraded from ${version} to ${String(now)} while it was running`;
+}
+
+/** The error for a changed install (`install_changed`): what happened and what to do. */
+export function installChangedError(why: string): RewireError {
+  return new RewireError(
+    "install_changed",
+    `${why}, so this session cannot use the sandbox any more: quit rewire (Ctrl-C), start it again, then /resume to continue this conversation`,
+    "nothing is wrong with the project; only this running session is out of date",
+  );
+}
 
 /** Where the platform package may be installed relative to the shepherd-ai package root. */
 function platformPackageDirs(packageRoot: string, name: string): string[] {
@@ -173,6 +207,19 @@ function platformPackageBinary(
  * The run (preflight and every SandboxClient) and `rewire doctor` both use exactly this (I1).
  */
 export function locateSandboxBinary(opts: FindBinaryOptions = {}): SandboxBinary {
+  try {
+    return locate(opts);
+  } catch (e) {
+    // The defaults only: a caller that names its own package root asks about that install.
+    const changed = opts.packageRoot === undefined ? installChange() : undefined;
+    if (changed !== undefined && e instanceof RewireError && e.code === "binary_missing") {
+      throw installChangedError(changed);
+    }
+    throw e;
+  }
+}
+
+function locate(opts: FindBinaryOptions): SandboxBinary {
   const env = opts.env ?? process.env;
   const override = env.REWIRE_SANDBOX_BIN;
   if (override) {
@@ -263,52 +310,131 @@ function registerProfileDir(dir: string): void {
   }
 }
 
-type Raw = { code: number | null; signal: string | null; stdout: string; stderr: string };
+type Raw = {
+  code: number | null;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  /** The `--status-fd` verdict line, when one was requested and written. */
+  status?: string;
+  /** exec only: the output cap was hit; stdout/stderr hold head + tail. */
+  capped?: boolean;
+};
+
+type RunOptions = {
+  stdin?: string | Buffer;
+  env?: NodeJS.ProcessEnv;
+  /** Open fd 3 as a pipe for `--status-fd 3` and return what the binary wrote there. */
+  statusFd?: boolean;
+  /**
+   * exec: on the output cap, keep the head and tail of each stream and stop the binary
+   * (SIGTERM, so it sweeps the command's descendants), instead of failing.
+   */
+  truncateOnCap?: boolean;
+  /** Abort: SIGTERM the binary (it kills and sweeps the command), then reject `exec_aborted`. */
+  signal?: AbortSignal;
+};
+
+/** Head + tail of a capped stream. */
+class Capped {
+  private head: Buffer[] = [];
+  private headBytes = 0;
+  private tail: Buffer[] = [];
+  private tailBytes = 0;
+  dropped = 0;
+  constructor(private readonly half: number) {}
+  push(d: Buffer): void {
+    if (this.headBytes < this.half) {
+      const take = d.subarray(0, this.half - this.headBytes);
+      this.head.push(take);
+      this.headBytes += take.length;
+      d = d.subarray(take.length);
+    }
+    if (d.length === 0) return;
+    this.tail.push(d);
+    this.tailBytes += d.length;
+    while (this.tailBytes > this.half) {
+      const first = this.tail[0] as Buffer;
+      const over = this.tailBytes - this.half;
+      if (first.length <= over) {
+        this.tail.shift();
+        this.tailBytes -= first.length;
+        this.dropped += first.length;
+      } else {
+        this.tail[0] = first.subarray(over);
+        this.tailBytes -= over;
+        this.dropped += over;
+      }
+    }
+  }
+  text(): string {
+    const head = Buffer.concat(this.head).toString("utf8");
+    const tail = Buffer.concat(this.tail).toString("utf8");
+    if (this.dropped === 0) return head + tail;
+    return `${head}\n[… ${this.dropped} bytes of output omitted (output cap) …]\n${tail}`;
+  }
+}
 
 function run(
   bin: string,
   limits: { watchdogMs: number; maxOutputBytes: number; killGraceMs: number },
   args: string[],
-  stdin?: string | Buffer,
+  opts: RunOptions = {},
 ): Promise<Raw> {
   return new Promise((res, rej) => {
-    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+    const stdio: ("pipe" | "ignore")[] = opts.statusFd
+      ? ["pipe", "pipe", "pipe", "pipe"]
+      : ["pipe", "pipe", "pipe"];
+    const child = spawn(bin, args, { stdio, ...(opts.env ? { env: opts.env } : {}) });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     const size = { out: 0, err: 0 };
+    const status: Buffer[] = [];
     let stderrTail = "";
     let failure: RewireError | undefined;
+    let capped: { out: Capped; err: Capped } | undefined;
+    let aborted = false;
     let closed = false;
     let killTimer: NodeJS.Timeout | undefined;
     let settled = false;
+    const onAbort = (): void => {
+      if (aborted || settled) return;
+      aborted = true;
+      stop(undefined);
+    };
     const settle = (f: () => void): void => {
       if (settled) return;
       settled = true;
       clearTimeout(watchdog);
       clearTimeout(killTimer);
+      opts.signal?.removeEventListener("abort", onAbort);
       f();
     };
-    // Watchdog / output cap: SIGTERM first so the binary can sweep the command's
+    // Watchdog / output cap / abort: SIGTERM first so the binary can sweep the command's
     // descendants, SIGKILL only if it has not exited within the grace.
-    const fail = (reason: string): void => {
-      if (failure || settled) return;
-      failure = new RewireError("sandbox_unavailable", reason);
+    const stop = (reason: string | undefined): void => {
       clearTimeout(watchdog);
+      if (killTimer !== undefined) return;
       child.kill("SIGTERM");
       killTimer = setTimeout(() => {
         if (closed) return;
         child.kill("SIGKILL");
-        child.stdout.destroy();
-        child.stderr.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
         settle(() =>
           rej(
             new RewireError(
               "sandbox_unavailable",
-              `${reason}; no exit within ${limits.killGraceMs}ms of SIGTERM, SIGKILLed`,
+              `${reason ?? "aborted"}; no exit within ${limits.killGraceMs}ms of SIGTERM, SIGKILLed`,
             ),
           ),
         );
       }, limits.killGraceMs);
+    };
+    const fail = (reason: string): void => {
+      if (failure || settled) return;
+      failure = new RewireError("sandbox_unavailable", reason);
+      stop(reason);
     };
     const watchdog = setTimeout(
       () => fail(`rewire-sandbox watchdog fired after ${limits.watchdogMs}ms; child terminated`),
@@ -317,8 +443,21 @@ function run(
     const collect = (which: "out" | "err", bucket: Buffer[]) => (d: Buffer) => {
       if (which === "err") stderrTail = (stderrTail + d.toString("utf8")).slice(-2000);
       if (failure) return; // keep draining, discard
+      if (capped) {
+        capped[which].push(d);
+        return;
+      }
       size[which] += d.length;
       if (size[which] > limits.maxOutputBytes) {
+        if (opts.truncateOnCap && !aborted) {
+          const half = Math.max(1, Math.floor(limits.maxOutputBytes / 2));
+          capped = { out: new Capped(half), err: new Capped(half) };
+          for (const b of out) capped.out.push(b);
+          for (const b of err) capped.err.push(b);
+          capped[which].push(d);
+          stop(`rewire-sandbox output exceeded ${limits.maxOutputBytes} bytes`);
+          return;
+        }
         fail(
           `rewire-sandbox ${which === "out" ? "stdout" : "stderr"} output exceeded ${limits.maxOutputBytes} bytes; child terminated`,
         );
@@ -326,12 +465,26 @@ function run(
       }
       bucket.push(d);
     };
-    child.stdout.on("data", collect("out", out));
-    child.stderr.on("data", collect("err", err));
+    child.stdout?.on("data", collect("out", out));
+    child.stderr?.on("data", collect("err", err));
+    const statusPipe = opts.statusFd ? (child.stdio[3] as NodeJS.ReadableStream | null) : null;
+    statusPipe?.on("data", (d: Buffer) => {
+      if (status.reduce((n, b) => n + b.length, 0) < 4096) status.push(d);
+    });
+    statusPipe?.on("error", () => {});
+    if (opts.signal) {
+      if (opts.signal.aborted) queueMicrotask(onAbort);
+      else opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
     child.on("error", (e) =>
-      settle(() =>
-        rej(new RewireError("sandbox_unavailable", `cannot run rewire-sandbox: ${e.message}`)),
-      ),
+      settle(() => {
+        const changed = installChange();
+        rej(
+          changed !== undefined
+            ? installChangedError(changed)
+            : new RewireError("sandbox_unavailable", `cannot run rewire-sandbox: ${e.message}`),
+        );
+      }),
     );
     child.on("close", (code, signal) => {
       closed = true;
@@ -346,18 +499,30 @@ function run(
           );
           return;
         }
+        if (aborted) {
+          rej(
+            new RewireError(
+              "exec_aborted",
+              "the command was stopped because the run was aborted",
+              "its processes were killed",
+            ),
+          );
+          return;
+        }
         res({
           code,
           signal,
-          stdout: Buffer.concat(out).toString("utf8"),
-          stderr: Buffer.concat(err).toString("utf8"),
+          stdout: capped ? capped.out.text() : Buffer.concat(out).toString("utf8"),
+          stderr: capped ? capped.err.text() : Buffer.concat(err).toString("utf8"),
+          ...(opts.statusFd ? { status: Buffer.concat(status).toString("utf8") } : {}),
+          ...(capped ? { capped: true } : {}),
         });
       });
     });
-    child.stdin.on("error", () => {
+    child.stdin?.on("error", () => {
       // EPIPE if the binary exits before reading; the exit code tells the story.
     });
-    child.stdin.end(stdin ?? "");
+    child.stdin?.end(opts.stdin ?? "");
   });
 }
 
@@ -398,6 +563,12 @@ export type ClientOptions = {
   killGraceMs?: number;
   /** Per-stream output cap (default 16 MiB). */
   maxOutputBytes?: number;
+  /**
+   * Give exec'd commands `TMPDIR` = the profile's scratch dir (#54). For the chat: macOS tools
+   * that cache in a temp dir (git's xcrun shim) otherwise print errors on every command. Off by
+   * default, so the gates' scratch dirs stay exactly what the gates put there.
+   */
+  tmpdirInScratch?: boolean;
 };
 
 function inside(dir: string, root: string): boolean {
@@ -409,6 +580,7 @@ export class SandboxClient {
   private readonly profile: CapabilityProfile;
   private readonly watchdogMs: number;
   private readonly execGraceMs: number;
+  private readonly tmpdirInScratch: boolean;
   private readonly maxOutputBytes: number;
   private readonly killGraceMs: number;
   private readonly dir: string;
@@ -420,6 +592,7 @@ export class SandboxClient {
     this.execGraceMs = opts.execGraceMs ?? EXEC_GRACE_MS;
     this.killGraceMs = opts.killGraceMs ?? KILL_GRACE_MS;
     this.maxOutputBytes = opts.maxOutputBytes ?? DEFAULT_MAX_OUTPUT;
+    this.tmpdirInScratch = opts.tmpdirInScratch === true;
     this.bin = binPath ?? findSandboxBinary();
     this.dir = mkdtempSync(join(tmpdir(), "rewire-profile-"));
     registerProfileDir(this.dir);
@@ -484,7 +657,7 @@ export class SandboxClient {
       this.bin,
       this.limits(),
       ["check-paths", "--profile", this.profilePath, "--op", op],
-      stdin,
+      { stdin },
     );
     if (r.code !== 0) throw unavailable("check-paths", r);
     const lines = r.stdout.split("\n");
@@ -536,7 +709,7 @@ export class SandboxClient {
       this.bin,
       this.limits(),
       ["fs-write", "--profile", this.profilePath, "--", path],
-      content,
+      { stdin: content },
     );
     if (r.code === 0) return;
     if (r.code === EXIT_DENY) {
@@ -546,30 +719,203 @@ export class SandboxClient {
     throw unavailable("fs-write", r);
   }
 
-  async exec(argv: string[], opts: { timeoutMs: number; cwd?: string }): Promise<ExecResult> {
+  async exec(
+    argv: string[],
+    opts: { timeoutMs: number; cwd?: string; signal?: AbortSignal },
+  ): Promise<ExecResult> {
     // cwd must be inside profile.root only (extraWrite is a write target, not a cwd), matching
     // the binary's resolve_cwd. Containment is enforced here: exec's exit 3 is the child's own code (the
     // binary's cwd denial would be indistinguishable from it), so it is never a deny.
     const cwd = opts.cwd === undefined ? undefined : this.checkCwd(opts.cwd);
-    const args = ["exec", "--profile", this.profilePath, "--timeout-ms", String(opts.timeoutMs)];
+    if (opts.signal?.aborted) {
+      throw new RewireError("exec_aborted", "the command was not started: the run was aborted");
+    }
+    const args = [
+      "exec",
+      "--profile",
+      this.profilePath,
+      "--timeout-ms",
+      String(opts.timeoutMs),
+      "--status-fd",
+      "3",
+    ];
     if (cwd !== undefined) args.push("--cwd", cwd);
     args.push("--", ...argv);
-    const r = await run(this.bin, this.limits(opts.timeoutMs + this.execGraceMs), args);
-    if (r.code === null) throw unavailable("exec", r);
+    // With `tmpdirInScratch`, TMPDIR and the tool caches point into the profile's own scratch
+    // (the binary passes them only when they are inside an extraWrite dir).
+    const scratch = this.tmpdirInScratch ? this.profile.extraWrite[0] : undefined;
+    const devBin = macDeveloperBin();
+    const env =
+      scratch === undefined && devBin === undefined
+        ? undefined
+        : {
+            ...process.env,
+            ...(devBin !== undefined ? { PATH: withDeveloperBin(process.env.PATH, devBin) } : {}),
+            ...(scratch !== undefined
+              ? {
+                  TMPDIR: scratch,
+                  XDG_CACHE_HOME: join(scratch, ".cache"),
+                  npm_config_cache: join(scratch, ".npm"),
+                }
+              : {}),
+          };
+    const started = Date.now();
+    const r = await run(this.bin, this.limits(opts.timeoutMs + this.execGraceMs), args, {
+      statusFd: true,
+      truncateOnCap: true,
+      ...(env ? { env } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+    const v = verdictOf(r);
+    logEvent("sandbox_exec", {
+      command: basename(argv[0] ?? ""),
+      ms: Date.now() - started,
+      code: r.code,
+      ...(v.kind === "timeout" ? { timedOut: true } : {}),
+      ...(r.capped ? { capped: true } : {}),
+    });
+    if (r.capped) {
+      // Stopped at the output cap: the binary was SIGTERMed and swept the command's processes.
+      return {
+        exitCode: v.kind === "exit" ? v.code : 143,
+        stdout: r.stdout,
+        stderr: `${r.stderr}${r.stderr.endsWith("\n") || r.stderr === "" ? "" : "\n"}[output exceeded ${this.maxOutputBytes} bytes: the command was stopped]`,
+        timedOut: false,
+        outputCapped: true,
+      };
+    }
+    switch (v.kind) {
+      case "exit":
+        return { exitCode: v.code, stdout: r.stdout, stderr: r.stderr, timedOut: false };
+      case "timeout":
+        return { exitCode: EXIT_TIMEOUT, stdout: r.stdout, stderr: r.stderr, timedOut: true };
+      case "not_found":
+        throw new RewireError("binary_missing", r.stderr.trim());
+      case "escaped":
+        throw new SandboxEscapeError(
+          r.stderr
+            .trim()
+            .split("\n")
+            .filter((l) => l.startsWith("sandbox: "))
+            .join("; ") || "sandbox: escaped descendant",
+          r.stdout,
+          r.stderr,
+        );
+      default:
+        throw unavailable("exec", r);
+    }
+  }
+}
+
+/** A process outlived the command (it was killed); the command's own output is kept. */
+export class SandboxEscapeError extends RewireError {
+  readonly stdout: string;
+  readonly stderr: string;
+  constructor(message: string, stdout: string, stderr: string) {
+    super("sandbox_escape", message);
+    this.stdout = capHeadTail(stdout);
+    this.stderr = capHeadTail(stderr);
+  }
+}
+
+function capHeadTail(s: string, max = 64 * 1024): string {
+  if (s.length <= max) return s;
+  const half = max / 2;
+  return `${s.slice(0, half)}\n[… ${s.length - max} chars omitted …]\n${s.slice(-half)}`;
+}
+
+type Verdict =
+  | { kind: "exit"; code: number }
+  | { kind: "timeout" }
+  | { kind: "not_found" }
+  | { kind: "escaped" }
+  | { kind: "error" };
+
+const ESCAPE_LINE = /^sandbox: escaped descendant /m;
+const BINARY_ERROR_LINE = /^rewire-sandbox: (internal )?error/m;
+
+/**
+ * The binary's own verdict from `--status-fd`. Linux reports an in-namespace escape as the
+ * reaper's exit 120 (`reaper: true`): its `sandbox: escaped descendant` line or a reaper error
+ * on stderr decides it; any other 120 is the command's own. Without a verdict line (a binary
+ * that crashed before writing one, or a stand-in), the exit code is read as before.
+ */
+function verdictOf(r: Raw): Verdict {
+  if (r.code === null) return { kind: "error" };
+  let v: { verdict?: unknown; code?: unknown; reaper?: unknown } | undefined;
+  const line = (r.status ?? "").trim().split("\n")[0] ?? "";
+  if (line !== "") {
+    try {
+      v = JSON.parse(line) as typeof v;
+    } catch {
+      return { kind: "error" };
+    }
+  }
+  if (v === undefined) {
     if (r.code === EXIT_NOT_FOUND && r.stderr.trim().startsWith("command not found: ")) {
-      throw new RewireError("binary_missing", r.stderr.trim());
+      return { kind: "not_found" };
     }
     if (r.code === EXIT_INTERNAL) {
-      if (r.stderr.includes("sandbox: escaped descendant")) {
-        throw new RewireError("sandbox_escape", r.stderr.trim());
-      }
-      throw unavailable("exec", r);
+      return ESCAPE_LINE.test(r.stderr) ? { kind: "escaped" } : { kind: "error" };
     }
-    return {
-      exitCode: r.code,
-      stdout: r.stdout,
-      stderr: r.stderr,
-      timedOut: r.code === EXIT_TIMEOUT,
-    };
+    if (r.code === EXIT_TIMEOUT) return { kind: "timeout" };
+    return { kind: "exit", code: r.code };
   }
+  switch (v.verdict) {
+    case "exit": {
+      if (typeof v.code !== "number" || v.code !== r.code) return { kind: "error" };
+      if (v.reaper === true) {
+        if (ESCAPE_LINE.test(r.stderr)) return { kind: "escaped" };
+        if (BINARY_ERROR_LINE.test(r.stderr)) return { kind: "error" };
+      }
+      return { kind: "exit", code: v.code };
+    }
+    case "timeout":
+      return { kind: "timeout" };
+    case "not_found":
+      return { kind: "not_found" };
+    case "escaped":
+      return { kind: "escaped" };
+    case "terminated":
+      return ESCAPE_LINE.test(r.stderr) ? { kind: "escaped" } : { kind: "error" };
+    default:
+      return { kind: "error" };
+  }
+}
+
+let developerBin: string | null | undefined;
+
+/**
+ * macOS only: the active developer directory's `usr/bin` (Xcode or the Command Line Tools), where
+ * the `/usr/bin/git`, `make`, `clang`… shims forward every call. Inside the sandbox a shim cannot
+ * write its lookup cache, so each call re-runs the Xcode lookup: 1.37 s per `git` call against
+ * 0.05 s for the real binary, measured on a Mac with Xcode selected. Putting this directory first
+ * on PATH runs the same tools the shims would, without the lookup. Resolved once per process from
+ * `xcode-select -p`; undefined elsewhere, or when it does not hold an executable `git`.
+ */
+export function macDeveloperBin(): string | undefined {
+  if (developerBin !== undefined) return developerBin ?? undefined;
+  developerBin = null;
+  if (process.platform !== "darwin") return undefined;
+  try {
+    const dir = execFileSync("/usr/bin/xcode-select", ["-p"], {
+      encoding: "utf8",
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const bin = join(dir, "usr", "bin");
+    if (isAbsolute(dir) && !dir.includes("\n")) {
+      accessSync(join(bin, "git"), constants.X_OK);
+      developerBin = bin;
+    }
+  } catch {
+    // No developer tools: the shims (or whatever PATH holds) are used as before.
+  }
+  return developerBin ?? undefined;
+}
+
+/** `bin` first on `path`, once. */
+export function withDeveloperBin(path: string | undefined, bin: string): string {
+  const rest = (path ?? "").split(delimiter).filter((p) => p !== "" && p !== bin);
+  return [bin, ...rest].join(delimiter);
 }

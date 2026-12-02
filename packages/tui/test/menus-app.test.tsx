@@ -131,7 +131,7 @@ describe("/ command menu", () => {
     v.stdin.write("/");
     await waitText(v, "❯ /run");
     v.stdin.write(DOWN);
-    await waitText(v, "❯ /continue");
+    await waitText(v, "❯ /plan");
     v.stdin.write(UP);
     await waitText(v, "❯ /run");
     v.stdin.write(UP); // wraps to the last command
@@ -186,8 +186,8 @@ describe("/ command menu", () => {
     const { v } = mount({ run });
     v.stdin.write("/");
     const f = belowInput(await waitText(v, "/skills"));
-    for (const name of ["/checkpoints", "/model", "/skip", "/help"]) expect(f).toContain(name);
-    for (const name of ["/run", "/clear", "/resume", "/doctor", "/exit"]) {
+    for (const name of ["/checkpoints", "/model", "/runs", "/diff"]) expect(f).toContain(name);
+    for (const name of ["/run ", "/clear", "/resume", "/doctor", "/exit", "/merge"]) {
       expect(f).not.toContain(name);
     }
     finish({});
@@ -271,7 +271,7 @@ describe("@ file picker", () => {
     Object.defineProperty(v.stdout, "columns", { value: 40, configurable: true });
     v.stdout.emit("resize");
     v.stdin.write("/");
-    let f = belowInput(await waitText(v, "/checkpoints"));
+    let f = belowInput(await waitText(v, "/continue"));
     expect(f).toContain("❯ /run");
     for (const line of f.split("\n")) expect(stringWidth(line)).toBeLessThanOrEqual(40);
     v.stdin.write(ESC);

@@ -11,13 +11,41 @@ const LINEAGE: Readonly<Record<string, string>> = {
   qwq: "qwen",
   codeqwen: "qwen",
   codegemma: "gemma",
+  // Mistral AI's lines: code, agentic code, reasoning, edge and mixture-of-experts models.
+  codestral: "mistral",
+  devstral: "mistral",
+  magistral: "mistral",
+  ministral: "mistral",
+  mixtral: "mistral",
 };
+
+/**
+ * DeepSeek-R1 distills are fine-tunes of another family's weights, so they count as that family:
+ * an id naming its base ("DeepSeek-R1-Distill-Llama-70B") gets it. Ollama's `deepseek-r1` tags
+ * are distills except the full model (671b): 70b is Llama 3.3; 1.5b, 7b, 14b and 32b are Qwen 2.5,
+ * and 8b (latest) is the Qwen3-8B distill since 0528 (Llama 3.1 before). Any other tag counts as
+ * Qwen, the base of most distills, so it is never taken as independent of qwen by accident.
+ * Undefined when `lower` does not name DeepSeek-R1.
+ */
+function distillBase(lower: string): string | undefined {
+  if (!/deepseek[-_.]?r1/.test(lower)) return undefined;
+  if (/distill[-_]?llama/.test(lower)) return "llama";
+  if (/distill/.test(lower)) return "qwen";
+  const tag = /^deepseek-r1(?::(.+))?$/.exec(lower);
+  if (tag === null) return undefined;
+  const t = tag[1] ?? "";
+  if (/(^|[^0-9.])671b/.test(t)) return "deepseek";
+  if (/(^|[^0-9.])70b/.test(t)) return "llama";
+  return "qwen";
+}
 
 /** The family a model id names under the Ollama rules: last path segment, leading word, lineage. */
 function ollamaFamily(model: string): string {
   // Strip registry/namespace prefixes: "hf.co/Qwen/Qwen2.5-Coder-7B-GGUF:Q4_K_M" -> "qwen2.5-...".
   const lower = (model.split("/").pop() ?? model).toLowerCase();
   if (lower.startsWith("gpt-oss")) return "gpt";
+  const base = distillBase(lower);
+  if (base !== undefined) return base;
   const m = /^[a-z]+/.exec(lower);
   const word = m ? m[0] : lower;
   return LINEAGE[word] ?? word;
@@ -53,6 +81,11 @@ function endpointFamily(ref: ModelRef): string {
     .split("/")
     .map((s) => s.trim());
   const last = segs[segs.length - 1] ?? "";
+  // A distill named after its base, even behind a "deepseek/" vendor segment.
+  if (/distill/.test(last)) {
+    const base = distillBase(last);
+    if (base !== undefined) return base;
+  }
   // Meta ids and vendor segments match without a ":suffix" ("auto:floor", "openai:beta").
   const bare = (s: string) => s.replace(/:.*$/, "").trim();
   const path = segs.slice(0, -1).map(bare);
@@ -88,7 +121,11 @@ const AZURE_OTHER: readonly (readonly [string, string])[] = [
   ["codellama", "llama"],
   ["llava", "llama"],
   ["llama", "llama"],
-  ["mixtral", "mixtral"],
+  ["codestral", "mistral"],
+  ["devstral", "mistral"],
+  ["magistral", "mistral"],
+  ["ministral", "mistral"],
+  ["mixtral", "mistral"],
   ["mistral", "mistral"],
   ["deepseek", "deepseek"],
   ["qwq", "qwen"],
@@ -105,6 +142,10 @@ const AZURE_OTHER: readonly (readonly [string, string])[] = [
  */
 function azureFamily(ref: ModelRef): string {
   const lower = ref.model.toLowerCase();
+  if (/distill/.test(lower)) {
+    const base = distillBase(lower);
+    if (base !== undefined) return base;
+  }
   for (const [word, family] of AZURE_OTHER) {
     if (new RegExp(`(^|[^a-z])${word}`).test(lower)) return family;
   }

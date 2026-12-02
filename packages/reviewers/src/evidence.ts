@@ -21,7 +21,26 @@ export type FilterOptions = {
   categories?: readonly SlopCategory[];
   /** Read-only review client. Without it files are read on the host (still realpath-contained). */
   client?: Pick<SandboxClient, "read">;
+  /**
+   * Frozen test files the reviewer was shown as read-only context. A `fake_verification` finding
+   * on one of them is exempt from the changed-lines rule (3): the frozen tests are never in the
+   * reviewed diff, and whether they test the criteria is exactly what such a finding is about.
+   */
+  readOnlyPaths?: readonly string[];
 };
+
+/** Findings about frozen tests (not the change) carry this category. */
+export const TEST_FINDING_CATEGORY: SlopCategory = "fake_verification";
+
+/** True when `f` is a `fake_verification` finding on one of the frozen test paths. */
+export function isFrozenTestFinding(
+  f: Pick<Finding, "category" | "file">,
+  testPaths: readonly string[] | undefined,
+): boolean {
+  if (f.category !== TEST_FINDING_CATEGORY || !testPaths || testPaths.length === 0) return false;
+  const p = posix.normalize(f.file);
+  return testPaths.some((t) => posix.normalize(t) === p);
+}
 
 export type SafeRead =
   | { kind: "ok"; path: string; text: string }
@@ -137,7 +156,8 @@ const validLine = (n: number): boolean => Number.isInteger(n) && n >= 1;
  *                                  near that range (old-side number or new-side anchor) (I2)
  *   "range too wide"               (2) lineEnd - lineStart > 10
  *   "outside changed lines"        (3) no line in [lineStart, lineEnd] is an added line in the
- *                                  diff, and the evidence is not removed text
+ *                                  diff, and the evidence is not removed text, and it is not a
+ *                                  `fake_verification` finding on an `opts.readOnlyPaths` test
  *   "low confidence"               (4) confidence < minConfidence
  *   "category out of scope"        (5) only when `opts.categories` is given (runReviewer passes
  *                                  the reviewer's); `security` is always in scope (#23 findings)
@@ -235,7 +255,8 @@ async function firstFailure(
   // (3) an added line in range, or the cited removed text itself (a deletion is a change).
   const added = entry?.addedLines ?? [];
   const onAdded = inFile && added.some((n) => n >= f.lineStart && n <= f.lineEnd);
-  if (!onAdded && !inRemoved) return "outside changed lines";
+  const onFrozenTest = inFile && isFrozenTestFinding(f, opts.readOnlyPaths);
+  if (!onAdded && !inRemoved && !onFrozenTest) return "outside changed lines";
 
   // (4)
   if (!(f.confidence >= minConfidence)) return "low confidence";

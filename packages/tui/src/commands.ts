@@ -1,10 +1,16 @@
 import type { CheckpointKind } from "@rewire/core";
+import { RUN_ID_RE } from "@rewire/session";
 
 /** A parsed slash command. `error` is a usage problem to show; `unknown` names the command. */
 export type Command =
   | { kind: "run"; task: string }
-  | { kind: "continue"; answer: string }
+  | { kind: "plan"; path: string }
+  | { kind: "continue"; answer: string; runId?: string }
+  | { kind: "runs" }
+  | { kind: "diff"; runId?: string }
+  | { kind: "merge"; runId?: string }
   | { kind: "report" }
+  | { kind: "publish"; args: string[] }
   | { kind: "memory"; trust: boolean }
   | { kind: "remember"; text: string; global: boolean }
   | { kind: "forget"; id: string }
@@ -53,16 +59,46 @@ export const COMMAND_HELP: readonly CommandHelp[] = [
     inRun: false,
   },
   {
-    name: "continue",
-    args: "<answer>",
+    name: "plan",
+    args: "<file>",
     argsRequired: true,
-    description: "resume the last escalated run with your answer (same frozen tests)",
+    description: "run a Markdown plan: one gated run per task, approved once",
+    inRun: false,
+  },
+  {
+    name: "continue",
+    args: "[run-id] <answer>",
+    argsRequired: true,
+    description: "resume an escalated run (default: the last one) or stopped plan with your answer",
+    inRun: false,
+  },
+  {
+    name: "runs",
+    description: "recent runs: status, stage and open question",
+    inRun: true,
+  },
+  {
+    name: "diff",
+    args: "[run-id]",
+    description: "a verified run's changes (stat and patch) against your branch",
+    inRun: true,
+  },
+  {
+    name: "merge",
+    args: "[run-id]",
+    description: "merge a verified run's branch into yours, after you confirm (clean tree only)",
     inRun: false,
   },
   {
     name: "report",
     description: "show the last failed run's report; file it as a GitHub issue if you confirm",
     inRun: false,
+  },
+  {
+    name: "publish",
+    args: "[push|pr|off|<run-id>]",
+    description: "auto-publish verified runs here: push, or open PRs (--draft, --auto-merge)",
+    inRun: true,
   },
   { name: "skills", description: "list skills; review pending repo skills", inRun: true },
   {
@@ -186,10 +222,36 @@ export function parseCommand(line: string): Command | undefined {
       return rest === ""
         ? { kind: "error", message: "usage: /run <task>" }
         : { kind: "run", task: rest };
-    case "/continue":
+    case "/plan":
       return rest === ""
-        ? { kind: "error", message: "usage: /continue <your answer to the run's question>" }
-        : { kind: "continue", answer: rest };
+        ? { kind: "error", message: "usage: /plan <file>" }
+        : { kind: "plan", path: rest };
+    case "/continue": {
+      if (rest === "") {
+        return {
+          kind: "error",
+          message: "usage: /continue [run-id] <your answer to the run's question>",
+        };
+      }
+      const first = args[0] as string;
+      if (RUN_ID_RE.test(first)) {
+        const answer = rest.slice(first.length).trim();
+        return answer === ""
+          ? { kind: "error", message: `usage: /continue ${first} <your answer>` }
+          : { kind: "continue", runId: first, answer };
+      }
+      return { kind: "continue", answer: rest };
+    }
+    case "/runs":
+      return { kind: "runs" };
+    case "/diff":
+    case "/merge": {
+      const kind = name === "/diff" ? "diff" : "merge";
+      if (args.length === 0) return { kind };
+      return args.length === 1 && RUN_ID_RE.test(args[0] as string)
+        ? { kind, runId: args[0] as string }
+        : { kind: "error", message: `usage: ${name} [run-id]` };
+    }
     case "/checkpoints":
       return checkpoints(args);
     case "/memory":
@@ -208,6 +270,8 @@ export function parseCommand(line: string): Command | undefined {
       return args.length === 1 && /^[0-9a-f]{8}$/.test(args[0] as string)
         ? { kind: "forget", id: args[0] as string }
         : { kind: "error", message: "usage: /forget <id> (the 8-character id /memory shows)" };
+    case "/publish":
+      return { kind: "publish", args };
     case "/resume":
       return args[0] === undefined ? { kind: "resume" } : { kind: "resume", id: args[0] };
     case "/compact":
@@ -242,4 +306,73 @@ export function age(then: Date, now: number = Date.now()): string {
   if (s < 3600) return `${Math.floor(s / 60)}m ago`;
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   return `${Math.floor(s / 86400)}d ago`;
+}
+
+const YES = new Set([
+  "y",
+  "yes",
+  "yep",
+  "yeah",
+  "ok",
+  "okay",
+  "sure",
+  "go",
+  "go ahead",
+  "do it",
+  "run",
+  "run it",
+  "start",
+  "start it",
+  "proceed",
+  "continue",
+  "confirm",
+  "approve",
+  "approved",
+  "lgtm",
+]);
+const NO = new Set([
+  "n",
+  "no",
+  "nope",
+  "cancel",
+  "stop",
+  "skip",
+  "don't",
+  "dont",
+  "not now",
+  "decline",
+  "abort",
+]);
+
+/** Words that make a "yes …" line unsure: it asks for something besides the yes. */
+const HEDGE =
+  /\b(but|except|first|before|wait|instead|change|not|don't|dont|no|hold|however|only if)\b|\?/u;
+
+/**
+ * A submitted line as the answer to a pending y/n question (a run proposal, filing a report):
+ * "yes" for a line that is, or starts with, a yes word or phrase (y, yes, "Yes go ahead", "yes,
+ * please", "ok go", "go for it", "yes run it") and adds no condition; "no" for one that is, or
+ * starts with, a no word (n, no, cancel, "no, wait"); undefined when unsure (a question, "yes
+ * but …", anything else): the caller keeps the question open and asks again.
+ */
+export function confirmWord(line: string): "yes" | "no" | undefined {
+  const w = line
+    .trim()
+    .toLowerCase()
+    .replace(/[’]/gu, "'")
+    .replace(/[.!\s]+$/u, "")
+    .replace(/\s+/gu, " ");
+  if (YES.has(w)) return "yes";
+  if (NO.has(w)) return "no";
+  const words = w.split(/[\s,;:.!]+/u).filter((x) => x !== "");
+  // The longest leading phrase of up to three words that is a yes or no word.
+  for (let n = Math.min(3, words.length); n >= 1; n--) {
+    const lead = words.slice(0, n).join(" ");
+    const rest = words.slice(n).join(" ");
+    if (NO.has(lead)) return "no";
+    if (YES.has(lead) || lead === "go for it") {
+      return HEDGE.test(rest) || /\?/u.test(w) ? undefined : "yes";
+    }
+  }
+  return undefined;
 }

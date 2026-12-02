@@ -16,7 +16,29 @@ import { parse } from "smol-toml";
 
 export { defaultWebConfig, type WebConfig } from "@rewire/web";
 
+import { REASONING_LEVELS } from "@rewire/providers";
 import { z } from "zod";
+import { defaultOutputConfig, type OutputConfig } from "./output.js";
+
+/** The smallest and largest `max_tokens` an `[output]` table may set. */
+export const MIN_OUTPUT_MAX_TOKENS = 1024;
+export const MAX_OUTPUT_MAX_TOKENS = 200_000;
+
+const OutputSettingsToml = {
+  max_tokens: z.number().int().min(MIN_OUTPUT_MAX_TOKENS).max(MAX_OUTPUT_MAX_TOKENS).optional(),
+  reasoning: z.enum(REASONING_LEVELS).optional(),
+};
+const OutputToml = z.strictObject({
+  ...Object.fromEntries(
+    ["spec", "test-writer", "implementer", "reviewer", "verifier"].map((r) => [
+      r,
+      z.strictObject(OutputSettingsToml).optional(),
+    ]),
+  ),
+  models: z
+    .record(z.string(), z.strictObject({ ...OutputSettingsToml, thinking: z.boolean().optional() }))
+    .optional(),
+});
 
 export const ROLES = ["spec", "test-writer", "implementer", "reviewer", "verifier"] as const;
 export type Role = (typeof ROLES)[number];
@@ -33,6 +55,8 @@ export type ModelsFile = {
   endpoints?: Record<string, EndpointConfig>;
   /** Web search settings (`[web]`); defaults when the table is absent. */
   web: WebConfig;
+  /** Output caps and reasoning per role and model (`[output]`); empty when the table is absent. */
+  output: OutputConfig;
 };
 
 /**
@@ -114,7 +138,10 @@ export function resolveRouting(
       : "same-family";
   return {
     spec: overrides.spec ?? author,
-    "test-writer": overrides["test-writer"] ?? author,
+    // Tests and code from one model share its blind spots: the test-writer takes the reviewer's
+    // model when that is another family than the implementer's, else the author model.
+    "test-writer":
+      overrides["test-writer"] ?? (modelFamily(reviewer) !== implFam ? reviewer : author),
     implementer,
     reviewer,
     verifier,
@@ -265,6 +292,7 @@ const ModelsToml = z.strictObject({
   endpoints: EndpointsToml.optional(),
   providers: ProvidersToml.optional(),
   web: WebToml.optional(),
+  output: OutputToml.optional(),
   roles: z
     .object(Object.fromEntries(ROLES.map((r) => [r, RefString.optional()])))
     .strict()
@@ -333,6 +361,7 @@ export async function loadModelsFile(path: string): Promise<ModelsFile> {
       overrides,
       compaction: compactionConfig(r.data.compaction, path),
       web: webConfig(r.data.web),
+      output: outputConfig(r.data.output as z.infer<typeof OutputToml> | undefined, path),
     };
     if (r.data.providers !== undefined) out.providers = providerSettings(r.data.providers);
     if (endpoints !== undefined) out.endpoints = endpoints;
@@ -415,6 +444,32 @@ function webConfig(raw: z.infer<typeof WebToml> | undefined): WebConfig {
   if (raw?.search !== undefined) config.search = raw.search;
   if (raw?.searxng_url !== undefined) config.searxngUrl = raw.searxng_url;
   if (raw?.max_results !== undefined) config.maxResults = raw.max_results;
+  return config;
+}
+
+/** `[output]`: per-role settings, and per-model ones keyed by their canonical ref. */
+function outputConfig(raw: z.infer<typeof OutputToml> | undefined, path: string): OutputConfig {
+  const config = defaultOutputConfig();
+  if (raw === undefined) return config;
+  type S = { max_tokens?: number; reasoning?: (typeof REASONING_LEVELS)[number] };
+  const settings = (s: S) => defined({ maxTokens: s.max_tokens, reasoning: s.reasoning });
+  for (const role of ROLES) {
+    const s = (raw as Record<string, S | undefined>)[role];
+    if (s !== undefined) config.roles[role] = settings(s);
+  }
+  for (const [key, s] of Object.entries(raw.models ?? {})) {
+    let ref: ModelRef;
+    try {
+      ref = parseModelRef(key);
+    } catch (e) {
+      throw new RewireError(
+        "models_file_invalid",
+        `invalid models file ${path}: output.models.${JSON.stringify(key)}: ${e instanceof Error ? e.message : String(e)}`,
+        e instanceof RewireError ? e.hint : undefined,
+      );
+    }
+    config.models[show(ref)] = defined({ ...settings(s), thinking: s.thinking });
+  }
   return config;
 }
 

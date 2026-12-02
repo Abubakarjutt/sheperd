@@ -22,7 +22,17 @@ test("routing picks cross-family reviewer when available", () => {
   expect(fam(r.reviewer)).not.toBe(fam(r.implementer));
   expect(r.independence).toBe("cross-family");
   expect(r.spec).toEqual(r.implementer);
-  expect(r["test-writer"]).toEqual(r.implementer);
+  // #7: tests and code come from different families when one is available.
+  expect(r["test-writer"]).toEqual(r.reviewer);
+  expect(fam(r["test-writer"])).not.toBe(fam(r.implementer));
+});
+
+test("test-writer stays on the author model without another family, and an override wins", () => {
+  const one = resolveRouting(refs("anthropic:a", "anthropic:b"));
+  expect(one["test-writer"]).toEqual(one.implementer);
+  const avail = refs("anthropic:a", "openai:b");
+  const o = resolveRouting(avail, { "test-writer": parseModelRef("anthropic:a") });
+  expect(o["test-writer"]).toEqual(parseModelRef("anthropic:a"));
 });
 
 test("three families: verifier differs from implementer and reviewer", () => {
@@ -500,9 +510,11 @@ describe("Gemma and Azure deployments of other vendors are not independent", () 
     const r = resolveRouting(refs("gemini:gemma-3-27b-it", "ollama:gemma3:27b"));
     expect(r.independence).toBe("same-family");
   });
-  test("azure:DeepSeek-R1 and ollama:deepseek-r1 are one family", () => {
-    const r = resolveRouting(refs("azure:DeepSeek-R1", "ollama:deepseek-r1:70b"));
+  test("azure:DeepSeek-R1 and ollama:deepseek-r1:671b are one family; a llama distill is llama", () => {
+    const r = resolveRouting(refs("azure:DeepSeek-R1", "ollama:deepseek-r1:671b"));
     expect(r.independence).toBe("same-family");
+    const d = resolveRouting(refs("ollama:llama3.3:70b", "ollama:deepseek-r1:70b"));
+    expect(d.independence).toBe("same-family");
   });
   test("[providers.azure] family loads, is registered, and a later file without it clears it", async () => {
     const m = await loadModelsFile(

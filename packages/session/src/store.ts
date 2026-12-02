@@ -12,7 +12,7 @@ import {
   unlink,
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { FENCE_ID, newRunId, RewireError, redact } from "@rewire/core";
+import { FENCE_ID, newRunId, RewireError, redact, writeRewireIgnore } from "@rewire/core";
 import type { ChatMessage } from "@rewire/providers";
 import { z } from "zod";
 import { cutMessage, retainable, type Truncation } from "./compactor.js";
@@ -69,7 +69,43 @@ export type AppendMessage = ChatMessage & { isError?: boolean };
  * Lines that are not chat messages: `{type:"compaction",...}` (`appendCompaction`). They are
  * skipped by `load` and never shift message numbering. Any other `type` is corruption.
  */
-const NON_MESSAGE_TYPES = new Set(["compaction", "compaction_failed"]);
+const NON_MESSAGE_TYPES = new Set(["compaction", "compaction_failed", "run_note"]);
+
+/** The fence tag of run notes as the chat model sees them, before the user's own text. */
+export const RUN_NOTE_TAG = "untrusted_run_result";
+
+const LEADING_NOTE = new RegExp(
+  `^<${RUN_NOTE_TAG} id="([0-9a-f-]{36})">\\n[\\s\\S]*?\\n</${RUN_NOTE_TAG} id="\\1">\\n\\n`,
+);
+const ANY_FENCE = /<(untrusted_[a-z_]+) id="([0-9a-f-]{36})">[\s\S]*?<\/\1 id="\2">/g;
+
+/**
+ * What the user typed in a stored user message: without the leading run-note block that rewire
+ * put before it (a turn that carried run notes). For display and titles.
+ */
+export const userWords = (content: string): string => content.replace(LEADING_NOTE, "");
+
+/**
+ * A user message without any fenced untrusted span (run notes, pasted fences): what may carry
+ * the user's authority. A fenced span is rewire's or a model's text, never the user's words.
+ */
+export const withoutFences = (content: string): string => content.replace(ANY_FENCE, " ");
+
+/** Characters of one stored run note. */
+export const RUN_NOTE_MAX = 4000;
+
+/**
+ * A note for the chat model about runs and proposals (how a run ended, a proposal the user
+ * declined), written when it happens. It is pending until a user message is stored after it:
+ * the next turn that succeeds carries it to the model, fenced as data. Never the user's words.
+ */
+const RunNoteLine = z
+  .object({
+    type: z.literal("run_note"),
+    at: z.string().min(1).max(64),
+    text: z.string().max(RUN_NOTE_MAX),
+  })
+  .strict();
 
 /** Characters of a stored failure reason. */
 export const FAILURE_REASON_MAX = 300;
@@ -244,6 +280,8 @@ export type LoadedSession = {
   messages: StoredMessage[];
   compactions: CompactionEntry[];
   lastFailure?: CompactionFailure;
+  /** Run notes stored after the last user message: not yet delivered to the model. */
+  pendingNotes?: string[];
 };
 
 /**
@@ -254,6 +292,7 @@ export type LoadedSession = {
 function parseSession(id: string, raw: string): LoadedSession {
   const compactions: CompactionEntry[] = [];
   let lastFailure: CompactionFailure | undefined;
+  let notes: string[] = [];
   if (raw === "") return { messages: [], compactions };
   if (!raw.endsWith("\n")) throw corrupt(id, "the last line is truncated");
   const out: StoredMessage[] = [];
@@ -274,6 +313,11 @@ function parseSession(id: string, raw: string): LoadedSession {
           }
           return;
         }
+        if (parsed.json.type === "run_note") {
+          const n = RunNoteLine.safeParse(parsed.json);
+          if (n.success) notes.push(n.data.text);
+          return;
+        }
         const c = checkCompaction(parsed.json, out);
         if ("why" in c) throw corrupt(id, `line ${i + 1} ${c.why}`);
         compactions.push(c.entry);
@@ -288,11 +332,14 @@ function parseSession(id: string, raw: string): LoadedSession {
         );
       }
       out.push({ id: expected, ...message });
+      // A user message stored after a note carried it to the model.
+      if (message.role === "user") notes = [];
     });
   return {
     messages: out,
     compactions: compactions.map((c) => atTurnBoundary(c, out)),
     ...(lastFailure !== undefined ? { lastFailure } : {}),
+    ...(notes.length > 0 ? { pendingNotes: notes } : {}),
   };
 }
 
@@ -480,6 +527,7 @@ export class SessionStore {
     const rewire = join(root, ".rewire");
     const sessions = join(rewire, "sessions");
     if (!(await realDir(rewire, create))) return undefined;
+    await writeRewireIgnore(rewire);
     if (!(await realDir(sessions, create, 0o700))) return undefined;
     if ((await realpath(sessions)) !== sessions) {
       throw unsafe(`${sessions} resolves outside the repo`);
@@ -676,6 +724,39 @@ export class SessionStore {
   }
 
   /**
+   * Append one `run_note` line (redacted, capped at RUN_NOTE_MAX) under the same lock as
+   * `append`. Message numbering is unchanged. It stays pending until the next user message.
+   */
+  async appendNote(id: string, text: string): Promise<void> {
+    const path = await this.path(id);
+    const lock = `${path}.lock`;
+    const token = await acquireLock(lock);
+    try {
+      const fh = await openFile(path, O_RDWR | O_APPEND | O_NOFOLLOW | O_NONBLOCK);
+      try {
+        const st = await fh.stat();
+        if (!st.isFile()) throw unsafe(`${path} is not a regular file`);
+        const note = Array.from(redact(text)).slice(0, RUN_NOTE_MAX).join("");
+        const json = { type: "run_note", at: new Date().toISOString(), text: note };
+        const line = `${JSON.stringify(RunNoteLine.parse(json))}\n`;
+        await fh.appendFile(line, "utf8");
+        const prev = this.counts.get(id);
+        // The cached count is still right only if it described the file before this line.
+        if (prev !== undefined && prev.size === st.size) {
+          this.counts.set(id, {
+            size: st.size + Buffer.byteLength(line, "utf8"),
+            count: prev.count,
+          });
+        } else this.counts.delete(id);
+      } finally {
+        await fh.close();
+      }
+    } finally {
+      await releaseLock(lock, token);
+    }
+  }
+
+  /**
    * The repo's sessions, newest (last written) first. Entries that are not regular files
    * (symlinks, directories, FIFOs) or not named `<id>.jsonl` are skipped by design: they are
    * never sessions this store wrote, and following them could read outside the repo.
@@ -776,7 +857,7 @@ async function titleOf(path: string): Promise<string> {
     const parsed = parseLine(line);
     if (parsed === undefined || typeof parsed === "string") return "(unreadable)";
     if (parsed.kind !== "message" || parsed.message.role !== "user") continue;
-    const first = parsed.message.content.split("\n")[0]?.trim() ?? "";
+    const first = userWords(parsed.message.content).split("\n")[0]?.trim() ?? "";
     return first.length > TITLE_MAX ? `${first.slice(0, TITLE_MAX - 3)}...` : first || "(empty)";
   }
   return "(empty)";

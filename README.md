@@ -144,9 +144,9 @@ A sample session (colours left out):
   (Enter; the agent proposes the task)
 ╭──────────────────────────────────────────╮
 │ add a --json flag to the export command  │
-│ Run this as a gated task? [y/n]          │
+│ Run this as a gated task? Type y + Enter │
 ╰──────────────────────────────────────────╯
-  (press y)
+  (type y, yes or go ahead, then Enter)
 ╭──────────────────────────────────────────────────────────────╮
 │ ✓ Spec       contract ready                                  │
 │ ○ Tests                                                      │
@@ -190,14 +190,14 @@ recorded in `events.jsonl` and `report.md`. `rewire run` and `--headless` never 
 | Shift+Enter or `\` + Enter | Insert a newline.                                                        |
 | ↑/↓                        | Walk the input history.                                                  |
 | Esc                        | Interrupt the chat reply in flight, or close the `/` menu or `@` picker. |
-| Ctrl-C                     | Abort a run or a chat turn, or quit (see "Ctrl-C" below).                |
+| Ctrl-C                     | Stop a chat turn; pressed twice, stop a run or quit (see "Ctrl-C").      |
 | `?` (on an empty input)    | Show or hide the shortcuts panel; any other key closes it.               |
 | `/`                        | Open the command menu.                                                   |
 | `@`                        | Open the file picker.                                                    |
 
 **Esc** stops the chat reply that is streaming. What already streamed stays on screen, followed
 by `⎿ Interrupted by user`, and you can send again at once. The interrupted turn is not stored
-in the session. Esc does not abort a gated run; Ctrl-C does that.
+in the session. Esc never stops a gated run; Ctrl-C pressed twice does.
 
 **The `/` menu** opens when the input starts with `/` (until the first space; `//` never
 opens it). It lists the commands that match what
@@ -215,42 +215,48 @@ works).
 
 ### Slash commands
 
-| Command                                    | What it does                                                                  | During a run |
-| ------------------------------------------ | ----------------------------------------------------------------------------- | ------------ |
-| `/run <task>`                              | Start a gated run directly, without proposing first.                          | no           |
-| `/continue <answer>`                       | Resume the last escalated run with your answer (see "Resuming a run").        | no           |
-| `/report`                                  | Show the last failed run's report; file it as a GitHub issue if you answer y. | no           |
-| `/skills`                                  | Browse skills and their files; review pending repo skills.                    | browse only  |
-| `/memory [trust]`                          | Show the AGENTS.md notes; `trust` approves this repo's file (see "Memory").   | yes          |
-| `/remember [--global] <note>`              | Add a note to this repo's AGENTS.md (`--global`: to every project's).         | no           |
-| `/forget <id>`                             | Remove a learned note by the id `/memory` shows.                              | no           |
-| `/checkpoints [contract] [tests] [commit]` | Show or set where runs pause. `/checkpoints off` pauses nowhere.              | show only    |
-| `/model` (or `/models`)                    | Choose the model for each role (see "Choosing models").                       | show only    |
-| `/resume [id]`                             | List stored sessions, or resume one.                                          | no           |
-| `/compact [focus]`                         | Compact the chat context now (see "Context and compaction").                  | no           |
-| `/context`                                 | Show the compaction limit, window and session record.                         | yes          |
-| `/clear`                                   | Start a fresh session. The old one stays resumable.                           | no           |
-| `/doctor`                                  | Check prerequisites.                                                          | no           |
-| `/skip`                                    | Decline a run's clarification questions.                                      | yes          |
-| `/help`                                    | List the commands.                                                            | yes          |
-| `/exit`                                    | Quit.                                                                         | no           |
-| `//text`                                   | Send `/text` as chat text (a literal leading slash).                          | -            |
+| Command                                    | What it does                                                                   | During a run |
+| ------------------------------------------ | ------------------------------------------------------------------------------ | ------------ |
+| `/run <task>`                              | Start a gated run directly, without proposing first.                           | no           |
+| `/plan <file>`                             | Run a Markdown plan: one gated run per task, approved once (see "Plans").      | no           |
+| `/continue [run-id] <answer>`              | Resume the last (or the named) escalated run or stopped plan with your answer. | no           |
+| `/runs`                                    | List recent runs: status, stage, reason and question.                          | yes          |
+| `/diff [run-id]`                           | Show a verified run's changes against your branch (last verified by default).  | yes          |
+| `/merge [run-id]`                          | Merge a verified run's branch into yours, after a y; clean tree only.          | no           |
+| `/report`                                  | Show the last failed run's report; file it as a GitHub issue if you answer y.  | no           |
+| `/skills`                                  | Browse skills and their files; review pending repo skills.                     | browse only  |
+| `/memory [trust]`                          | Show the AGENTS.md notes; `trust` approves this repo's file (see "Memory").    | yes          |
+| `/remember [--global] <note>`              | Add a note to this repo's AGENTS.md (`--global`: to every project's).          | no           |
+| `/forget <id>`                             | Remove a learned note by the id `/memory` shows.                               | no           |
+| `/checkpoints [contract] [tests] [commit]` | Show or set where runs pause. `/checkpoints off` pauses nowhere.               | show only    |
+| `/model` (or `/models`)                    | Choose the model for each role (see "Choosing models").                        | show only    |
+| `/resume [id]`                             | List stored sessions, or resume one.                                           | no           |
+| `/compact [focus]`                         | Compact the chat context now (see "Context and compaction").                   | no           |
+| `/context`                                 | Show the compaction limit, window and session record.                          | yes          |
+| `/clear`                                   | Start a fresh session. The old one stays resumable.                            | no           |
+| `/doctor`                                  | Check prerequisites.                                                           | no           |
+| `/skip`                                    | Decline a run's clarification questions.                                       | yes          |
+| `/help`                                    | List the commands.                                                             | yes          |
+| `/exit`                                    | Quit.                                                                          | no           |
+| `//text`                                   | Send `/text` as chat text (a literal leading slash).                           | -            |
 
 While a run is active, the input box answers clarifications (one answer per line, `/skip` to
-decline); checkpoints and proposals take single keys.
+decline); otherwise you can keep chatting (read-only; on a local model the chat and the run share
+it). A proposal is answered by a line: `y`, `yes go ahead`, `run it`… or `n`, `no`, `cancel`; a
+line that is neither keeps the proposal and asks again. A checkpoint takes single keys, ignored for
+the first 600 ms after it appears; stop needs `s` twice. A line under the run board shows the
+stage, how long it has run, "no activity for N s" and what it is waiting on.
 
 ### Ctrl-C
 
-| When                                   | What happens                                                   |
-| -------------------------------------- | -------------------------------------------------------------- |
-| during a run                           | aborts the run (an interrupted report); the session stays open |
-| during a chat turn                     | stops the turn, like Esc                                       |
-| idle at the prompt                     | exits 0                                                        |
-| a second press within 1 second         | exits 130                                                      |
-| at a proposal card or the trust prompt | exits 0 (the chat is saved and can be resumed)                 |
+| When                | What happens                                                                 |
+| ------------------- | ---------------------------------------------------------------------------- |
+| during a chat turn  | stops the turn at once, like Esc                                             |
+| during a run        | the first press warns; a second within 3 s aborts the run; a third exits 130 |
+| idle at the prompt  | the first press warns; a second within 3 s exits 0 (the chat is saved)       |
+| at the trust prompt | exits 0 at once                                                              |
 
-A chat `bash` command ignores the abort and runs to its own timeout (up to 600 seconds). It
-cannot write to the repo.
+A run's `bash` command stops when the run is aborted (the sandbox kills it and its children).
 
 ## Context and compaction
 
@@ -912,7 +918,11 @@ A run proposed in the chat (`propose_run`) goes through the run's own preflight 
 asked: no uncommitted changes, the sandbox binary, every role's model, a TypeScript project. A run
 that could not start is not proposed; the chat tells you why instead, naming the files that block
 it (a run starts from your last commit, so it would not see uncommitted ones). The task is printed
-once above a one-line `Run the task above as a gated task? [y/n]`.
+once above a one-line `Run the task above as a gated task?`. You answer by typing a line and
+pressing Enter: `y`, `yes`, `go ahead`, `run it`, `continue` and the like run it; `n`, `no`,
+`cancel`, `skip` decline it; anything else sets the proposal aside (said so) and goes to the chat
+as a message. A single keypress never answers, so a word you type cannot decline the run by
+containing an "n" (it once did). Filing a failure report (`/report`) is answered the same way.
 
 ### Staying on its feet
 
@@ -939,19 +949,81 @@ on a new branch that starts at the old run's frozen-tests commit. It re-checks e
 against the old manifest, skips the spec, the test writer and both approvals (you already gave
 them for this contract and these tests), and gives the implementer your answer in every round.
 The gates, the review, a fresh fix-round budget and every check before the commit are those of
-any run. A run that escalated before its tests were frozen, or that was verified, cannot be
-resumed (`run_not_resumable`).
+any run. A run that escalated before its tests were frozen (the spec stage asked a question) has
+nothing to resume: `/continue` (or `--resume`) runs its task again with the question and your
+answer added as a requirement, so the new spec stage has what the old one lacked. A verified run
+cannot be resumed (`run_not_resumable`).
+
+### Plans: many runs, approved once
+
+For a change too large for one run, rewire runs a **plan**: an ordered list of tasks, each one a
+full gated run, in the style of Superpowers' subagent-driven development. Every task gets fresh
+agents (spec, test writer, implementer, reviewers) that see only that task, and none inherits the
+chat's history.
+
+```sh
+rewire plan docs/plan.md [--repo <path>] [--models <file>] [--headless]
+rewire plan --resume <plan-id> --answer "<your answer>"
+```
+
+In the TUI, `/plan <file>` reads a plan file, or the chat proposes one (`propose_plan`) after
+you talk it through. Either way you see the whole plan and **approve it once**. A plan is
+Markdown: an optional `# Title`, the context every task shares, then one `## Task N: <title>`
+section per task (Superpowers' plan files work as they are):
+
+```md
+# Invoices export
+
+The API is in src/api; keep the existing auth middleware.
+
+## Task 1: CSV writer
+
+Add src/export/csv.ts with writeCsv(rows) ...
+
+## Task 2: Export endpoint
+
+Add GET /invoices/export using writeCsv ...
+```
+
+What happens after you approve:
+
+- **One branch.** The plan works on `rewire/plan-<id>`. Each task starts from the previous task's
+  verified commit, and the tests gate runs the whole suite, so every later task re-runs every
+  earlier task's frozen tests. Your checkout is never touched.
+- **No pauses.** Tasks run without checkpoints. When a task's spec stage has open questions, the
+  author model decides each one and records a **ruling** (what, why, and what it costs if wrong)
+  in the plan report. The task's frozen tests pin what it chose, so you can see and undo it. A
+  question it cannot decide stops the plan.
+- **A failure stops the chain.** A task that escalates stops the plan there; the verified tasks
+  stay on the plan branch, and nothing runs past the failure. `/continue <answer>` (or
+  `rewire plan --resume`) resumes that task, from its frozen tests when it had them, then runs
+  the rest.
+- **A whole-branch review.** After the last task, the review panel and the verifier review the
+  whole branch against every task's criteria together (problems between tasks: duplication,
+  inconsistent interfaces, a later task undoing an earlier one). Upheld findings become a gated
+  fix run on the plan branch, at most two. The plan is `verified` only when that review is clean.
+
+Each task keeps its own run directory and report under `.rewire/runs/`; the plan's state,
+report and rulings are in `.rewire/plans/<plan-id>/`. Merge `rewire/plan-<id>` when you have
+read the plan report.
 
 ## Usage
 
 ```sh
 rewire                                     # interactive session (on a TTY)
+rewire --version                           # the installed version (also the first line of rewire doctor)
 rewire chat [--repo <path>] [--models <file>]
-rewire run "add a --json flag to the export command" [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
+rewire run "add a --json flag to the export command" [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory] [--no-publish]
 rewire run --task-file task.md [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
 rewire run --resume <run-id> --answer <text> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]
+rewire plan <file> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]   # see "Plans"
+rewire plan --resume <plan-id> --answer <text> [--repo <path>] [--models <file>] [--headless]
 rewire index [--repo <path>] [--rebuild]   # build or refresh the code index (see "Code navigation")
 rewire report <run-id> [--repo <path>]     # show a failed run's report; file it as an issue on your yes
+rewire runs [--repo <path>]                # recent runs: status, stage, reason, question
+rewire diff <run-id> | rewire merge <run-id>   # a verified run's changes; merge it after a y
+rewire logs [--days n] [--path]            # summarise the diagnostics log (see "Diagnostics log")
+rewire publish [status|push|pr|off|<id>]   # push verified runs, open and auto-merge PRs (see "Publishing verified runs")
 rewire skills [list|search|on|off|install] # find, install and turn on skills per project (see "Skills")
 rewire memory [show|trust|remember|forget] # the AGENTS.md notes (see "Memory: AGENTS.md")
 ```
@@ -961,7 +1033,53 @@ rewire memory [show|trust|remember|forget] # the AGENTS.md notes (see "Memory: A
 `--headless` never asks questions (an ambiguous task escalates with reason
 `clarification_required`) and writes machine-readable events to stdout and the human summary to
 stderr. `--no-web` turns web access off for the run (see "Web access"). `--no-memory` leaves the
-AGENTS.md notes out of the run (see "Memory: AGENTS.md").
+AGENTS.md notes out of the run (see "Memory: AGENTS.md"). `--no-publish` does not push this run
+even when publishing is on (see "Publishing verified runs").
+
+### Publishing verified runs
+
+A verified run or plan is committed to its local `rewire/<id>` branch and nothing more, unless you
+turn on publishing for the project. Then each verified branch is pushed, and optionally gets a pull
+request that merges itself once CI passes, as soon as the run ends, with no prompt:
+
+```sh
+rewire publish push                       # push each verified rewire/<id> branch to origin
+rewire publish pr [--draft]               # push it and open a pull request (gh), the run's report as body
+rewire publish pr --auto-merge [--merge-method squash|merge|rebase]
+                                          # ...and merge it once the base branch's required checks pass
+rewire publish <run-id|plan-id>           # publish one verified run or plan now
+rewire publish                            # show the setting for this repo
+rewire publish off
+```
+
+In the TUI, `/publish` takes the same words. `--remote <name>` picks another remote; `--base
+<branch>` sets the pull request's base (by default the branch your checkout is on, when the remote
+has it, else the repository's default). The pull request is opened on the GitHub repository the
+branch was pushed to (from the remote's URL). The setting is yours, in
+`$XDG_CONFIG_HOME/rewire/publish.json` keyed by the repo's real path, so nothing inside a repo can
+turn it on. It applies to `rewire run`, `rewire plan` and the TUI; `--no-publish` skips it for one
+run. `rewire doctor` shows it and whether the remote and `gh` are ready.
+
+**Auto-merge** uses GitHub's own auto-merge, so the merge waits for the base branch's required
+status checks. rewire turns it on only when the base branch actually requires checks (a ruleset or
+classic branch protection); on a base that requires none, GitHub would merge at once with nothing
+between the model's code and the branch, so the pull request stays open and the summary says why.
+Your CI is then the last gate: make the checks you rely on required. Draft pull requests are never
+auto-merged.
+
+**Plans** push their branch after every verified task and review fix, so the remote follows the
+plan and a stopped machine loses nothing verified; the pull request is opened when the whole plan,
+whole-branch review included, is verified.
+
+What is pushed is narrow: only a verified run's `rewire/<id>` branch, to the branch of the same
+name, never forced (if the remote's branch has other commits, the push fails and says so), never
+your checked-out branch, and never an escalated or interrupted run, or a faux self-test. Git hooks
+are off for the push (`core.hooksPath=/dev/null`, `--no-verify`), so a hook file the run's own
+code wrote (a `.husky/pre-push`, say) never runs outside the sandbox. The push and `gh` run in the
+rewire process with your own credentials; no model gets network access or those credentials. Each
+publish is recorded in the run's (or plan's) `publish.jsonl`. A failed push or pull request never
+changes the run's result: the run stays verified, and the summary says what failed and the
+`git push` to run by hand (or `rewire publish <run-id>` to try again).
 
 ### Failure reports
 
@@ -978,6 +1096,46 @@ rewire report <run-id>   # prints the exact issue; files it with your gh login a
 
 In the TUI, `/report` does the same for the last failed run. Filing needs the GitHub CLI (`gh`)
 logged in; without a terminal, `rewire report` only prints.
+
+### Diagnostics log
+
+rewire logs what it does, so its behaviour can be studied and improved: one JSON line per event in
+`$XDG_STATE_HOME/rewire/logs/<YYYY-MM-DD>.jsonl` (default `~/.local/state`, UTC dates), outside
+every repository, kept 30 days, at most 200 MB a day. `rewire logs [--days n]` summarises it;
+`rewire logs --path` prints where it is; `REWIRE_LOG=off` turns it off.
+
+It records:
+
+- **Every process:** its command, flags (names only), version and platform; how it ended (exit
+  code, a signal such as a closed terminal, or a crash with its stack).
+- **Every model call:** provider and model, time, time to first output (the prompt-reading time),
+  input and output tokens, stop reason, error code; tagged with the run, stage, plan or chat session
+  it belongs to.
+- **Runs and plans:** every run event, each run's duration and outcome, and runs whose process
+  ended without ending them.
+- **Tools and the sandbox:** each tool call's time and result size, each sandboxed command's time
+  and exit code.
+- **The chat and the TUI:** each turn's time and how it ended, compactions, web requests, which
+  slash commands are used, how proposals and checkpoints are answered.
+- **Ollama keep-alive** requests and **publishing**.
+
+It never records prompts, replies, file contents or tool output; the few short texts it keeps (an
+error message, a tool's one-line summary) are capped and pass through the same secret redaction as
+everything else.
+
+### Your data stays out of git
+
+`.rewire/` holds chat transcripts, run logs and worktrees. The first time rewire uses a repository
+it writes `.rewire/.gitignore` (`*`), so `git add -A` can never commit them; an existing file is
+left alone. If files under `.rewire/` were committed before (one user's transcripts reached a public
+repository that way), rewire warns at start: untrack them with `git rm -r --cached .rewire`.
+
+### Runs that stopped without finishing
+
+A run records its process when it starts. When rewire next starts in the repository it finds runs
+whose process ended without ending them (a forced quit, a closed terminal, a crash), marks each
+with a `run_abandoned` event, and says so once, with the commands that remove the worktree and
+branch left behind.
 
 ### Exit codes
 
@@ -1017,6 +1175,19 @@ Errors carry a stable code. The ones added with interactive mode and skills:
 | `context_window_unknown`          | The model ref has no known provider, so no context window can be found.                                     |
 | `context_overflow`                | A chat or agent-stage request would not fit the model's window even with old tool output cleared; not sent. |
 | `run_not_resumable`               | `--resume` named a run that cannot continue (verified, or escalated before its tests were frozen).          |
+| `plan_invalid`                    | A plan has no `## Task N: <title>` sections, an empty task, or more than 30 tasks.                          |
+| `install_changed`                 | rewire was upgraded, renamed or removed while a session was open: quit, start `rewire` again, `/resume`.    |
+| `publish_store_unreadable`        | `publish.json` is unreadable: the verified run is not published, and the summary says so.                   |
+| `not_verified`                    | `rewire publish <id>` named a run or plan that did not end verified; only verified work is published.       |
+| `criterion_untestable`            | A `test` criterion the spec could only word as untestable ("verified via tsc", "by design").                |
+| `task_items_uncovered`            | A numbered or bulleted item of your task maps to no criterion, assumption or non-goal.                      |
+| `plan_contract_unreadable`        | A plan task's contract.json cannot be read, so the whole-branch review would skip it.                       |
+| `run_not_found`                   | `/continue`, `/diff` or `/merge` named a run this repository does not have.                                 |
+| `run_not_verified`                | `/diff` or `/merge` named a run that did not end verified.                                                  |
+| `merge_refused`                   | `/merge` refused: uncommitted changes, or you answered no.                                                  |
+| `merge_conflict`                  | `/merge` hit a conflict; the merge was aborted and your branch is unchanged.                                |
+| `exec_aborted`                    | A sandboxed command was stopped because its run was aborted.                                                |
+| `plan_not_resumable`              | `--resume` named a plan that is not stopped at a question (verified, running, or unknown).                  |
 | `report_not_found`                | `rewire report` named a run with no failure report.                                                         |
 | `report_not_filed`                | `gh issue create` failed or `gh` is not installed; nothing was filed.                                       |
 | `dirty_tree`                      | The repo has uncommitted or untracked changes; the message names them. A run starts from your last commit.  |
@@ -1129,6 +1300,13 @@ With one model family, the reviewers and the implementer share training blind sp
 review is weaker than a cross-family one. Rewire still runs, and marks the evidence report
 `independence: same-family` so you can discount it. Ollama models must support tool calling;
 rewire checks this.
+
+rewire keeps the model loaded between its calls. Ollama unloads a model after 5 idle minutes, and
+its OpenAI-compatible endpoint cannot ask for longer, so after each reply rewire sends an empty
+native request that only sets how long the model stays loaded (`REWIRE_OLLAMA_KEEP_ALIVE`, default
+`20m`; `off` leaves Ollama's default). Without it, a pause inside a run (a slow tool, a gate, you
+reading a checkpoint) unloaded the model, and the next call re-read the whole prompt from scratch:
+seen live, six minutes for a 37k-token prompt on a 27B local model.
 
 Each Ollama reply may take up to 900 seconds, the reply timeout. A larger local model on modest
 hardware can need more. Set it in either of two places (whole seconds, 1 to 86400):
@@ -1353,6 +1531,9 @@ as independent; set `family` when you know it does.
 | `OLLAMA_API_KEY`, `TAVILY_API_KEY`, `BRAVE_API_KEY`                    | Web search backends, first set wins in this order (see "Web access"). `web_fetch` needs no key.                    |
 | `OLLAMA_HOST`                                                          | Where Ollama is found (default `http://127.0.0.1:11434`).                                                          |
 | `REWIRE_OLLAMA_TIMEOUT_S`                                              | Ollama reply timeout, whole seconds 1 to 86400 (default 900). Wins over `[providers.ollama] timeout_s`.            |
+| `REWIRE_OLLAMA_KEEP_ALIVE`                                             | How long Ollama keeps a model loaded after each reply (default `20m`; `off` leaves Ollama's 5 minutes).            |
+| `REWIRE_LOG`                                                           | `off` turns the diagnostics log off (see "Diagnostics log").                                                       |
+| `XDG_STATE_HOME`                                                       | Where the diagnostics log lives: `rewire/logs/` under it (default `~/.local/state`).                               |
 | `REWIRE_SANDBOX_BIN`                                                   | Use this sandbox binary (a missing file is an error, never a fall-through).                                        |
 | `XDG_CONFIG_HOME`                                                      | Where the default `rewire/models.toml` is looked up (default `~/.config`).                                         |
 
@@ -1448,6 +1629,30 @@ See [`bench/README.md`](bench/README.md). **No live run has been made yet**; the
 defines what a first run must show.
 
 ## Behaviour changes in this release
+
+- **Real projects (design decisions #56–#61).** The test gate uses your project's own vitest or
+  jest config (aliases, tsconfig `paths`, setup files, environment) when it is unchanged since the
+  base commit, runs only the existing tests your config selects (plus `testGateExclude` in
+  `.rewire/policy.toml`), and only failures that are new compared with the base commit block a run
+  (pre-existing ones are listed). The same baseline applies to tsc, lint, semgrep and the audit.
+  `tsc` works with `incremental` and solution-style configs. The repo policy may raise
+  `gateTimeoutMs` up to 30 minutes. A new `suppressions` gate rejects added `@ts-ignore`,
+  `@ts-nocheck`, `eslint-disable`, `biome-ignore`, `as any` and `as unknown as`.
+- **Contracts.** Each criterion says how it is verified (`test`, `typecheck` or `review`); every
+  deviation from your task is recorded as an assumption, shown at the contract checkpoint and in
+  the report; numbered or bulleted task items must each map to a criterion. The test writer and
+  implementer see your task, not only the contract.
+- **Review.** Reviewers also read the frozen tests; a test that proves nothing stops the run with
+  a question. New correctness and (advisory) quality reviewers. The verifier sees whole files.
+- **Speed.** The contract is compiled in the exploration's own conversation, retries continue
+  their conversation, Ollama calls stream internally, Anthropic prompts are cached, and
+  `[output.<role>]` in models.toml sets `max_tokens` and `reasoning` per role.
+- **Security.** The implementer cannot write `.husky/`, lefthook, pre-commit, `.vscode/` or
+  `.devcontainer/` files, and the agent stages cannot read the repo's `.git/config`, rewire's own
+  transcripts or `~/.yarnrc*`. The model's own `git` commands therefore fail in the spec,
+  test-writer and implementer stages.
+- **Resume.** `/continue` works after an approved contract, on a resumed run, and on a run whose
+  process died; plans whose process died are marked stopped.
 
 - The chat agent, the spec stage and the implementer can use the internet through `web_search`
   and `web_fetch` (see "Web access"). It is on by default; `web_fetch` works without a key.

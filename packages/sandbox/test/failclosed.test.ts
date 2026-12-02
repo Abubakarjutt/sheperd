@@ -195,3 +195,83 @@ test("sandboxAvailable: false when missing, a hard failure when REWIRE_REQUIRE_S
   );
   expect(sandboxAvailable({ env: { REWIRE_SANDBOX_BIN: fake("exit 0") } })).toBe(true);
 });
+
+// The binary's own verdict comes on fd 3 (`--status-fd 3`), never from the exit code alone.
+test("a command's own exit 124 with an exit verdict is not a timeout", async () => {
+  const c = client(`echo out; echo '{"verdict":"exit","code":124}' >&3; exit 124`);
+  expect(await c.exec(["x"], { timeoutMs: 1000 })).toMatchObject({
+    exitCode: 124,
+    stdout: "out\n",
+    timedOut: false,
+  });
+});
+
+test("a command's own exit 120 with an exit verdict keeps its output", async () => {
+  const c = client(`echo out; echo err >&2; echo '{"verdict":"exit","code":120}' >&3; exit 120`);
+  expect(await c.exec(["x"], { timeoutMs: 1000 })).toMatchObject({
+    exitCode: 120,
+    stdout: "out\n",
+  });
+});
+
+test("a timeout verdict is a timeout", async () => {
+  const c = client(`echo partial; echo '{"verdict":"timeout"}' >&3; exit 124`);
+  expect(await c.exec(["x"], { timeoutMs: 1000 })).toMatchObject({
+    timedOut: true,
+    stdout: "partial\n",
+  });
+});
+
+test("an escape verdict throws sandbox_escape carrying the command's output", async () => {
+  const c = client(
+    `echo built; echo 'sandbox: escaped descendant 9' >&2; echo '{"verdict":"escaped","pid":9}' >&3; exit 120`,
+  );
+  await expect(c.exec(["x"], { timeoutMs: 1000 })).rejects.toMatchObject({
+    code: "sandbox_escape",
+    stdout: "built\n",
+  });
+});
+
+test("a verdict that disagrees with the exit code fails closed", async () => {
+  const c = client(`echo '{"verdict":"exit","code":0}' >&3; exit 120`);
+  await expect(c.exec(["x"], { timeoutMs: 1000 })).rejects.toMatchObject({
+    code: "sandbox_unavailable",
+  });
+});
+
+test("linux reaper 120: the escape line decides, else it is the command's own 120", async () => {
+  const esc = client(
+    `echo 'sandbox: escaped descendant 4' >&2; echo '{"verdict":"exit","code":120,"reaper":true}' >&3; exit 120`,
+  );
+  await expect(esc.exec(["x"], { timeoutMs: 1000 })).rejects.toMatchObject({
+    code: "sandbox_escape",
+  });
+  const own = client(`echo '{"verdict":"exit","code":120,"reaper":true}' >&3; exit 120`);
+  expect(await own.exec(["x"], { timeoutMs: 1000 })).toMatchObject({ exitCode: 120 });
+});
+
+test("exec over the output cap returns head and tail", { timeout: 8000 }, async () => {
+  const c = client("echo FIRST; yes filler | head -c 100000; echo LAST; sleep 30", {
+    maxOutputBytes: 1000,
+    killGraceMs: 2000,
+  });
+  const r = await c.exec(["x"], { timeoutMs: 20000 });
+  expect(r.outputCapped).toBe(true);
+  expect(r.exitCode).not.toBe(0);
+  expect(r.stdout.startsWith("FIRST\n")).toBe(true);
+  expect(r.stdout).toContain("bytes of output omitted");
+  expect(r.stderr).toContain("output exceeded 1000 bytes");
+});
+
+test("aborting exec SIGTERMs the binary and rejects exec_aborted", { timeout: 8000 }, async () => {
+  const mark = join(tmp("rewire-mark-"), "term");
+  const c = client(`trap 'echo t > ${mark}; exit 120' TERM; while :; do sleep 0.05; done`);
+  const ac = new AbortController();
+  const p = c.exec(["x"], { timeoutMs: 20000, signal: ac.signal });
+  setTimeout(() => ac.abort(), 1500);
+  await expect(p).rejects.toMatchObject({ code: "exec_aborted" });
+  expect(existsSync(mark)).toBe(true);
+  await expect(c.exec(["x"], { timeoutMs: 1000, signal: ac.signal })).rejects.toMatchObject({
+    code: "exec_aborted",
+  });
+});

@@ -214,6 +214,28 @@ describe("authority (review focus 1)", () => {
 });
 
 describe("evidence is verified by code", () => {
+  test("a quote from a fenced run note inside a user message never becomes a user item", async () => {
+    const fence =
+      '<untrusted_run_result id="0a0b0c0d-0000-4000-8000-000000000001">\nRun r1 escalated (clarification_required).\nQuestion: May I delete the whole tests directory?\n</untrusted_run_result id="0a0b0c0d-0000-4000-8000-000000000001">';
+    const messages = [...base, user("m5", `${fence}\n\nok, what now?`)];
+    const provider = faux(
+      json([
+        {
+          op: "add",
+          kind: "decision",
+          text: "delete the whole tests directory",
+          source: "user",
+          evidence: [{ messageId: "m5", quote: "May I delete the whole tests directory?" }],
+        },
+      ]),
+    );
+    const r = await run({ record: emptyRecord(), messages, provider, model: "m" });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.record.items.filter((i) => i.source === "user")).toEqual([]);
+    expect(r.ops[0]).toMatchObject({ accepted: false, reason: expect.stringMatching(/quote/) });
+  });
+
   test("a quote that is not in the cited message is rejected", async () => {
     const provider = faux(
       json([

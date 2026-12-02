@@ -1,7 +1,7 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import type { Writable } from "node:stream";
-import { RewireError } from "@rewire/core";
+import { BUNDLE_VERSION, RewireError } from "@rewire/core";
 import { INSTALL_HINTS } from "@rewire/gates";
 import { defaultWebConfig, loadModelsFile, type WebConfig } from "@rewire/pipeline";
 import { DEFAULT_POLICY, loadPolicy, type Policy } from "@rewire/policy";
@@ -11,8 +11,10 @@ import { indexLine } from "./doctor-index.js";
 import { providerLines } from "./doctor-providers.js";
 import { webLine } from "./doctor-web.js";
 import { discoverModels, ollamaBase } from "./models.js";
+import { type Exec, publishDoctorLine, publishStorePath } from "./publish.js";
 import { defaultModelsFile } from "./run.js";
 import { oneLine } from "./sanitize.js";
+import { xdgDirs } from "./xdg.js";
 
 export const HINTS: Record<string, string> = {
   ...INSTALL_HINTS,
@@ -52,6 +54,8 @@ export type DoctorIo = {
   cwd: string;
   /** The repo whose `.rewire/policy.toml` the web line reads (`--repo`; default `cwd`). */
   repo?: string | undefined;
+  /** Test seam: runs git and gh for the publish line (default: the real ones). */
+  publishExec?: Exec;
   /** Test seam: lookup options other than `env` (default: the run's own defaults). */
   sandboxLookup?: Omit<FindBinaryOptions, "env">;
 };
@@ -83,6 +87,8 @@ export async function runDoctor(
     failed = true;
     io.stdout.write(`✗ ${name} — ${why}${hint ? ` — ${hint}` : ""}\n`);
   };
+  // Which rewire this is, first: an installed bundle's version, or a source checkout.
+  ok("rewire", BUNDLE_VERSION ?? "(source checkout)");
 
   // The exact lookup a run uses (I1): doctor never accepts a binary the run cannot find.
   let sandboxBin: string | undefined;
@@ -176,6 +182,16 @@ export async function runDoctor(
     const l = await indexLine(repo, policy ?? DEFAULT_POLICY, sandboxBin);
     if (l.ok) ok("index", l.detail);
     else bad("index", l.detail, l.hint !== undefined ? oneLine(l.hint, 400) : undefined);
+  }
+  // Auto-publish (#53): optional, so a problem is a note, never a failed doctor.
+  if (isDirectory(repo)) {
+    const l = await publishDoctorLine(
+      publishStorePath(xdgDirs(io.env).xdgConfig),
+      repo,
+      io.publishExec,
+    );
+    if (l.ok) ok("publish", oneLine(l.detail, 300));
+    else note("publish", oneLine(l.detail, 300), l.hint);
   }
   return failed ? 1 : 0;
 }

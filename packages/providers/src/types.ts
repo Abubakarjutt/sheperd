@@ -150,16 +150,43 @@ export function parseModelRef(s: string): ModelRef {
   return { provider, model };
 }
 
-export type ToolCall = { id: string; name: string; arguments: Record<string, unknown> };
+export type ToolCall = {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  /**
+   * Set (with `arguments` empty) when the model sent arguments that are not a JSON object: why.
+   * The agent loop answers such a call with an error result instead of running it, and never
+   * stores this field in the history.
+   */
+  invalid?: string;
+};
 export type ToolSpec = { name: string; description: string; inputSchema: Record<string, unknown> };
 export type ChatMessage = {
   role: "user" | "assistant" | "tool";
   content: string;
   toolCalls?: ToolCall[];
   toolCallId?: string;
+  /**
+   * Provider-opaque reasoning blocks of an assistant message, sent back as they came: Anthropic
+   * requires a tool-using turn's thinking blocks (with their signatures) when thinking is on.
+   * Only the provider that wrote them reads them; never shown or logged.
+   */
+  reasoningBlocks?: unknown[];
 };
-export type AssistantMessage = { text: string; toolCalls: ToolCall[] };
-export type Usage = { inputTokens: number; outputTokens: number };
+export type AssistantMessage = { text: string; toolCalls: ToolCall[]; reasoningBlocks?: unknown[] };
+export type Usage = {
+  /** Every prompt token of the call, cached or not. */
+  inputTokens: number;
+  outputTokens: number;
+  /**
+   * Of `inputTokens`, how many the provider read from its prompt cache, when it says
+   * (Anthropic `cache_read_input_tokens`, OpenAI `prompt_tokens_details.cached_tokens`).
+   */
+  cachedInputTokens?: number;
+  /** Of `inputTokens`, how many were written to the prompt cache (Anthropic). */
+  cacheWriteTokens?: number;
+};
 export type StopReason = "end" | "tool_use" | "length" | "error";
 
 export type ChatRequest = {
@@ -167,7 +194,18 @@ export type ChatRequest = {
   system: string;
   messages: ChatMessage[];
   tools?: ToolSpec[];
+  /**
+   * `"none"`: the model must answer in text, not call a tool. The tools are still described
+   * where a provider needs them to read tool calls in the history (Anthropic, OpenAI send
+   * `tool_choice: none`); Ollama gets no tools. Unset: the model chooses.
+   */
+  toolChoice?: "none";
   maxTokens: number;
+  /**
+   * How much the model may reason first (`ReasoningLevel`; see `REASONING_LEVELS` for the
+   * per-provider mapping). Unset: the provider's own default, and the request is as before.
+   */
+  reasoning?: "off" | "low" | "medium" | "high";
   signal?: AbortSignal;
   /**
    * Optional wall-clock cap for the call; honored by providers that support it (ollama: on a
@@ -179,14 +217,16 @@ export type ChatRequest = {
    * each text delta, in order; the resolved ChatResponse is the same as without it. When unset,
    * the request is exactly the non-streamed one.
    * OpenAI and Anthropic streams have no wall-clock bound once headers arrive: callers that
-   * stream must pass a `signal`. Ollama's reply timeout bounds the wait for the first chunk,
-   * then an idle timeout (OLLAMA_IDLE_TIMEOUT_MS without a chunk) applies.
+   * stream must pass a `signal`. Ollama streams every call (with or without this): its reply
+   * timeout bounds the wait for the first chunk, then an idle timeout (OLLAMA_IDLE_TIMEOUT_MS
+   * without a chunk) applies.
    */
   onDelta?: (text: string) => void;
   /**
    * Called exactly once, when the first stream chunk of any kind arrives (reasoning/thinking and
-   * tool-call deltas included), so callers can time prompt reading apart from generation. Only
-   * fires on a streamed call (`onDelta` set); never changes the request sent.
+   * tool-call deltas included), so callers can time prompt reading apart from generation. Fires
+   * on a streamed call: any call with `onDelta`, and every Ollama call (which always streams).
+   * Never changes the request sent.
    */
   onFirstChunk?: () => void;
 };

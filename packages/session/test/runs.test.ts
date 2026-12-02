@@ -2,19 +2,22 @@ import { execFileSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type CheckpointDecision, RewireError, type RunEvent } from "@rewire/core";
+import { type CheckpointDecision, parsePlan, RewireError, type RunEvent } from "@rewire/core";
 import type {
   Checkpoint,
   PipelineSeams,
+  PlanInput,
   RoleRouting,
   RunOutcome,
   RunPipelineInput,
@@ -34,8 +37,11 @@ import { createSkillSet, disposeSkillSet } from "@rewire/skills";
 import { afterAll, describe, expect, test } from "vitest";
 import {
   ChatSession,
+  continuable,
+  isPlanId,
   outcomeMessage,
   type PendingPrompt,
+  RESUMABLE_REASONS,
   RunController,
   type RunHandle,
   SessionStore,
@@ -189,6 +195,246 @@ async function collect(h: RunHandle): Promise<RunEvent[]> {
 }
 
 const NONE = new Set<"contract" | "tests" | "commit">();
+
+describe("RunController plans (#52)", () => {
+  const PLAN = parsePlan("# P\n\n## Task 1: a\n\nDo a.\n");
+  const planController = (seen: PlanInput[]) =>
+    new RunController({
+      repo: "/repo",
+      routing: ROUTING,
+      providers: () => {
+        throw new Error("unused");
+      },
+      policy: DEFAULT_POLICY,
+      pipeline: async () => outcome(),
+      planner: async (input) => {
+        seen.push(input);
+        input.emit({
+          type: "plan_start",
+          runId: "plan-x",
+          ts: ts(),
+          title: "P",
+          tasks: ["a"],
+          from: 0,
+        });
+        return outcome({ runId: "plan-x", plan: { title: "P", done: 1, total: 1 } });
+      },
+    });
+
+  test("a plan goes to the planner with no checkpoints, ask or task; its outcome names the plan", async () => {
+    const seen: PlanInput[] = [];
+    const h = planController(seen).start("the plan text", {
+      checkpoints: new Set(["contract", "tests"]),
+      plan: PLAN,
+    });
+    const out = await h.done;
+    expect(seen[0]?.plan).toEqual(PLAN);
+    expect(seen[0]).not.toHaveProperty("checkpoint");
+    expect(seen[0]).not.toHaveProperty("ask");
+    expect(seen[0]).not.toHaveProperty("task");
+    expect(outcomeMessage(out)).toMatch(/^Plan plan-x verified: 1 of 1 tasks/);
+  });
+
+  test("/continue on a plan id resumes the plan, not a run", async () => {
+    const seen: PlanInput[] = [];
+    await planController(seen).start("t", {
+      checkpoints: NONE,
+      resume: { runId: "plan-20261201-000000-abcdef", answer: "left" },
+    }).done;
+    expect(seen[0]?.resume).toEqual({ planId: "plan-20261201-000000-abcdef", answer: "left" });
+    expect(isPlanId("plan-1")).toBe(true);
+    expect(isPlanId("20261201-000000-abcdef")).toBe(false);
+  });
+});
+
+describe("RunController auto-publish (#53)", () => {
+  const ctl = (status: "verified" | "escalated", calls: RunOutcome[]) =>
+    new RunController({
+      repo: "/repo",
+      routing: ROUTING,
+      providers: () => {
+        throw new Error("unused");
+      },
+      policy: DEFAULT_POLICY,
+      pipeline: async () => outcome({ status, branch: "rewire/r1" }),
+      publish: {
+        outcome: async (o) => {
+          calls.push(o);
+          return {
+            ...o,
+            published: {
+              remote: "origin",
+              pushed: true,
+              prUrl: "https://x/pull/1",
+              autoMerge: "on",
+            },
+          };
+        },
+        progress: async () => {},
+      },
+    });
+
+  test("a verified run is published and the note says where", async () => {
+    const calls: RunOutcome[] = [];
+    const out = await ctl("verified", calls).start("t", { checkpoints: NONE }).done;
+    expect(calls).toHaveLength(1);
+    const msg = outcomeMessage(out);
+    expect(msg).toContain("Pushed: rewire/r1 to origin");
+    expect(msg).toContain("Pull request: https://x/pull/1");
+    expect(msg).toContain("Auto-merge: on");
+  });
+
+  test("a plan's progress pushes go to the publisher under the plan id, into the event stream", async () => {
+    const seen: Array<[string, string]> = [];
+    const c = new RunController({
+      repo: "/repo",
+      routing: ROUTING,
+      providers: () => {
+        throw new Error("unused");
+      },
+      policy: DEFAULT_POLICY,
+      planner: async (input) => {
+        input.emit({
+          type: "plan_start",
+          runId: "plan-x",
+          ts: ts(),
+          title: "P",
+          tasks: ["a"],
+          from: 0,
+        });
+        await input.onProgress?.("rewire/plan-x");
+        return outcome({ runId: "plan-x", branch: "rewire/plan-x", status: "escalated" });
+      },
+      publish: {
+        outcome: async (o) => o,
+        progress: async (planId, branch, emit) => {
+          seen.push([planId, branch]);
+          emit({
+            type: "publish_end",
+            runId: planId,
+            ts: ts(),
+            branch,
+            remote: "origin",
+            progress: true,
+            pushed: true,
+          });
+        },
+      },
+    });
+    const h = c.start("t", { checkpoints: NONE, plan: parsePlan("## Task 1: a\n\nDo a.\n") });
+    const events = await collect(h);
+    await h.done;
+    expect(seen).toEqual([["plan-x", "rewire/plan-x"]]);
+    expect(events.map((e) => e.type)).toContain("publish_end");
+  });
+
+  test("an escalated run is never published", async () => {
+    const calls: RunOutcome[] = [];
+    await ctl("escalated", calls).start("t", { checkpoints: NONE }).done;
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a failed publish keeps the run verified and says how to push by hand", () => {
+    const msg = outcomeMessage({
+      runId: "r1",
+      status: "verified",
+      branch: "rewire/r1",
+      worktree: "",
+      reportPath: "",
+      published: { remote: "origin", pushed: false, error: "git push failed: denied" },
+    });
+    expect(msg).toContain("Run r1 verified.");
+    expect(msg).toContain("Not published: git push failed: denied");
+    expect(msg).toContain("git push origin rewire/r1");
+  });
+});
+
+describe("RunController /continue on a run stopped before its tests were frozen (#54)", () => {
+  test("runs the task again with the question and the answer, not a resume", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "rewire-restart-"));
+    try {
+      const dir = join(repo, ".rewire", "runs", "q1");
+      mkdirSync(dir, { recursive: true });
+      const t = "2026-12-01T00:00:00.000Z";
+      writeFileSync(
+        join(dir, "events.jsonl"),
+        [
+          { type: "run_start", runId: "q1", ts: t, task: "add a flag", repo },
+          {
+            type: "escalation",
+            runId: "q1",
+            ts: t,
+            reason: "clarification_required",
+            question: "Server or client?",
+          },
+          { type: "run_end", runId: "q1", ts: t, status: "escalated", reportPath: "" },
+        ]
+          .map((e) => `${JSON.stringify(e)}\n`)
+          .join(""),
+      );
+      const seen: RunPipelineInput[] = [];
+      const c = new RunController({
+        repo,
+        routing: ROUTING,
+        providers: () => {
+          throw new Error("unused");
+        },
+        policy: DEFAULT_POLICY,
+        pipeline: async (input) => {
+          seen.push(input);
+          return outcome();
+        },
+      });
+      await c.start("add a flag", { checkpoints: NONE, resume: { runId: "q1", answer: "client" } })
+        .done;
+      expect(seen[0]?.resume).toBeUndefined();
+      expect(seen[0]?.task).toContain("Server or client?");
+      expect(seen[0]?.task).toMatch(/requirement:\nclient$/);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("a stopped run's note says to answer with /continue", () => {
+    const msg = outcomeMessage(
+      outcome({
+        status: "escalated",
+        escalation: {
+          reason: "clarification_required",
+          tried: [],
+          unresolved: [],
+          hypothesis: "",
+          question: "Which?",
+        },
+      }),
+    );
+    expect(msg).toContain("/continue r1 <your answer>");
+  });
+
+  test("stage_error with a real question is continuable; a thrown error asks nothing", async () => {
+    const asked = outcome({
+      status: "escalated",
+      escalation: {
+        reason: "stage_error",
+        tried: [],
+        unresolved: [],
+        hypothesis: "",
+        question: "Which import path?",
+      },
+    });
+    expect(continuable(asked)).toBe(true);
+    expect(outcomeMessage(asked)).toContain("/continue r1 <your answer>");
+    const c = controller(fakePipeline({ throws: new RewireError("boom_code", "it broke") }));
+    const thrown = await c.start("t", { checkpoints: NONE }).done;
+    expect(thrown.escalation?.question).toBe("");
+    expect(continuable(thrown)).toBe(false);
+    const m = outcomeMessage(thrown);
+    expect(m).not.toContain("Question:");
+    expect(m).not.toContain("/continue");
+    expect(RESUMABLE_REASONS.has("oscillation")).toBe(true);
+    expect(RESUMABLE_REASONS.has("interrupted")).toBe(false);
+  });
+});
 
 describe("RunController (fake pipeline)", () => {
   test("a second start while the first is running throws run_in_progress", async () => {
@@ -556,8 +802,11 @@ const lastIsTool = (req: ChatRequest): boolean =>
 
 function fauxProviders(): (ref: ModelRef) => Provider {
   const byModel: Record<string, Provider> = {
+    // The compile turn continues the exploration's conversation: its last user message asks.
     spec: responder((req) =>
-      req.system.includes("Compile the task") ? text(JSON.stringify(CONTRACT)) : text("explored"),
+      /Exploration is over|asks for a revision/.test(req.messages.at(-1)?.content ?? "")
+        ? text(JSON.stringify(CONTRACT))
+        : text("explored"),
     ),
     tw: responder((req) =>
       lastIsTool(req) ? text("done") : call("write", { path: TEST_FILE, content: TEST_SRC }),
@@ -627,6 +876,29 @@ describe.skipIf(!sandboxAvailable())("RunController (real runPipeline, faux mode
     h2.abort();
     expect((await h2.done).escalation?.reason).toBe("interrupted");
   });
+
+  test("a one-task plan runs through the real pipeline, onto its plan branch, then the whole-branch review (#52)", async () => {
+    const repo = makeRepo();
+    const head = git(repo, "rev-parse", "HEAD").trim();
+    const plan = parsePlan("# Sum\n\nKeep it small.\n\n## Task 1: sum\n\nadd sum(a,b)\n");
+    const h = realController(repo).start("the plan", { checkpoints: new Set(["contract"]), plan });
+    const events = collect(h);
+    const o = await h.done;
+    expect(o.escalation?.reason).toBeUndefined();
+    expect(o.status).toBe("verified");
+    expect(o.plan).toEqual({ title: "Sum", done: 1, total: 1 });
+    // The plan approved once: no checkpoint paused, even with contract in the set.
+    expect(h.pending()).toBeUndefined();
+    expect(git(repo, "show", `${o.branch}:src/sum.ts`)).toContain("return a + b");
+    expect(git(repo, "rev-parse", "HEAD").trim()).toBe(head);
+    const types = (await events).map((e) => e.type);
+    expect(types).toContain("run_start");
+    expect(types).not.toContain("checkpoint");
+    expect(types.slice(-2)).toEqual(["plan_review", "plan_end"]);
+    // The review's detached worktree is gone; only the plan branch and the task's branch remain.
+    expect(git(repo, "worktree", "list").trim().split("\n")).toHaveLength(1);
+    expect(readFileSync(o.reportPath, "utf8")).toContain("Status: **verified**");
+  }, 240_000);
 
   test("a persisted chat turn does not make the next gated run fail preflight (C1)", async () => {
     // No .gitignore for .rewire/: the repo of a user who never added the sessions dir to it.

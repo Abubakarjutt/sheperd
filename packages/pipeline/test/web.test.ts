@@ -195,13 +195,14 @@ describe.skipIf(!sandboxAvailable)("web access in a run", { timeout: 240_000 }, 
         expect(r.system).not.toContain("untrusted_web");
       }
     }
-    // The fetched page reached the contract compile, inside the fences.
+    // The fetched page reached the contract compile (the same conversation), inside the fences.
     const compile = (by.spec as FauxProvider).requests.at(-1);
-    expect(compile?.messages[0]?.content).toContain("Sum docs: sum adds.");
+    const compiled = (compile?.messages ?? []).map((m) => m.content).join("\n");
+    expect(compiled).toContain("Sum docs: sum adds.");
     // The model's refused arguments are stored as a placeholder: no later spec request (the
     // exploration turns or the compile digest) carries the key.
     expect(JSON.stringify((by.spec as FauxProvider).requests)).not.toContain(KEY.slice(3));
-    expect(compile?.messages[0]?.content).toContain('"refused":"secret-shaped"');
+    expect(JSON.stringify(compile?.messages)).toContain('"refused":"secret-shaped"');
 
     const web_ = events.filter((e) => e.type === "web_request");
     expect(web_).toEqual([

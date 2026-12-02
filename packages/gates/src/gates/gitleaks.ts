@@ -168,7 +168,10 @@ export const gitleaksGate: Gate = {
       }));
       return {
         status: "fail",
-        summary: `gitleaks found ${findings.length} secret(s)`,
+        summary: `gitleaks found ${findings.length} secret(s): ${findings
+          .slice(0, 3)
+          .map((f) => `${f.file}:${f.line} ${f.rule}`)
+          .join("; ")}${findings.length > 3 ? "; …" : ""}`,
         details: { ...base, files: files.length, findings: findings.slice(0, MAX_FINDINGS) },
       };
     } catch (e) {

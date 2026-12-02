@@ -6,8 +6,25 @@ import type { AgentTool } from "./types.js";
 export const IN_TURN_KEEP = 2;
 /** The last-resort floor: the most recent tool result always stays. */
 export const PREFILL_KEEP = 1;
-/** Once clearing starts, it goes down to this share of its trigger (the low-water mark). */
-export const LOW_WATER_SHARE = 0.6;
+/**
+ * Once clearing starts, it goes down to this share of its trigger (the low-water mark).
+ *
+ * The prefix-cache model behind it: a server (Ollama's runner, Anthropic's cache) reuses the
+ * longest prefix a request shares with the previous one, so stubbing the result at index i makes
+ * the model re-read everything from i on. Clearing goes oldest first, so i is right after the
+ * stubs of earlier batches, and the re-read is about the target. Each batch then buys
+ * (limit - target) tokens of growth before the next one: re-read per token of growth is
+ * target / (limit - target), 1.5 at 0.6 and 1.0 at 0.5. On a local model that reads a few
+ * hundred tokens a second, that is minutes per clearing.
+ */
+export const LOW_WATER_SHARE = 0.5;
+/**
+ * The limit pass skips results whose stub would save fewer characters than this share of the
+ * limit (in tokens; at ~4 characters a token, about 1% of it): stubbing one moves the start of
+ * the re-read (see `LOW_WATER_SHARE`) back to it for almost no room. 2,450 characters at a 49K
+ * limit. The last-resort passes (reading time, window) clear them too.
+ */
+export const MIN_CLEAR_GAIN_SHARE = 0.05;
 /** Code points of the tool label in a stub. */
 const LABEL_CAP = 120;
 
@@ -96,6 +113,8 @@ export type ClearOptions = {
   clearReruns: boolean;
   /** Stubs mention the chat's `recall` tool. */
   recall?: boolean;
+  /** Skip results whose stub would save fewer characters than this (default: none skipped). */
+  minGain?: number;
 };
 
 /**
@@ -139,6 +158,7 @@ export function clearToFit(
     if (!o.clearReruns && clearedLabels.has(label)) continue;
     const stub = clearedStub(label, m.content.length, o.recall ?? false);
     if (stub.length >= m.content.length) continue;
+    if (o.minGain !== undefined && m.content.length - stub.length < o.minGain) continue;
     o.cleared.set(i, stub);
     clearedLabels.add(label);
     out[i] = { ...m, content: stub };
@@ -199,6 +219,7 @@ export function fitRequest(i: FitInput): FitResult {
     target: low(i.limit),
     keep: IN_TURN_KEEP,
     clearReruns: false,
+    minGain: Math.floor(MIN_CLEAR_GAIN_SHARE * i.limit),
   });
   let newly = fitted.newly;
   let budget: FitResult["budget"] = { limit: i.limit, reason: "limit" };

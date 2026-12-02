@@ -22,7 +22,7 @@ export type TranscriptEntry =
       more?: number;
     }
   | { kind: "skill"; name: string }
-  | { kind: "error"; code: string; message: string }
+  | { kind: "error"; code: string; message: string; hint?: string }
   | { kind: "note"; text: string; error?: boolean }
   /**
    * A proposed run's task, exactly as it would run (I1), printed once into the transcript: the
@@ -184,10 +184,14 @@ export function EntryLine({ entry }: { entry: TranscriptEntry }) {
         </Safe>
       );
     case "error":
+      // Wrapped, never cut: an error is read in full, with its hint (what to do) below it.
       return (
-        <Safe wrap="truncate" color={theme.error}>
-          {one(`${theme.glyph.toolError} ${entry.code}: ${entry.message}`)}
-        </Safe>
+        <Box flexDirection="column">
+          <Safe color={theme.error}>
+            {`${theme.glyph.toolError} ${entry.code}: ${entry.message}`}
+          </Safe>
+          {entry.hint ? <Safe color={theme.dim}>{`  ${entry.hint}`}</Safe> : null}
+        </Box>
       );
     case "note":
       return <Safe color={entry.error ? theme.error : theme.dim}>{entry.text}</Safe>;

@@ -1,6 +1,7 @@
 import { basename } from "node:path";
-import { RewireError } from "@rewire/core";
+import { RewireError, trackedRewireFiles, trackedRewireWarning } from "@rewire/core";
 import type { Role, RoleRouting } from "@rewire/pipeline";
+import { abandonedLines, markAbandonedRuns } from "@rewire/pipeline";
 import { type ModelRef, modelFamily } from "@rewire/providers";
 import type {
   ChatEvent,
@@ -87,10 +88,14 @@ export type StartDeps = {
   /** Ink unmounted; also make sure raw mode is off and the cursor is shown. */
   restoreTerminal: () => void;
   doctor?: () => Promise<string>;
+  /** `/publish` (#53): runs `rewire publish` for the session's repo; see AppProps.publish. */
+  publish?: (args: string[]) => Promise<string>;
   /** Failure reports for `/report` (#47); see AppProps.reports. */
   reports?: NonNullable<TuiDeps["reports"]>;
   /** AGENTS.md memory (#50) for `/memory`, `/remember`, `/forget` and learning; see MemoryDep. */
   memory?: NonNullable<TuiDeps["memory"]>;
+  /** Reads a plan file for `/plan <file>` (#52). */
+  loadPlan?: NonNullable<TuiDeps["loadPlan"]>;
   /** The routing text for `/model` (re-read on each use when a getter). */
   routing?: string | (() => string);
   /**
@@ -177,6 +182,12 @@ export async function startInteractive(d: StartDeps): Promise<number> {
     },
     abortTurn: () => target?.abortTurn(),
     exit,
+    // The warning of a first press. With no TUI to show it (the trust prompt, or the TUI is
+    // already closing) a press acts at once, as before: exit, or force-quit while exiting.
+    notify: (text) => {
+      if (exiting !== undefined || !target) exit(0);
+      else target.notify(text);
+    },
     ...(d.now ? { now: d.now } : {}),
   });
   const offSigint = d.onSigint(() => machine.press("signal"));
@@ -194,6 +205,11 @@ export async function startInteractive(d: StartDeps): Promise<number> {
     const resolveNow = async (): Promise<Resolved> => {
       const { skills: found, problems } = await d.discover();
       const warnings = problems.map(problemLine);
+      // Transcripts committed before rewire ignored its own folder (#54): say how to untrack them.
+      const tracked = trackedRewireWarning(await trackedRewireFiles(d.repo));
+      if (tracked) warnings.push(tracked);
+      // Runs whose rewire process ended without ending them (#55), reported once each.
+      warnings.push(...abandonedLines(await markAbandonedRuns(d.repo)));
       let trusted = false;
       let trustUnreadable = false;
       if (found.some((s) => s.source === "repo")) {
@@ -402,8 +418,10 @@ export async function startInteractive(d: StartDeps): Promise<number> {
       skills: () => info,
       warnings: r.warnings,
       ...(d.doctor ? { doctor: d.doctor } : {}),
+      ...(d.publish ? { publish: d.publish } : {}),
       ...(d.reports ? { reports: d.reports } : {}),
       ...(d.memory ? { memory: d.memory } : {}),
+      ...(d.loadPlan ? { loadPlan: d.loadPlan } : {}),
       ...(skillsControl ? { skillsControl } : {}),
       ...(d.routing !== undefined ? { routing: d.routing } : {}),
       ...(routingControl ? { routingControl } : {}),

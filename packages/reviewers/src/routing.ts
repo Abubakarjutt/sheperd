@@ -1,4 +1,5 @@
 import { type Finding, RewireError } from "@rewire/core";
+import { type ModelRef, modelFamily } from "@rewire/providers";
 import type { DiffSummary } from "./diff.js";
 import type { Dropped } from "./evidence.js";
 import {
@@ -37,10 +38,20 @@ export const REVIEWERS: ReviewerDef[] = [
   },
   {
     name: "spec-compliance",
-    categories: ["spec_drift"],
+    categories: ["spec_drift", "fake_verification"],
     promptFile: "spec-compliance.md",
-    // The task text lets it check the contract's criterion kinds (a bug labelled preserve).
+    // The task text lets it check the contract's criterion kinds (a bug labelled preserve) and
+    // find task requirements the contract dropped.
     seesTask: true,
+    // The frozen tests are not in the diff: without them nobody checks they test the criteria.
+    seesTests: true,
+    appliesTo: () => true,
+  },
+  {
+    name: "correctness",
+    // A bug outside the criteria (wrong result, crash, off-by-one) has no other owner.
+    categories: ["broken"],
+    promptFile: "correctness.md",
     appliesTo: () => true,
   },
   {
@@ -51,7 +62,44 @@ export const REVIEWERS: ReviewerDef[] = [
     appliesTo: (diff) =>
       diff.truncated || addedText(diff.patch).some((l) => SILENT_FAILURE_PATTERN.test(l)),
   },
+  {
+    name: "quality",
+    // Non-blocking (none of these is a hard-block category) and capped at minor: its findings
+    // ride along in the fix loop's feedback but never decide a round on their own.
+    categories: ["bloat", "convention_drift", "maintainability", "entropy"],
+    promptFile: "quality.md",
+    maxSeverity: 1,
+    seesRelated: true,
+    appliesTo: (diff) => diff.files.some((f) => f.addedLines.length > 0),
+  },
 ];
+
+/** Roles whose model family decides review independence. */
+export type ReviewRoles = { implementer: ModelRef; reviewer: ModelRef; verifier: ModelRef };
+
+/**
+ * Independence as the roles really are, whatever a routing claims (#7): the roles that share the
+ * implementer's family, and whether a claimed "cross-family" is false. A family that cannot be
+ * derived counts as shared (never silently assumed independent).
+ */
+export function checkIndependence(
+  roles: ReviewRoles,
+  claimed?: "cross-family" | "same-family",
+): { shared: Array<"reviewer" | "verifier">; falseClaim: boolean } {
+  const fam = (r: ModelRef): string | undefined => {
+    try {
+      return modelFamily(r);
+    } catch {
+      return undefined;
+    }
+  };
+  const impl = fam(roles.implementer);
+  const shared = (["reviewer", "verifier"] as const).filter((role) => {
+    const f = fam(roles[role]);
+    return f === undefined || impl === undefined || f === impl;
+  });
+  return { shared, falseClaim: claimed === "cross-family" && shared.length > 0 };
+}
 
 /** Reviewers that apply to the diff, in REVIEWERS order. */
 export function selectReviewers(diff: DiffSummary): ReviewerDef[] {

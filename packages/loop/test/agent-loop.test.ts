@@ -2,7 +2,14 @@ import { RewireError, RunEvent } from "@rewire/core";
 import type { ChatRequest, ChatResponse, Provider } from "@rewire/providers";
 import { call, FauxProvider, text } from "@rewire/providers";
 import { describe, expect, test, vi } from "vitest";
-import { type AgentTool, type LoopHooks, runAgent } from "../src/index.js";
+import {
+  type AgentTool,
+  type LoopHooks,
+  lengthNudge,
+  MAX_LENGTH_CONTINUES,
+  runAgent,
+  wrapUpNote,
+} from "../src/index.js";
 
 const mkTool = (name: string, content = "ok", required: string[] = []) => {
   const execute = vi.fn(async (args: Record<string, unknown>) => ({
@@ -124,6 +131,119 @@ describe("runAgent", () => {
     expect(toolMsg?.content).toBe(
       'Tool call "write" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.',
     );
+  });
+
+  test("a call with invalid arguments goes back to the model as an error result", async () => {
+    const bad = {
+      id: "b1",
+      name: "write",
+      arguments: {},
+      invalid: "the arguments are not valid JSON",
+    };
+    const faux = new FauxProvider([{ toolCalls: [bad] }, call("write", { p: 1 }), text("ok")]);
+    const write = mkTool("write");
+    const res = await runAgent(base(faux, [write.tool]));
+    expect(res.endedBy).toBe("model");
+    expect(write.execute).toHaveBeenCalledTimes(1);
+    const sent = faux.requests[1]?.messages ?? [];
+    expect(sent.find((m) => m.role === "tool")?.content).toMatch(
+      /^Tool call "write" was not executed: the arguments are not valid JSON\. Re-issue/,
+    );
+    // The marker never reaches the history.
+    const stored = sent.find((m) => m.role === "assistant")?.toolCalls?.[0];
+    expect(stored).toEqual({ id: "b1", name: "write", arguments: {} });
+  });
+
+  test("only invalid calls for 3 turns in a row fail with provider_bad_tool_args", async () => {
+    const bad = () => ({
+      toolCalls: [
+        { id: "", name: "write", arguments: {}, invalid: "the arguments are not valid JSON" },
+      ],
+    });
+    const faux = new FauxProvider([bad(), bad(), bad(), text("never")]);
+    const res = await runAgent(base(faux, [mkTool("write").tool]));
+    expect(res.endedBy).toBe("error");
+    expect(res.error?.code).toBe("provider_bad_tool_args");
+    expect(faux.requests).toHaveLength(3);
+  });
+
+  test("a reply cut off at the output cap with no tool call is told so and continues", async () => {
+    const faux = new FauxProvider([
+      { text: "", stopReason: "length" },
+      call("echo", { value: "a" }),
+      text("done"),
+    ]);
+    const echo = mkTool("echo");
+    const res = await runAgent(base(faux, [echo.tool], { maxTokens: 8192 }));
+    expect(res.endedBy).toBe("model");
+    expect(res.lastText).toBe("done");
+    expect(echo.execute).toHaveBeenCalledTimes(1);
+    expect(faux.requests[1]?.messages.at(-1)).toEqual({
+      role: "user",
+      content: lengthNudge(),
+    });
+    expect(lengthNudge()).toMatch(/output token limit.*smaller/);
+  });
+
+  test("length continuations are bounded: the 4th cut-off reply in a row ends the run", async () => {
+    const cut = { text: "thinking...", stopReason: "length" as const };
+    const faux = new FauxProvider([cut, cut, cut, cut, text("never")]);
+    const res = await runAgent(base(faux, []));
+    expect(res.endedBy).toBe("model");
+    expect(faux.requests).toHaveLength(1 + MAX_LENGTH_CONTINUES);
+  });
+
+  test("a stage with a finishTurn hook still decides about a cut-off reply itself", async () => {
+    const faux = new FauxProvider([{ text: "x", stopReason: "length" }]);
+    const finishTurn = vi.fn(async () => ({ action: "end" as const }));
+    const res = await runAgent(base(faux, [], { hooks: { finishTurn } }));
+    expect(finishTurn).toHaveBeenCalledTimes(1);
+    expect(res.endedBy).toBe("model");
+  });
+
+  test("wrapUp: remaining turns are announced, and the last turn sends toolChoice none", async () => {
+    const steps = Array.from({ length: 4 }, () => call("echo", { value: "a" }));
+    const faux = new FauxProvider([...steps, text("summary: did 4 echoes")]);
+    const echo = mkTool("echo");
+    const res = await runAgent(base(faux, [echo.tool], { maxTurns: 5, wrapUp: true }));
+    expect(res.endedBy).toBe("max_turns");
+    expect(res.lastText).toBe("summary: did 4 echoes");
+    const lastUserOf = (i: number) => faux.requests[i]?.messages.at(-1);
+    expect(lastUserOf(0)?.role).toBe("user");
+    expect(lastUserOf(0)?.content).toBe("go");
+    expect(lastUserOf(1)?.role).toBe("tool");
+    expect(lastUserOf(2)?.content).toBe(wrapUpNote(3));
+    expect(lastUserOf(3)?.content).toBe(wrapUpNote(2));
+    expect(lastUserOf(4)?.content).toBe(wrapUpNote(1));
+    expect(faux.requests.map((r) => r.toolChoice)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "none",
+    ]);
+    // The notes are never stored.
+    expect(res.messages.some((m) => m.content.startsWith("Note:"))).toBe(false);
+    expect(res.messages.some((m) => m.content === wrapUpNote(1))).toBe(false);
+  });
+
+  test("wrapUp: a tool call on the last turn is answered, not run, and the run ends", async () => {
+    const faux = new FauxProvider([call("echo", { value: "a" }), call("echo", { value: "b" })]);
+    const echo = mkTool("echo");
+    const res = await runAgent(base(faux, [echo.tool], { maxTurns: 2, wrapUp: true }));
+    expect(res.endedBy).toBe("max_turns");
+    expect(echo.execute).toHaveBeenCalledTimes(1);
+    expect(res.messages.at(-1)).toMatchObject({
+      role: "tool",
+      content: expect.stringContaining("out of turns"),
+    });
+  });
+
+  test("without wrapUp the requests carry no notes and no toolChoice", async () => {
+    const faux = new FauxProvider([call("echo", { value: "a" }), call("echo", { value: "b" })]);
+    await runAgent(base(faux, [mkTool("echo").tool], { maxTurns: 2 }));
+    expect(faux.requests.every((r) => r.toolChoice === undefined)).toBe(true);
+    expect(faux.requests[1]?.messages.at(-1)?.role).toBe("tool");
   });
 
   test("beforeToolCall block returns error result without executing", async () => {

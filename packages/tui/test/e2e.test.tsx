@@ -103,8 +103,11 @@ const ROUTING: RoleRouting = {
 
 function fauxProviders(): (ref: ModelRef) => Provider {
   const byModel: Record<string, Provider> = {
+    // The compile turn continues the exploration's conversation: its last user message asks.
     spec: responder((req) =>
-      req.system.includes("Compile the task") ? text(JSON.stringify(CONTRACT)) : text("explored"),
+      /Exploration is over|asks for a revision/.test(req.messages.at(-1)?.content ?? "")
+        ? text(JSON.stringify(CONTRACT))
+        : text("explored"),
     ),
     tw: responder((req) =>
       lastIsTool(req) ? text("done") : call("write", { path: TEST_FILE, content: TEST_SRC }),
@@ -244,12 +247,13 @@ describe.skipIf(!sandboxAvailable())("TUI end to end (faux models, real sandbox)
       v.stdin.write("\r");
 
       // 2. The chat model proposes a run; 3. accept it.
-      await waitForNow(v, "Run the task above as a gated task? [y/n]");
+      await waitForNow(v, "Run the task above as a gated task?");
       expect(v.lastFrame()).toContain(TASK);
       expect(chatProvider.requests[0]?.messages.at(-1)?.content).toContain(
         "the add function is wrong",
       );
-      await pressUntilGone(v, "y", "Run the task above as a gated task?");
+      v.stdin.write("y");
+      await pressUntilGone(v, "\r", "Run the task above as a gated task?");
 
       // 4. The contract checkpoint; approve.
       await waitForNow(v, "Contract checkpoint: add sum");

@@ -1,3 +1,16 @@
+/**
+ * What every sandboxed rg search covers: hidden files too (`.github/**`, `.eslintrc.json`),
+ * never `.git`, and no `.ignore`/`.rgignore` or `--ignore-file` rules, which a model could
+ * write to hide files. `.gitignore` rules still apply (they are protected config).
+ */
+export const RG_SCOPE_ARGS: readonly string[] = [
+  "--hidden",
+  "--glob",
+  "!.git",
+  "--no-ignore-dot",
+  "--no-ignore-files",
+];
+
 const RG_DENIED =
   /^rg: (.+): (?:Operation not permitted \(os error 1\)|Permission denied \(os error 13\))$/;
 

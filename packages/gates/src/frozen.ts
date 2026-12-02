@@ -44,7 +44,9 @@ export async function verifyFrozen(
   } catch {
     realRoot = absRoot;
   }
-  for (const f of manifest.files) {
+  // Helper modules the frozen tests import are held exactly like the tests (an edit to one could
+  // neuter a test).
+  for (const f of [...manifest.files, ...(manifest.helpers ?? [])]) {
     const abs = resolve(absRoot, f.path);
     if (!insideRoot(absRoot, abs)) {
       mismatches.push({ path: f.path, reason: "escapes_root" });

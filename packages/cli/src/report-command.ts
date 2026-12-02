@@ -51,7 +51,7 @@ export async function readFailureReport(
 /** `gh issue create` with the user's own login; the URL it prints. */
 export function ghIssueCreate(title: string, body: string): Promise<string> {
   return new Promise((ok, fail) => {
-    execFile(
+    const child = execFile(
       "gh",
       ["issue", "create", "--repo", ISSUE_REPO, "--title", title, "--body-file", "-"],
       { timeout: 60_000 },
@@ -71,7 +71,10 @@ export function ghIssueCreate(title: string, body: string): Promise<string> {
           );
         } else ok(stdout.trim());
       },
-    ).stdin?.end(body);
+    );
+    // gh failing early (not installed, not logged in) closes stdin: EPIPE is not the error.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(body);
   });
 }
 

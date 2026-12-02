@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { assetRoot, fenceUntrusted, redact, sanitizeTerminal } from "@rewire/core";
+import { assetRoot, fenceUntrusted, logEvent, redact, sanitizeTerminal } from "@rewire/core";
 import { cloudClaudeId, type ModelRef, type Provider } from "@rewire/providers";
 import { z } from "zod";
 import {
@@ -35,6 +35,8 @@ export const VERIFY_PROMPT_CHARS = 60_000;
 /** Output budget of one verifier call; it grows with the batch, up to `VERIFY_MAX_TOKENS_CAP`. */
 export const VERIFY_MAX_TOKENS = 2000;
 const VERIFY_MAX_TOKENS_CAP = 8000;
+/** The budget of the one retry after a reply cut off at the output limit. */
+export const VERIFY_RETRY_MAX_TOKENS = 24_000;
 const TOKENS_PER_DECISION = 100;
 /** How long the check may take, both attempts together. */
 export const VERIFY_TIMEOUT_MS = 180_000;
@@ -286,14 +288,14 @@ export function createRiskyVerifier(o: RiskyVerifierOptions): RiskyVerifier {
     const deadline = Date.now() + timeoutMs;
     const system = verifyPrompt();
     const prompt = buildPrompt(batch, ids, evidence);
-    const maxTokens = Math.min(
+    let maxTokens = Math.min(
       VERIFY_MAX_TOKENS_CAP,
       Math.max(VERIFY_MAX_TOKENS, TOKENS_PER_DECISION * batch.length),
     );
     let problem = "";
     for (let attempt = 0; attempt < 2; attempt++) {
       const content =
-        attempt === 0
+        attempt === 0 || problem === ""
           ? prompt
           : `${prompt}\n\nYour previous reply was rejected:\n${fenceUntrusted("untrusted_validation_error", redact(sanitizeTerminal(problem)).slice(0, 500))}\n\nReply again with exactly one JSON object {"decisions": [...]} and nothing else.`;
       let resp: Awaited<ReturnType<Provider["chat"]>>;
@@ -315,8 +317,16 @@ export function createRiskyVerifier(o: RiskyVerifierOptions): RiskyVerifier {
         if (e instanceof VerifierUnavailable) throw e;
         throw new VerifierUnavailable(errorText(e));
       }
-      // A retry with the same batch and budget would be cut off again.
+      // A reply cut off at the output limit: a reasoning model can spend the whole budget
+      // thinking (#54, seen live: 2 of 14 compactions failed this way). Retry once with a
+      // budget large enough for that; a second cut-off is final.
       if (resp.stopReason === "length") {
+        if (maxTokens < VERIFY_RETRY_MAX_TOKENS && attempt === 0) {
+          logEvent("compaction_verifier_cutoff", { maxTokens, retryWith: VERIFY_RETRY_MAX_TOKENS });
+          maxTokens = VERIFY_RETRY_MAX_TOKENS;
+          problem = "";
+          continue;
+        }
         throw new VerifierUnavailable("the reply was cut off at the output limit");
       }
       if (resp.stopReason === "error") {

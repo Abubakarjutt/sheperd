@@ -28,16 +28,24 @@ export function editTool(client: SandboxClient, ctx: ToolContext): AgentTool {
       }
       if (oldString === "") return fail("oldString must not be empty");
       try {
-        const text = await client.read(path);
-        if (text.includes("\0")) return fail("binary file, not editable");
-        const parts = text.split(oldString);
+        const raw = await client.read(path);
+        if (raw.includes("\0")) return fail("binary file, not editable");
+        // A CRLF file is matched with LF line endings (what a model writes) and written back
+        // with CRLF; a file with mixed or LF endings is matched as it is.
+        const crlf = isCrlf(raw);
+        const text = crlf ? raw.replace(/\r\n/g, "\n") : raw;
+        const lf = (x: string): string => (crlf ? x.replace(/\r\n/g, "\n") : x);
+        const find = lf(oldString);
+        const replacement = lf(newString);
+        const parts = text.split(find);
         const count = parts.length - 1;
         if (count === 0) return fail("oldString not found");
         if (count > 1 && args.replaceAll !== true) {
           return fail(`oldString matches ${count} times; pass replaceAll or add context`);
         }
         const all = args.replaceAll === true;
-        const next = all ? parts.join(newString) : text.replace(oldString, () => newString);
+        const edited = all ? parts.join(replacement) : text.replace(find, () => replacement);
+        const next = crlf ? edited.replace(/\r?\n/g, "\r\n") : edited;
         const c = await client.checkPath("write", path);
         if (!c.allowed) return fail(protectedMessage(c.canonical, c.rule, ctx.stage));
         await client.write(path, next);
@@ -48,4 +56,11 @@ export function editTool(client: SandboxClient, ctx: ToolContext): AgentTool {
       }
     },
   };
+}
+
+/** Every line break in `s` is CRLF (and there is at least one). */
+function isCrlf(s: string): boolean {
+  const crlf = s.match(/\r\n/g)?.length ?? 0;
+  const lf = s.match(/\n/g)?.length ?? 0;
+  return crlf > 0 && crlf === lf;
 }

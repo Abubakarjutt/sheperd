@@ -121,9 +121,29 @@ function contractSection(d: ReportData): string {
     // The kind is shown so a mislabel (a bug marked preserve, an existing behaviour marked change)
     // is visible to whoever reads the evidence. It is a schema enum, never free text.
     out.push(`- ${inline(c.id)} (${c.kind}): ${inline(c.statement)}`);
+    if (c.verification !== undefined && c.verification !== "test") {
+      // Said plainly: no frozen test holds this criterion; only the type checker or a reviewer.
+      out.push(`  - not verified by tests: verified by ${c.verification}`);
+      continue;
+    }
     const tests = map[c.id] ?? [];
     if (tests.length === 0) out.push("  - (no linked test)");
     for (const t of tests) out.push(`  - test: ${inline(t)}`);
+  }
+  const assumptions = d.contract.assumptions ?? [];
+  if (assumptions.length > 0) {
+    out.push("", "Assumptions (where the contract deviates from or narrows the task):");
+    for (const a of assumptions) {
+      const ids =
+        a.criteria && a.criteria.length > 0 ? ` [${a.criteria.map(inline).join(", ")}]` : "";
+      out.push(`- ${inline(a.what)} (why: ${inline(a.why)})${ids}`);
+    }
+  }
+  if (d.manifest?.helpers && d.manifest.helpers.length > 0) {
+    out.push(
+      "",
+      `Frozen helper modules: ${d.manifest.helpers.map((f) => inline(f.path)).join(", ")}`,
+    );
   }
   if (d.manifest) {
     out.push("", `Frozen test files: ${d.manifest.files.map((f) => inline(f.path)).join(", ")}`);

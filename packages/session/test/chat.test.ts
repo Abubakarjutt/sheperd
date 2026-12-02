@@ -228,6 +228,30 @@ describe.skipIf(!sandboxAvailable())("ChatSession", () => {
     expect(next.text).toBe("next");
   });
 
+  test("propose_plan ends the turn with the parsed plan; the card text is the plan as it will run", async () => {
+    const md =
+      "# Calc\n\nNo new deps.\n\n## Task 1: add\n\nAdd add().\n\n## Task 2: sub\n\nAdd sub().";
+    const p = new FauxProvider([call("propose_plan", { plan: md }), text("next")]);
+    const { session } = await setup(p);
+    const turn = await session.send("build a calculator in steps");
+    expect(turn.endedBy).toBe("proposal");
+    expect(turn.proposal?.plan?.tasks.map((t) => t.title)).toEqual(["add", "sub"]);
+    expect(turn.proposal?.task).toContain("## Task 2: sub");
+    expect(p.callCount).toBe(1);
+  });
+
+  test("propose_plan with no task sections is a tool error the model can fix", async () => {
+    const p = new FauxProvider([
+      call("propose_plan", { plan: "# Notes\n\njust ideas" }),
+      text("ok"),
+    ]);
+    const { session } = await setup(p);
+    const turn = await session.send("plan it");
+    expect(turn.proposal).toBeUndefined();
+    const result = p.requests[1]?.messages.find((m) => m.role === "tool");
+    expect(result?.content).toContain("no `## Task N: <title>` sections");
+  });
+
   test("propose_run in a dirty repo is not proposed: the model learns which files block the run", async () => {
     const p = new FauxProvider([call("propose_run", { task: "wire it up" }), text("commit first")]);
     const { repo, session } = await setup(p);
@@ -341,6 +365,7 @@ describe.skipIf(!sandboxAvailable())("ChatSession", () => {
       "find",
       "grep",
       "outline",
+      "propose_plan",
       "propose_run",
       "read",
       "recall",
@@ -1036,6 +1061,7 @@ describe.skipIf(!sandboxAvailable())("ChatSession web access", () => {
         "bash",
         "find",
         "grep",
+        "propose_plan",
         "propose_run",
         "read",
         "recall",
@@ -1237,7 +1263,11 @@ describe.skipIf(!sandboxAvailable())("ChatSession code navigation", () => {
     const { session } = await setup(p, { repo });
     await session.send("outline it");
     await sharedCodeIndex(repo, DEFAULT_POLICY).close();
-    // non-vacuous: the index store is in the repo, untracked and not ignored
+    // rewire now ignores its own folder (#54): with that file it is clean in any case.
+    expect(existsSync(join(repo, ".rewire", ".gitignore"))).toBe(true);
+    expect(git(repo, "status", "--porcelain")).not.toContain(".rewire/");
+    // non-vacuous: without it, the index store is in the repo, untracked and not ignored
+    rmSync(join(repo, ".rewire", ".gitignore"));
     expect(existsSync(join(repo, ".rewire", "index"))).toBe(true);
     expect(git(repo, "status", "--porcelain")).toContain(".rewire/");
     await expect(assertCleanRepo(repo)).resolves.toMatchObject({ branch: "main" });

@@ -108,6 +108,19 @@ if (help.status !== 0 || !help.stdout.includes("usage:")) {
 }
 pass("rewire --help");
 
+// The installed CLI names its own version (the bundle defines it at build time).
+const wantVersion = JSON.parse(
+  readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "../../npm/shepherd-ai/package.json"),
+    "utf8",
+  ),
+).version;
+const version = run(["--version"]);
+if (version.status !== 0 || version.stdout.trim() !== `rewire ${wantVersion}`) {
+  fail(`rewire --version exited ${version.status}: ${version.stdout}${version.stderr}`);
+}
+pass(`rewire --version prints ${wantVersion}`);
+
 const calibrateHelp = run(["calibrate", "--help"]);
 if (calibrateHelp.status !== 0 || !calibrateHelp.stdout.includes("usage: rewire calibrate")) {
   fail(

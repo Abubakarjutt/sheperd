@@ -484,7 +484,7 @@ describe("/compact", () => {
     } as unknown as RunHandle;
     const v = mount({ session: fake.session, run });
     await enter(v, "/compact");
-    await waitText(v, "a run is active");
+    await waitText(v, "waits until the run ends");
     expect(fake.compactCalls).toHaveLength(0);
   });
 });
@@ -714,7 +714,7 @@ describe("/context", () => {
     } as unknown as RunHandle;
     const w = mount({ session: fake.session, run });
     await enter(w, "/context");
-    await waitText(w, "Session record");
+    await waitText(w, "last compaction:");
     expect(fake.compactCalls).toHaveLength(0);
   });
 

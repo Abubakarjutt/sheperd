@@ -52,6 +52,30 @@ describe("structured", () => {
     });
     expect(faux.callCount).toBe(2);
   });
+  test("a length stop is retried once with the same prompt and a 4x output cap (at least 4096)", async () => {
+    const faux = new FauxProvider([
+      { text: "", stopReason: "length" },
+      text(JSON.stringify(valid)),
+    ]);
+    const out = await structured(faux, fauxRef, Contract, { ...req, maxTokens: 768 });
+    expect(out).toEqual(valid);
+    expect(faux.requests.map((r) => r.maxTokens)).toEqual([768, 4096]);
+    // Same prompt: no cut-off reply or correction note appended.
+    expect(faux.requests[1]?.messages).toEqual(faux.requests[0]?.messages);
+    const big = new FauxProvider([{ text: "", stopReason: "length" }, text(JSON.stringify(valid))]);
+    await structured(big, fauxRef, Contract, { ...req, maxTokens: 8192 });
+    expect(big.requests.map((r) => r.maxTokens)).toEqual([8192, 32768]);
+  });
+  test("two length stops throw structured_output_invalid naming the cap", async () => {
+    const faux = new FauxProvider([
+      { text: "", stopReason: "length" },
+      { text: "", stopReason: "length" },
+    ]);
+    await expect(structured(faux, fauxRef, Contract, req)).rejects.toMatchObject({
+      code: "structured_output_invalid",
+      message: expect.stringContaining("at 4096 output tokens"),
+    });
+  });
 });
 
 describe("extractFirstJsonObject", () => {

@@ -38,7 +38,7 @@ export {
   references,
   type Via,
 } from "./references.js";
-export { rgDeniedOnly } from "./rg.js";
+export { RG_SCOPE_ARGS, rgDeniedOnly } from "./rg.js";
 export {
   codeSearch,
   MAX_SEARCH_RESULTS,
@@ -105,6 +105,13 @@ export type IndexOptions = {
   maxBytes?: number;
   /** The rewire-sandbox binary (default: the same lookup as every sandboxed stage). */
   sandboxBin?: string;
+  /**
+   * Another index's store (its dir and root, e.g. the repo's `.rewire/index` for a run
+   * worktree) whose parsed records seed this one when its own store is empty. Records are keyed
+   * by content hash, so only files whose content matches are spared a parse; no path or verdict
+   * is taken over (every file is still listed, checked by the sandbox binary and hashed).
+   */
+  seed?: { dir: string; root: string };
 };
 
 export interface CodeIndex {
@@ -188,7 +195,12 @@ class Index implements CodeIndex {
   }
 
   private load(): Promise<void> {
-    this.loaded ??= loadStore(this.storeDir, this.digest, this.root).then((d) => {
+    this.loaded ??= loadStore(this.storeDir, this.digest, this.root).then(async (d) => {
+      const seed = this.o.seed;
+      if (seed && Object.keys(d.files).length === 0 && Object.keys(d.records).length === 0) {
+        const from = await loadStore(seed.dir, this.digest, seed.root).catch(() => undefined);
+        if (from) d.records = from.records;
+      }
       this.data = d;
       this.mutations++;
     });

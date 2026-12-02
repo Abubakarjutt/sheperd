@@ -1,4 +1,4 @@
-import { RewireError } from "@rewire/core";
+import { logEvent, RewireError } from "@rewire/core";
 import OpenAI from "openai";
 import { Agent, fetch as undiciFetch } from "undici";
 import { z } from "zod";
@@ -7,7 +7,6 @@ import {
   collectOpenAIStream,
   fromOpenAIResponse,
   StreamTruncatedError,
-  toOpenAIParams,
   toOpenAIStreamParams,
 } from "./openai.js";
 import type { ChatRequest, ChatResponse, Provider, ProviderSettings } from "./types.js";
@@ -299,6 +298,36 @@ export async function showOllamaModel(baseUrl: string, model: string): Promise<O
   };
 }
 
+const thinkingCache = new Map<string, Promise<boolean | undefined>>();
+
+/** Forgets cached `thinking` capability answers (tests). */
+export function resetThinkingCache(): void {
+  thinkingCache.clear();
+}
+
+/**
+ * Whether /api/show lists the `thinking` capability for `model`: cached per server and model, and
+ * undefined (not cached) when the server cannot say.
+ */
+export function ollamaCapabilityThinking(
+  baseUrl: string,
+  model: string,
+): Promise<boolean | undefined> {
+  const key = `${baseUrl}\0${model}`;
+  let p = thinkingCache.get(key);
+  if (p === undefined) {
+    p = showOllamaModel(baseUrl, model).then(
+      (s) => s.capabilities.includes("thinking"),
+      () => {
+        thinkingCache.delete(key);
+        return undefined;
+      },
+    );
+    thinkingCache.set(key, p);
+  }
+  return p;
+}
+
 /** The loaded instance of `model` from `/api/ps`, or null when it is not loaded. */
 export async function getLoadedOllamaModel(
   baseUrl: string,
@@ -371,6 +400,22 @@ const SDK_TIMEOUT_SLACK_MS = 5_000;
  */
 const OLLAMA_DISPATCHER = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
 
+/** The text sink of a streamed call nobody watches (every pipeline call). */
+const ignoreDelta = (): void => {};
+
+/**
+ * `ollama_timeout`, with which timer fired: `first` (no output within the reply timeout: the
+ * prompt was not read in time), `idle` (output stopped mid-reply) or `total` (unused since every
+ * call streams; kept for callers that match it). Its code is still `ollama_timeout`.
+ */
+export class OllamaTimeoutError extends RewireError {
+  readonly kind: "total" | "first" | "idle";
+  constructor(kind: "total" | "first" | "idle", message: string, hint: string) {
+    super("ollama_timeout", message, hint);
+    this.kind = kind;
+  }
+}
+
 /** Yields what `it` yields, calling `touch` before each item. */
 async function* touching<T>(it: AsyncIterable<T>, touch: () => void): AsyncGenerator<T> {
   for await (const x of it) {
@@ -382,17 +427,52 @@ async function* touching<T>(it: AsyncIterable<T>, touch: () => void): AsyncGener
 export type OllamaProviderOptions = {
   /** Test seam: the streamed-reply idle timeout (default `OLLAMA_IDLE_TIMEOUT_MS`). */
   idleTimeoutMs?: number;
+  /**
+   * How long Ollama keeps the model loaded after each reply (`resolveOllamaKeepAlive`), or
+   * undefined to leave Ollama's own default (5 minutes).
+   */
+  keepAlive?: string;
 };
+
+/**
+ * How long Ollama should keep a model loaded after each of rewire's replies (#54). Ollama's
+ * OpenAI-compatible endpoint has no `keep_alive`, so every reply sets its default (5 minutes): a
+ * pause longer than that inside a run (tools, a slow gate, the user reading a checkpoint) unloads
+ * the model, and the next call re-reads the whole prompt from scratch, many minutes on a local
+ * machine. rewire therefore extends it after each reply with an empty native `/api/generate`
+ * (it loads nothing new and computes nothing). `REWIRE_OLLAMA_KEEP_ALIVE` sets it (an Ollama
+ * duration such as `20m`, `1h`); `off` or `0` leaves Ollama's default. Default `20m`.
+ */
+export const OLLAMA_KEEP_ALIVE_ENV = "REWIRE_OLLAMA_KEEP_ALIVE";
+export const DEFAULT_OLLAMA_KEEP_ALIVE = "20m";
+
+export function resolveOllamaKeepAlive(
+  env: Record<string, string | undefined>,
+): string | undefined {
+  const raw = (env[OLLAMA_KEEP_ALIVE_ENV] ?? "").trim().toLowerCase();
+  if (raw === "") return DEFAULT_OLLAMA_KEEP_ALIVE;
+  if (raw === "off" || raw === "0") return undefined;
+  if (!/^\d{1,6}(ms|s|m|h)?$/.test(raw)) {
+    throw new RewireError(
+      "ollama_keep_alive_invalid",
+      `${OLLAMA_KEEP_ALIVE_ENV}="${raw}" is not a duration`,
+      `e.g. ${OLLAMA_KEEP_ALIVE_ENV}=20m, 1h, or off`,
+    );
+  }
+  return raw;
+}
 
 export class OllamaProvider implements Provider {
   private readonly client: OpenAI;
   private readonly idleTimeoutMs: number;
+  private readonly keepAlive: string | undefined;
   constructor(
     private readonly baseUrl: string = DEFAULT_OLLAMA_HOST,
     private readonly timeout: OllamaTimeout = { ms: DEFAULT_CHAT_TIMEOUT_MS, source: "default" },
     opts: OllamaProviderOptions = {},
   ) {
     this.idleTimeoutMs = opts.idleTimeoutMs ?? OLLAMA_IDLE_TIMEOUT_MS;
+    this.keepAlive = opts.keepAlive;
     this.client = new OpenAI({
       baseURL: `${baseUrl}/v1`,
       apiKey: "ollama",
@@ -407,10 +487,10 @@ export class OllamaProvider implements Provider {
     });
   }
   /**
-   * Non-streamed: one total timeout, the reply timeout. Streamed (`onDelta`): the reply timeout
-   * bounds only the wait for the first chunk (prompt reading); after that the request fails only
-   * when no chunk arrives for the idle timeout, so a model that keeps writing is never cut off.
-   * The caller's `signal` aborts either way.
+   * Every call is streamed (with or without `onDelta`): the reply timeout bounds only the wait
+   * for the first chunk (prompt reading); after that the request fails only when no chunk
+   * arrives for the idle timeout, so a model that keeps writing is never cut off. `onFirstChunk`
+   * fires on every call. The caller's `signal` aborts either way.
    */
   async chat(req: ChatRequest): Promise<ChatResponse> {
     const limit: OllamaTimeout =
@@ -429,38 +509,43 @@ export class OllamaProvider implements Provider {
       }, ms);
     };
     const signal = req.signal ? AbortSignal.any([req.signal, timer.signal]) : timer.signal;
+    // A think setting goes only to a model with the `thinking` capability: Ollama refuses it
+    // for others. Unknown (an /api/show failure) sends nothing, the server default.
+    let reasoningEffort: string | null = null;
+    if (req.reasoning !== undefined) {
+      if ((await ollamaCapabilityThinking(this.baseUrl, req.model)) === true) {
+        reasoningEffort = req.reasoning === "off" ? "none" : req.reasoning;
+      }
+    }
     const started = Date.now();
     let resp: unknown;
     // Set once a streamed reply has started: a transport failure after that is a dropped request.
     let streaming = false;
     try {
-      if (req.onDelta) {
-        arm(limit.ms, "first");
-        const stream = await this.client.chat.completions.create(
-          toOpenAIStreamParams(req, {
-            maxTokensField: "max_tokens",
-          }) as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
-          { signal, timeout: limit.ms + SDK_TIMEOUT_SLACK_MS },
-        );
-        streaming = true;
-        const idle = () => arm(this.idleTimeoutMs, "idle");
-        resp = await collectOpenAIStream(
-          touching(stream, idle),
-          req.onDelta,
-          signal,
-          req.onFirstChunk,
-        );
-      } else {
-        arm(limit.ms, "total");
-        resp = await this.client.chat.completions.create(
-          // Ollama's OpenAI-compat layer lists `max_tokens` (not `max_completion_tokens`) as supported:
-          // https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx
-          toOpenAIParams(req, {
-            maxTokensField: "max_tokens",
-          }) as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
-          { signal, timeout: limit.ms + SDK_TIMEOUT_SLACK_MS },
-        );
-      }
+      // Always streamed, also without `onDelta` (every pipeline call): a non-streamed reply has
+      // one total timeout covering prompt reading and the whole reply, which a reasoning model
+      // writing tens of thousands of tokens passes while still working. Streamed, the reply
+      // timeout bounds only the wait for the first chunk and then only silence fails the call.
+      // The response is rebuilt exactly as the non-streamed one (`collectOpenAIStream`).
+      arm(limit.ms, "first");
+      const stream = await this.client.chat.completions.create(
+        // Ollama's OpenAI-compat layer lists `max_tokens` (not `max_completion_tokens`) as supported:
+        // https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx
+        toOpenAIStreamParams(req, {
+          maxTokensField: "max_tokens",
+          dropToolsForNone: true,
+          reasoningEffort,
+        }) as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
+        { signal, timeout: limit.ms + SDK_TIMEOUT_SLACK_MS },
+      );
+      streaming = true;
+      const idle = () => arm(this.idleTimeoutMs, "idle");
+      resp = await collectOpenAIStream(
+        touching(stream, idle),
+        req.onDelta ?? ignoreDelta,
+        signal,
+        req.onFirstChunk,
+      );
     } catch (err) {
       if (req.signal?.aborted) throw providerError("ollama", err, { signal: req.signal });
       if (fired !== undefined) throw this.timedOut(fired, limit, perCall);
@@ -477,19 +562,43 @@ export class OllamaProvider implements Provider {
       throw providerError("ollama", err);
     } finally {
       clearTimeout(handle);
+      this.extendKeepAlive(req.model);
     }
     return fromOpenAIResponse(resp as Parameters<typeof fromOpenAIResponse>[0], "ollama");
+  }
+
+  /** Fire and forget: keep `model` loaded for `keepAlive` after this reply (see above). */
+  private extendKeepAlive(model: string): void {
+    const keepAlive = this.keepAlive;
+    if (keepAlive === undefined) return;
+    const started = Date.now();
+    fetch(`${this.baseUrl}/api/generate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, keep_alive: keepAlive }),
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    }).then(
+      (res) =>
+        logEvent("ollama_keep_alive", {
+          model,
+          keepAlive,
+          ok: res.ok,
+          status: res.status,
+          ms: Date.now() - started,
+        }),
+      (e: unknown) => logEvent("ollama_keep_alive", { model, keepAlive, ok: false, error: e }),
+    );
   }
 
   private timedOut(
     kind: "total" | "first" | "idle",
     limit: OllamaTimeout,
     perCall: boolean,
-  ): RewireError {
+  ): OllamaTimeoutError {
     const at = `Ollama chat request to ${this.baseUrl}`;
     if (kind === "idle") {
-      return new RewireError(
-        "ollama_timeout",
+      return new OllamaTimeoutError(
+        kind,
         `${at} stopped streaming: no output for ${duration(this.idleTimeoutMs)} after the reply started`,
         "The model stalled mid-reply (or the machine is overloaded): retry. This idle limit is fixed; the reply timeout only bounds the wait for the first output",
       );
@@ -501,8 +610,8 @@ export class OllamaProvider implements Provider {
       kind === "first"
         ? `${at} timed out: no output within ${duration(limit.ms)} (${what})`
         : `${at} timed out after ${duration(limit.ms)} (${what})`;
-    return new RewireError(
-      "ollama_timeout",
+    return new OllamaTimeoutError(
+      kind,
       message,
       `The model may still be loading, or reads the prompt slowly on this machine: retry, or ${raiseHint(this.timeout)}`,
     );

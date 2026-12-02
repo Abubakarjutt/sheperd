@@ -5,12 +5,19 @@ import { type ReactElement, type ReactNode, useMemo, useRef, useState } from "re
 import { cleanView, DiffView, ListView, TestsView } from "./diff-view.js";
 import { Card, cardInner, cutStyled, type Styled, StyledLine } from "./styled.js";
 import { theme } from "./theme.js";
+import { CHECKPOINT_GRACE_MS, checkpointTiming } from "./timing.js";
 import { useColumns, useRows } from "./use-columns.js";
 
 export type CheckpointPrompt = Extract<PendingPrompt, { kind: "checkpoint" }>;
 
 export const NOTE_MAX = CHECKPOINT_NOTE_MAX;
 const LIMIT = "revision limit reached; [a]pprove or [s]top";
+
+export { CHECKPOINT_GRACE_MS, checkpointTiming };
+/** After a first `s`. */
+export const STOP_CONFIRM =
+  "press s again to stop the run (its work is discarded); any other key keeps it";
+const now = (): number => Date.now();
 /** Shown when a prompt was answered or replaced before this key arrived. */
 export const STALE_PROMPT = "that prompt is no longer active";
 /**
@@ -92,6 +99,10 @@ export function CheckpointPanel({
    * may run after this panel's, and must not also take that Esc (or Enter) as its own.
    */
   const keyTaken = useRef(false);
+  /** When the card appeared: keys in its first CHECKPOINT_GRACE_MS are ignored. */
+  const shownAt = useRef(now());
+  /** A first `s` was pressed: the next `s` stops the run. */
+  const stopArmed = useRef(false);
   const cp = prompt.checkpoint;
   // Cleaning a 200 KB diff is not free: once per prompt, not on every key.
   const commitStat = useMemo(
@@ -135,10 +146,22 @@ export function CheckpointPanel({
       return;
     }
     if (key.ctrl || key.meta) return;
+    // The card appears unannounced, maybe while the user is typing a chat line: keys typed in
+    // its first moments were meant for the input, never an approval or a stop.
+    if (now() - shownAt.current < checkpointTiming.graceMs) return;
     const k = input.toLowerCase();
+    if (k !== "s" && stopArmed.current) {
+      stopArmed.current = false;
+      setMessage(undefined);
+    }
     if (k === "a") send({ action: "approve" });
-    else if (k === "s") send({ action: "stop" });
-    else if (k === "e" && cp.kind === "contract") {
+    else if (k === "s") {
+      // Stopping throws the run's work away: a second `s` confirms it.
+      if (!stopArmed.current) {
+        stopArmed.current = true;
+        setMessage(STOP_CONFIRM);
+      } else send({ action: "stop" });
+    } else if (k === "e" && cp.kind === "contract") {
       if (run.pending() !== prompt) setMessage(STALE_PROMPT);
       else if (revisionLimitReached) setMessage(LIMIT);
       else setM({ kind: "edit", value: "" });

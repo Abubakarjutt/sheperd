@@ -579,7 +579,7 @@ describe("live turn", () => {
     expect(f).not.toContain("aborted");
   });
 
-  it("Esc while a gated run is active aborts neither the run nor the chat turn", async () => {
+  it("Esc during a gated run stops the chat turn, never the run", async () => {
     let aborted = 0;
     const run = {
       events: { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) },
@@ -590,21 +590,23 @@ describe("live turn", () => {
       },
       done: new Promise(() => {}),
     } as unknown as RunHandle;
-    // A chat turn is live (so the Esc listener is mounted), then a run is handed in: Esc must
-    // now be inert. Without the `interruptible` gating it would abort the turn's signal.
+    // A chat turn is live while a run goes (chat during a run is read-only and allowed): Esc and
+    // Ctrl-C reach the turn first; the run is never aborted by them.
     const m = track(mount(hold((emit) => emit({ type: "assistant_delta", text: "streaming" }))));
     await send(m.v, "q");
     await waitText(m.v, "esc to interrupt)");
     m.handRun(run);
-    await until(() => m.target()?.activity() === "run", "the run");
-    for (let i = 0; i < 3; i++) {
+    await new Promise((r) => setTimeout(r, 80));
+    expect(m.target()?.activity()).toBe("turn");
+    m.v.stdin.write("\x1b");
+    await waitText(m.v, "Interrupted");
+    for (let i = 0; i < 2; i++) {
       m.v.stdin.write("\x1b");
       await new Promise((r) => setTimeout(r, 80));
     }
     expect(aborted).toBe(0);
-    expect(m.signals[0]?.aborted).toBe(false);
-    expect(m.target()?.activity()).toBe("run");
-    expect(plain(m.v.lastFrame())).not.toContain("Interrupted");
+    expect(m.signals[0]?.aborted).toBe(true);
+    await until(() => m.target()?.activity() === "run", "the run");
   });
 
   it("starts a new paragraph for each model call, even with no tool between them", async () => {

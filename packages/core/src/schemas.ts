@@ -26,8 +26,37 @@ export const HARD_BLOCK_CATEGORIES: ReadonlySet<SlopCategory> = new Set(
 export const CriterionKind = z.enum(["change", "preserve"]);
 export type CriterionKind = z.infer<typeof CriterionKind>;
 
-export const Criterion = z.object({ id: z.string(), kind: CriterionKind, statement: z.string() });
+/**
+ * How a criterion is verified. `test` (the default when absent): a frozen test asserts it, and
+ * the red check holds it. `typecheck`: only the type checker can show it (a type-level change).
+ * `review`: no test or type can show it (a design or wording property); the spec-compliance
+ * reviewer checks it. Criteria not verified by tests are listed as such in the report.
+ */
+export const Verification = z.enum(["test", "typecheck", "review"]);
+export type Verification = z.infer<typeof Verification>;
+
+export const Criterion = z.object({
+  id: z.string(),
+  kind: CriterionKind,
+  statement: z.string(),
+  verification: Verification.optional(),
+});
 export type Criterion = z.infer<typeof Criterion>;
+
+/** A criterion is verified by frozen tests unless it says otherwise. */
+export const testVerified = (c: Pick<Criterion, "verification">): boolean =>
+  (c.verification ?? "test") === "test";
+
+/**
+ * A deviation from the task text the contract makes: something it decided, narrowed or read in
+ * a particular way, and why. `criteria` names the criterion ids it shapes, when any.
+ */
+export const Assumption = z.object({
+  what: z.string().min(1),
+  why: z.string().min(1),
+  criteria: z.array(z.string()).optional(),
+});
+export type Assumption = z.infer<typeof Assumption>;
 
 /**
  * `kind` is required, with no default: the only place a contract is parsed is the spec model's
@@ -41,6 +70,8 @@ export const Contract = z.object({
   nonGoals: z.array(z.string()),
   affectedAreas: z.array(z.string()),
   openQuestions: z.array(z.string()),
+  /** Every deviation from the task text (a choice, a narrowing, a ruling), with why. */
+  assumptions: z.array(Assumption).optional(),
 });
 export type Contract = z.infer<typeof Contract>;
 
@@ -80,6 +111,11 @@ export type GateResult = z.infer<typeof GateResult>;
 export const FrozenTestManifest = z.object({
   files: z.array(z.object({ path: z.string(), sha256: z.string() })),
   criteriaToTests: z.record(z.string(), z.array(z.string())),
+  /**
+   * Non-test modules the frozen tests import (helpers, fixtures outside the test globs), hashed
+   * at freeze time: editing one could neuter a frozen test, so it is held like a test file.
+   */
+  helpers: z.array(z.object({ path: z.string(), sha256: z.string() })).optional(),
 });
 export type FrozenTestManifest = z.infer<typeof FrozenTestManifest>;
 

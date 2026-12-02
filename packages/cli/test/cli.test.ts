@@ -261,6 +261,34 @@ describe("interactive rendering", () => {
     expect(gate("pass")).toMatch(/^✓ tsc/);
     expect(gate("fail")).toMatch(/^✗ tsc/);
   });
+  test("plan lines: start, task, ruling, review", () => {
+    expect(
+      renderEvent({ ...base, type: "plan_start", title: "P", tasks: ["a", "b"], from: 1 }),
+    ).toBe("▶▶ plan P: 2 tasks, from task 2");
+    expect(
+      renderEvent({
+        ...base,
+        type: "plan_task_end",
+        index: 0,
+        taskRunId: "r1",
+        status: "verified",
+      }),
+    ).toBe("✓ task 1 verified (run r1)");
+    expect(
+      renderEvent({
+        ...base,
+        type: "plan_ruling",
+        index: 0,
+        question: "q",
+        ruling: "src/a.ts",
+        why: "one module",
+        cost: "a move",
+      }),
+    ).toBe("◆ ruling for task 1: src/a.ts (why: one module)");
+    expect(renderEvent({ ...base, type: "plan_review", round: 0, findings: 1 })).toBe(
+      "▶▶ whole-branch review 1: 1 upheld finding",
+    );
+  });
   test("escalation text is sanitized and one line", () => {
     const out = finalLine({
       runId: "r",
@@ -479,6 +507,14 @@ describe("process", () => {
     expect(r.stdout).toContain("rewire chat");
   });
 
+  test("--version, -v and version print the version; a source checkout says so", async () => {
+    for (const flag of ["--version", "-v", "version"]) {
+      const r = await exec([flag], cleanEnv());
+      expect(r.code).toBe(0);
+      expect(r.stdout.trim()).toBe("rewire (source checkout)");
+    }
+  });
+
   test("rewire chat without a TTY exits 1 with tui_requires_tty", async () => {
     const r = await exec(["chat"], cleanEnv());
     expect(r.code).toBe(1);
@@ -615,6 +651,18 @@ describe("process", () => {
     60_000,
   );
 
+  test("plan without a file is a usage error; a file with no tasks is plan_invalid (#52)", async () => {
+    const r = await exec(["plan"], cleanEnv());
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("usage: rewire plan <file>");
+    const dir = tmp();
+    const file = join(dir, "notes.md");
+    writeFileSync(file, "# Notes\n\nNo tasks here.\n");
+    const bad = await exec(["plan", file, "--repo", dir], cleanEnv());
+    expect(bad.code).toBe(1);
+    expect(bad.stderr).toContain("plan_invalid");
+  });
+
   test("run without a task is a usage error", async () => {
     const r = await exec(["run"], cleanEnv());
     expect(r.code).toBe(1);
@@ -647,7 +695,14 @@ describe("process", () => {
     "headless with clarifying questions: ask returns null, no non-JSON on stdout",
     async () => {
       const repo = makeRepo();
-      const faux = writeScript({ m: [{ text: "explored" }, { text: contract(["which one?"]) }] });
+      // The third turn: with no one to ask, the stage tries to decide, and keeps the question.
+      const faux = writeScript({
+        m: [
+          { text: "explored" },
+          { text: contract(["which one?"]) },
+          { text: contract(["which one?"]) },
+        ],
+      });
       const r = await exec(
         ["run", "--headless", "--repo", repo, "do thing"],
         cleanEnv({ REWIRE_FAUX_SCRIPT: faux }),

@@ -355,7 +355,14 @@ async function isCorepackShim(bin: string): Promise<boolean> {
 
 const COREPACK_HINT = "install a real pnpm/yarn binary; corepack shims are refused";
 
-type GroupResult = { dir: string; lockfile: string; verdict?: AuditVerdict; error?: string };
+type GroupResult = {
+  dir: string;
+  lockfile: string;
+  verdict?: AuditVerdict;
+  error?: string;
+  /** Blocking advisory packages when the same project is audited with its baseRef manifests. */
+  basePackages?: string[];
+};
 
 /**
  * Audit one project (a lockfile directory) in an isolated scratch copy. The package manager
@@ -373,6 +380,8 @@ async function auditGroup(
   lock: BaseLock & { dir: string },
   manifestDirs: string[],
   root: string,
+  /** Audit the manifests as they were at baseRef (the baseline for "new advisories"). */
+  fromBase = false,
 ): Promise<GroupResult> {
   const pm = ctx.pack.packageManager;
   const work = await realpath(await mkdtemp(join(ctx.scratch, "audit-")));
@@ -395,7 +404,7 @@ async function auditGroup(
       // Only a manifest that is ABSENT from the worktree falls back to baseRef. Any other read
       // problem, a non-regular file or unparseable JSON (stripPmFields throws) propagates, and
       // the gate reports `error` (fail closed): the baseRef copy is never audited in its place.
-      const text = await readWorktreeManifest(join(root, rel));
+      const text = fromBase ? undefined : await readWorktreeManifest(join(root, rel));
       if (text !== undefined) {
         await writeFile(dest, stripPmFields(text), { mode: 0o600 });
       } else if (baseFiles.has(rel)) {
@@ -498,6 +507,7 @@ export const auditGate: Gate = {
 
     const lockfileChanged = manifests.filter((m) => basename(m) in LOCKFILES);
     const missing: Missing[] = [];
+    const addedNames = new Set<string>();
     const groups = new Map<string, { lock: BaseLock & { dir: string }; dirs: Set<string> }>();
     let root: string;
     let baseFiles: Set<string>;
@@ -533,6 +543,7 @@ export const auditGate: Gate = {
           }
         }
         const added = [...now].filter((n) => !before.has(n)).sort();
+        for (const n of added) addedNames.add(n);
         const lock = await touch(dirOf(m), dirOf(m));
         if (added.length === 0) continue;
         if (!lock) {
@@ -590,18 +601,24 @@ export const auditGate: Gate = {
       }
       try {
         for (const grp of [...groups.values()].sort((a, b) => (a.lock.dir < b.lock.dir ? -1 : 1))) {
-          results.push(
-            await auditGroup(
+          const dirs = [...grp.dirs].sort();
+          const r = await auditGroup(ctx, g, client, pmBin, baseFiles, grp.lock, dirs, root);
+          // Baseline: advisories the project already had with its baseRef manifests are not new.
+          if (r.verdict && r.verdict.high + r.verdict.critical > 0) {
+            const b = await auditGroup(
               ctx,
               g,
               client,
               pmBin,
               baseFiles,
               grp.lock,
-              [...grp.dirs].sort(),
+              dirs,
               root,
-            ),
-          );
+              true,
+            );
+            if (b.verdict) r.basePackages = b.verdict.packages;
+          }
+          results.push(r);
         }
       } catch (e) {
         return (
@@ -631,9 +648,24 @@ export const auditGate: Gate = {
       missingFromLockfile: missing.slice(0, MAX_LIST),
       audits,
     };
+    const withPre = (d: typeof details) =>
+      preexistingAdvisories.length > 0
+        ? { ...d, preexistingAdvisories: [...new Set(preexistingAdvisories)].slice(0, MAX_LIST) }
+        : d;
+    const preexistingAdvisories: string[] = [];
     for (const r of results) {
       const v = r.verdict;
       if (v && v.high + v.critical > 0) {
+        if (r.basePackages !== undefined && v.packages.length > 0) {
+          // New: not affected at baseRef, or a dependency a manifest newly declares.
+          const fresh = v.packages.filter((p) => !r.basePackages?.includes(p) || addedNames.has(p));
+          preexistingAdvisories.push(...v.packages.filter((p) => !fresh.includes(p)));
+          if (fresh.length === 0) continue;
+          problems.push(
+            `${r.dir || "."}: new high/critical advisory(ies) in ${fresh.slice(0, 5).join(", ")}`,
+          );
+          continue;
+        }
         problems.push(
           `${r.dir || "."}: ${v.high} high and ${v.critical} critical advisory(ies)${v.packages.length ? ` (${v.packages.slice(0, 5).join(", ")})` : ""}`,
         );
@@ -645,7 +677,10 @@ export const auditGate: Gate = {
       return {
         status: "fail",
         summary: `audit: ${problems.join("; ")}`,
-        details: { ...details, auditErrors: errored.map((r) => `${r.dir || "."}: ${r.error}`) },
+        details: {
+          ...withPre(details),
+          auditErrors: errored.map((r) => `${r.dir || "."}: ${r.error}`),
+        },
       };
     }
     if (errored.length > 0) {
@@ -655,6 +690,13 @@ export const auditGate: Gate = {
         details,
       };
     }
-    return { status: "pass", summary: "audit clean", details };
+    return {
+      status: "pass",
+      summary:
+        preexistingAdvisories.length > 0
+          ? `audit: no new advisories (${new Set(preexistingAdvisories).size} package(s) already affected at baseRef)`
+          : "audit clean",
+      details: withPre(details),
+    };
   },
 };

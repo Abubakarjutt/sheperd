@@ -1,9 +1,10 @@
 import { accessSync, constants } from "node:fs";
 import { delimiter, isAbsolute, join, normalize } from "node:path";
 import { RewireError } from "@rewire/core";
+import { RG_SCOPE_ARGS } from "@rewire/index";
 import type { ToolResult } from "@rewire/loop";
 
-export { rgDeniedOnly } from "@rewire/index";
+export { RG_SCOPE_ARGS, rgDeniedOnly } from "@rewire/index";
 
 export const ok = (content: string): ToolResult => ({ content, isError: false });
 export const fail = (content: string): ToolResult => ({ content, isError: true });
@@ -87,4 +88,25 @@ export function resolveRg(pathEnv: string | undefined = process.env.PATH): strin
     }
   }
   return undefined;
+}
+
+/**
+ * rg arguments for a grep/find call: hidden files always (minus `.git`), and with
+ * `includeIgnored` also gitignored files (node_modules stays out unless `target` names it).
+ */
+export function rgScope(includeIgnored: boolean, target: string): string[] {
+  const args = [...RG_SCOPE_ARGS];
+  if (includeIgnored) {
+    args.push("--no-ignore-vcs", "--no-ignore-parent", "--no-ignore-global", "--no-ignore-exclude");
+    if (!target.includes("node_modules")) args.push("--glob", "!node_modules");
+  }
+  return args;
+}
+
+/** Appended to an empty result when gitignored files were skipped. */
+export const IGNORED_NOT_SEARCHED =
+  "(gitignored files were not searched; pass includeIgnored: true to include them)";
+
+export function boolArg(args: Record<string, unknown>, key: string): boolean {
+  return args[key] === true;
 }

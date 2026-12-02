@@ -298,6 +298,53 @@ describe("tsc gate", () => {
     expect(JSON.stringify(r.details)).toContain("TS2322");
   });
 
+  test("an incremental tsconfig does not fail on the read-only worktree (TS5033)", async () => {
+    const { root, ctx } = await makeRepo();
+    const cfg = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
+    cfg.compilerOptions.incremental = true;
+    write(root, "tsconfig.json", JSON.stringify(cfg));
+    const r = await tscGate.run(ctx);
+    expect(r.summary).toBe("tsc clean");
+    expect(r.status).toBe("pass");
+    expect(existsSync(join(root, "tsconfig.tsbuildinfo"))).toBe(false);
+  });
+
+  test("a solution tsconfig checks each referenced project", async () => {
+    const { root, ctx } = await makeRepo();
+    const cfg = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
+    write(root, "tsconfig.app.json", JSON.stringify({ ...cfg, include: ["src"] }));
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({ files: [], references: [{ path: "./tsconfig.app.json" }] }),
+    );
+    expect((await tscGate.run(ctx)).status).toBe("pass");
+    write(root, "src/bad.ts", 'export const n: number = "x";\n');
+    const r = await tscGate.run(ctx);
+    expect(r.status).toBe("fail");
+    expect(JSON.stringify(r.details)).toContain("src/bad.ts");
+  });
+
+  test("with a baseline, only new diagnostics fail", async () => {
+    const { root, ctx } = await makeRepo();
+    write(root, "src/old.ts", 'export const o: number = "pre-existing";\n');
+    const base = await tscGate.baseline?.(ctx);
+    expect(base?.failed).toBe(true);
+    const baseline = { tsc: base as NonNullable<typeof base> };
+    // An unrelated edit that shifts the old error's line is not new.
+    write(root, "src/old.ts", '// moved\nexport const o: number = "pre-existing";\n');
+    const same = await tscGate.run({ ...ctx, baseline });
+    expect(same.status).toBe("pass");
+    expect(same.summary).toContain("1 pre-existing");
+    write(root, "src/bad.ts", 'export const n: number = "x";\n');
+    const r = await tscGate.run({ ...ctx, baseline });
+    expect(r.status).toBe("fail");
+    expect(r.summary).toContain("src/bad.ts:1");
+    const d = r.details as { diagnostics: Array<{ file: string }>; preexisting: string[] };
+    expect(d.diagnostics.map((x) => x.file)).toEqual(["src/bad.ts"]);
+    expect(d.preexisting[0]).toContain("src/old.ts");
+  });
+
   test("missing local tsc is an error", async () => {
     const { root, ctx } = await makeRepo();
     unlinkSync(join(root, "node_modules"));
@@ -334,6 +381,45 @@ describe("lint gate", () => {
     const r = await lintGate.run({ ...ctx, pack });
     expect(r.status).toBe("fail");
     expect(JSON.stringify(r.details)).toContain("bad");
+  });
+
+  test("details hold parsed file:line:rule entries; a baseline excuses pre-existing ones", async () => {
+    const { root, ctx } = await makeRepo();
+    const pack = {
+      ...ctx.pack,
+      lintCommand: [
+        "node",
+        "-e",
+        "process.stdout.write(require('fs').readFileSync('lint.txt','utf8')); process.exit(1)",
+      ],
+    };
+    const row = (line: number, msg: string, rule: string) =>
+      `  ${line}:1  error  ${msg}  ${rule}\n`;
+    write(root, "lint.txt", `${root}/src/math.ts\n${row(1, "old problem", "no-old")}`);
+    const base = await lintGate.baseline?.({ ...ctx, pack });
+    expect(base).toMatchObject({ failed: true });
+    const baseline = { lint: base as NonNullable<typeof base> };
+    write(root, "lint.txt", `${root}/src/math.ts\n${row(4, "old problem", "no-old")}`);
+    const same = await lintGate.run({ ...ctx, pack, baseline });
+    expect(same.status).toBe("pass");
+    write(
+      root,
+      "lint.txt",
+      `${root}/src/math.ts\n${row(4, "old problem", "no-old")}${row(9, "new problem", "no-new")}`,
+    );
+    const r = await lintGate.run({ ...ctx, pack, baseline });
+    expect(r.status).toBe("fail");
+    expect(r.summary).toContain("src/math.ts:9:1 no-new new problem");
+    expect((r.details as { diagnostics: unknown[] }).diagnostics).toEqual([
+      {
+        file: "src/math.ts",
+        line: 9,
+        col: 1,
+        severity: "error",
+        rule: "no-new",
+        message: "new problem",
+      },
+    ]);
   });
 
   test("zero exit passes", async () => {
@@ -826,7 +912,7 @@ describe("fix round 2", () => {
     expect(readdirSync(ctx.scratch).filter((f) => f.startsWith("gate-"))).toEqual([]);
   });
 
-  test("a project needing its own vitest config gets the harness-config hint (R18)", async () => {
+  test("the project's own vitest config (an alias) is loaded by the harness (R18)", async () => {
     const { root, ctx } = await makeRepo();
     write(root, "vitest.config.mjs", "export default { test: { alias: { '@lib': './src' } } };\n");
     git(root, "add", "-A");
@@ -840,8 +926,8 @@ test("AC-2: doubles", () => { expect(2).toBe(2); });
 `,
     );
     const r = await testsGate.run({ ...ctx, manifest });
-    expect(r.status).toBe("fail");
-    expect(r.summary).toMatch(/harness-owned config; project-specific vitest\/jest config/);
+    expect(r.summary).toMatch(/test\(s\) passed/);
+    expect(r.status).toBe("pass");
   });
 
   test("jest runs with a harness-owned config and explicit runnable paths (S23)", async () => {
@@ -870,13 +956,18 @@ test("AC-2: doubles", () => { expect(2).toBe(2); });
     const cfg = JSON.parse(readFileSync(cfgCopy, "utf8"));
     expect(cfg.rootDir).toBe(root);
     expect(cfg.testEnvironment).toBe("node");
-    expect(cfg.roots).toEqual(["<rootDir>/test"]);
+    // The test dirs, plus the private dir of the harness's no-assertion probe.
+    expect(cfg.roots[0]).toBe("<rootDir>/test");
+    expect(cfg.roots).toHaveLength(2);
     expect(cfg.cacheDirectory).toContain("jest-cache");
     expect(argv).toContain("--ci");
     expect(cfg.testMatch.join(" ")).toContain("ac.test.ts");
     expect(cfg.testMatch.join(" ")).toContain("math.test.ts");
     expect(cfg.testMatch.join(" ")).not.toContain("helpers.ts");
-    for (const k of ["setupFiles", "setupFilesAfterEnv", "globalSetup", "reporters", "transform"]) {
+    // The only setup file is the harness's own assertion rule (the gate requires assertions).
+    expect(cfg.setupFilesAfterEnv).toHaveLength(1);
+    expect(cfg.setupFilesAfterEnv[0].startsWith(ctx.scratch)).toBe(true);
+    for (const k of ["setupFiles", "globalSetup", "reporters", "transform"]) {
       expect(cfg).not.toHaveProperty(k);
     }
   });
@@ -1085,9 +1176,13 @@ const args = process.argv.slice(2);
 const out = args.find((a) => a.startsWith("--outputFile=")).split("=")[1];
 const cfg = JSON.parse(readFileSync(args.find((a) => a.startsWith("--config=")).slice(9), "utf8"));
 const a = (t) => ({ title: t, fullName: t, status: "passed" });
-writeFileSync(out, JSON.stringify({ testResults: [{ name: cfg.rootDir + "/test/ac.test.ts", status: "passed", assertionResults: [a("AC-1: adds"), a("AC-2: doubles")] }] }));
+// The harness's no-assertion probe fails, as a real jest with hasAssertions makes it.
+const probe = cfg.testMatch.find((m) => m.includes("rewire-assertion-probe")).replace(/\\\\(.)/g, "$1");
+const p = { title: "rewire assertion probe: makes no assertion", status: "failed", failureMessages: ["Expected at least one assertion to be called but received none."] };
+writeFileSync(out, JSON.stringify({ testResults: [{ name: cfg.rootDir + "/test/ac.test.ts", status: "passed", assertionResults: [a("AC-1: adds"), a("AC-2: doubles")] }, { name: probe, status: "failed", assertionResults: [p] }] }));
 process.stdout.write("\\n Test Files  1 passed (1)\\n      Tests  3 passed (3)\\n");
-process.stderr.write("Tests:       2 passed, 2 total\\n");
+process.stderr.write("Tests:       1 failed, 2 passed, 3 total\\n");
+process.exitCode = 1;
 `,
     );
     const pack: TsPack = {

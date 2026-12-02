@@ -3,6 +3,7 @@ import { accessSync, constants } from "node:fs";
 import { appendFile, mkdir, readFile, realpath } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { RewireError } from "@rewire/core";
+import { macDeveloperBin } from "./client.js";
 
 export type GitResult = { code: number; stdout: string; stderr: string };
 
@@ -27,6 +28,12 @@ let gitBin: string | undefined;
 /** git resolved once to an absolute path on the host PATH (#25). */
 export function pinnedGit(): string {
   if (gitBin) return gitBin;
+  // macOS: the real binary, not the xcrun shim (see macDeveloperBin).
+  const dev = macDeveloperBin();
+  if (dev !== undefined) {
+    gitBin = join(dev, "git");
+    return gitBin;
+  }
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (!dir || !isAbsolute(dir)) continue;
     const p = join(dir, "git");
@@ -124,6 +131,7 @@ const RUN_ARTIFACTS = [
   ".rewire/cache",
   ".rewire/sessions",
   ".rewire/index",
+  ".rewire/plans",
   "AGENTS.md",
 ].map((p) => `:(exclude,top)${p}`);
 
@@ -230,6 +238,26 @@ export async function createWorktree(
   await mkdir(dirname(path), { recursive: true });
   await gitOk(repo, ["worktree", "add", "-b", branch, path, start]);
   return { path, branch };
+}
+
+/**
+ * A worktree at `start` with no branch (a plan's whole-branch review, design decision #52), under
+ * `.rewire/worktrees/<id>`. Remove it with `removeWorktree`.
+ */
+export async function createDetachedWorktree(
+  repo: string,
+  id: string,
+  start: string,
+): Promise<string> {
+  validateRunId(id);
+  if (!/^[0-9a-f]{40}$/.test(start)) {
+    throw new RewireError("worktree_start_invalid", `not a commit id: ${start}`);
+  }
+  const path = join(repo, ".rewire", "worktrees", id);
+  await ensureExcluded(repo);
+  await mkdir(dirname(path), { recursive: true });
+  await gitOk(repo, ["worktree", "add", "--detach", path, start]);
+  return path;
 }
 
 /** Removes the worktree only; the branch is the run's output and is kept. */

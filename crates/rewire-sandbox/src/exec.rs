@@ -67,9 +67,9 @@ const BWRAP_CANDIDATES: [&str; 2] = ["/usr/bin/bwrap", "/usr/local/bin/bwrap"];
 const DISABLE_BWRAP_VAR: &str = "REWIRE_SANDBOX_DISABLE_BWRAP";
 
 /// Environment passed through to the sandboxed command; everything else is
-/// dropped. `LC_*` is matched as a prefix. `TMPDIR` passes only when it is
-/// inside an `extraWrite` dir (otherwise it would point at an unwritable
-/// dir). Secrets are additionally rejected by [`is_secret_var`] even if a
+/// dropped. `LC_*` is matched as a prefix. `TMPDIR`, `XDG_CACHE_HOME` and
+/// `npm_config_cache` pass only when inside an `extraWrite` dir (see
+/// [`SCRATCH_ENV`]); the no-daemon switches are always set ([`NO_DAEMON_ENV`]). Secrets are additionally rejected by [`is_secret_var`] even if a
 /// future edit widens this list.
 const ENV_ALLOW: [&str; 12] = [
     "PATH",
@@ -89,6 +89,8 @@ const ENV_ALLOW: [&str; 12] = [
 pub enum ExecOutcome {
     /// The sandboxed command ran; exit with this code.
     Exited(u8),
+    /// The command ran past the timeout; everything was killed (124).
+    TimedOut,
     /// `--cwd` (canonical) is outside root.
     Denied { canonical: PathBuf, rule: String },
     /// The command could not be resolved; the string is the name as given.
@@ -117,13 +119,27 @@ pub fn run(args: ExecArgs) -> Result<ExecOutcome> {
     let Some(program) = resolve_command(name, &cwd, &path_var) else {
         return Ok(ExecOutcome::NotFound(name.to_string_lossy().into_owned()));
     };
-    create_deny_dirs(&profile)?;
-    let tag = RunTag::create(&run_token(), &profile)?;
-    let env = scrubbed_env(std::env::vars_os(), &profile);
-    // `_keep` (Linux: the fds bwrap reads) lives until the end of run().
-    let (mut command, _keep) = sandboxed(&profile, &cwd, &program, rest, &env, &tag)?;
-    command.current_dir(&cwd).env_clear().envs(env);
-    spawn_and_wait(command, args.timeout_ms.map(Duration::from_millis), &tag)
+    let created = create_deny_dirs(&profile)?;
+    let outcome = (|| {
+        let tag = RunTag::create(&run_token(), &profile)?;
+        let env = scrubbed_env(std::env::vars_os(), &profile);
+        // `_keep` (Linux: the fds bwrap reads) lives until the command has ended.
+        let (mut command, _keep) = sandboxed(&profile, &cwd, &program, rest, &env, &tag)?;
+        command.current_dir(&cwd).env_clear().envs(env);
+        spawn_and_wait(command, args.timeout_ms.map(Duration::from_millis), &tag)
+    })();
+    remove_created_dirs(&created);
+    outcome
+}
+
+/// Remove the deny dirs this exec created, deepest first, each only while
+/// it is still empty (`rmdir`), so a run leaves no phantom `tests/` or
+/// `.github/` behind. The command has ended (and on Linux its mount
+/// namespace with it) by now; an exec only ever protects with them while it runs.
+fn remove_created_dirs(created: &[PathBuf]) {
+    for d in created.iter().rev() {
+        let _ = fs::remove_dir(d);
+    }
 }
 
 /// Canonical working directory: default root; relative is relative to root.
@@ -204,9 +220,12 @@ pub fn scrubbed_env(
         if k == "PATH" {
             return true; // filtered to absolute entries below (row 13)
         }
-        if k == "TMPDIR" {
+        if SCRATCH_ENV.contains(&k) {
             return crate::canonical::canonicalize_maybe_missing(Path::new(v))
                 .is_ok_and(|t| p.extra_write().iter().any(|d| t.starts_with(d)));
+        }
+        if NO_DAEMON_ENV.iter().any(|(n, _)| *n == k) {
+            return false; // set to fixed values below
         }
         ENV_ALLOW.contains(&k) || k.starts_with("LC_")
     })
@@ -217,8 +236,26 @@ pub fn scrubbed_env(
             (k, v)
         }
     })
+    .chain(
+        NO_DAEMON_ENV
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+    )
     .collect()
 }
+
+/// Temp and cache locations: passed only when they point inside an
+/// `extraWrite` dir (anywhere else they would name an unwritable dir).
+const SCRATCH_ENV: [&str; 3] = ["TMPDIR", "XDG_CACHE_HOME", "npm_config_cache"];
+
+/// Always set: build tools that would otherwise start a background daemon
+/// (which outlives the command and is killed and reported as an escaped
+/// descendant) run in-process instead.
+const NO_DAEMON_ENV: [(&str, &str); 3] = [
+    ("NX_DAEMON", "false"),
+    ("TURBO_DAEMON", "false"),
+    ("GRADLE_OPTS", "-Dorg.gradle.daemon=false"),
+];
 
 /// PATH without empty or relative entries: those resolve against the child's
 /// cwd (inside the worktree), where a planted binary could shadow a tool.
@@ -299,7 +336,10 @@ pub fn absolute_prefix(root: &Path, anchor: Anchor, glob: &str) -> Option<(PathB
 /// directory if missing. Files created there later then sit under an
 /// existing, denied directory, and (macOS) the anti-rename denials on the
 /// prefix nodes don't block creating it. Never creates anything outside root.
-fn create_deny_dirs(p: &Profile) -> Result<()> {
+/// Returns every directory it created, parents before children, for
+/// [`remove_created_dirs`] once the command has ended.
+fn create_deny_dirs(p: &Profile) -> Result<Vec<PathBuf>> {
+    let mut created = Vec::new();
     for (anchor, glob) in p
         .write_deny_sources()
         .into_iter()
@@ -317,11 +357,18 @@ fn create_deny_dirs(p: &Profile) -> Result<()> {
             continue;
         }
         if fs::symlink_metadata(&canonical).is_err() {
+            let mut missing: Vec<PathBuf> = canonical
+                .ancestors()
+                .take_while(|a| *a != p.root() && fs::symlink_metadata(a).is_err())
+                .map(Path::to_path_buf)
+                .collect();
+            missing.reverse();
             fs::create_dir_all(&canonical)
                 .with_context(|| format!("creating deny dir {}", canonical.display()))?;
+            created.extend(missing);
         }
     }
-    Ok(())
+    Ok(created)
 }
 
 #[cfg(target_os = "macos")]
@@ -330,7 +377,7 @@ fn sandboxed(
     _cwd: &Path,
     program: &Path,
     args: &[OsString],
-    env: &[(OsString, OsString)],
+    _env: &[(OsString, OsString)],
     tag: &RunTag,
 ) -> Result<(Command, Keep)> {
     use crate::exec_macos::{build_sbpl, tag_rule, SANDBOX_EXEC};
@@ -338,23 +385,9 @@ fn sandboxed(
     let sbpl = build_sbpl(p)? + &tag_rule(&tag.denied, &tag.dir, &bases)?;
     // Preflight: sandbox-exec's own failures (bad policy, sandbox_init
     // refused) exit non-zero without running anything, indistinguishable
-    // from the child's exit code. Prove the policy applies first.
-    let ok = Command::new(SANDBOX_EXEC)
-        .arg("-p")
-        .arg(&sbpl)
-        .arg("--")
-        .arg("/usr/bin/true")
-        .env_clear()
-        .envs(env.iter().cloned())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .status()
-        .with_context(|| format!("running {SANDBOX_EXEC}"))?
-        .success();
-    if !ok {
-        bail!("sandbox-exec could not apply the sandbox profile");
-    }
+    // from the child's exit code. The tracking self-test runs its probe
+    // under this exact policy and needs it to print `ready`, so it proves
+    // the policy applies too (one sandbox-exec start instead of two).
     self_test_tracking(&sbpl, tag)?;
     let mut c = Command::new(SANDBOX_EXEC);
     c.arg("-p").arg(sbpl).arg("--").arg(program).args(args);
@@ -384,7 +417,7 @@ fn self_test_tracking(sbpl: &str, tag: &RunTag) -> Result<()> {
         let out = probe.stdout.take().context("probe stdout")?;
         BufReader::new(out).read_line(&mut line)?;
         if line.trim() != "ready" {
-            bail!("sandbox probe did not start");
+            bail!("sandbox-exec could not apply the sandbox profile (probe did not start)");
         }
         let pid = i32::try_from(probe.id()).context("probe pid out of range")?;
         // SAFETY: getpid cannot fail.
@@ -631,7 +664,7 @@ fn spawn_and_wait(
                     if let Some(sig) = pending_signal() {
                         return Ok(terminated(sig, escaped));
                     }
-                    return Ok(ExecOutcome::Exited(EXIT_TIMEOUT));
+                    return Ok(ExecOutcome::TimedOut);
                 }
                 left.min(tracker.interval())
             }
@@ -648,9 +681,15 @@ fn spawn_and_wait(
     // and kill until quiet (bounded; still finding them is an error).
     // Leftovers get SETTLE_GRACE to exit on their own; then sweep before
     // killing the group, so group members still alive count as escaped.
-    let escaped = tracker
-        .settle(SETTLE_GRACE)
-        .and_then(|()| tracker.kill_until_quiet());
+    // A settle that already saw a validated quiet sweep has met the same
+    // criterion `kill_until_quiet` would check again: skip the second loop.
+    let escaped = tracker.settle(SETTLE_GRACE).and_then(|quiet| {
+        if quiet {
+            Ok(Vec::new())
+        } else {
+            tracker.kill_until_quiet()
+        }
+    });
     kill_group();
     CHILD_PGID.store(0, Ordering::SeqCst);
     let escaped = escaped?;
@@ -695,8 +734,8 @@ impl Tracker {
     fn interval(&self) -> Duration {
         Duration::from_secs(3600)
     }
-    fn settle(&mut self, _grace: Duration) -> Result<()> {
-        Ok(())
+    fn settle(&mut self, _grace: Duration) -> Result<bool> {
+        Ok(true)
     }
     fn kill_until_quiet(&mut self) -> Result<Vec<i32>> {
         Ok(Vec::new())
@@ -808,10 +847,56 @@ mod tests {
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
         let out = scrubbed_env(vars.into_iter(), &p);
         let names: Vec<&str> = out.iter().map(|(k, _)| k.to_str().unwrap()).collect();
-        assert_eq!(names, ["PATH", "HOME", "LANG", "LC_CTYPE", "TERM"]);
+        assert_eq!(
+            names,
+            [
+                "PATH",
+                "HOME",
+                "LANG",
+                "LC_CTYPE",
+                "TERM",
+                "NX_DAEMON",
+                "TURBO_DAEMON",
+                "GRADLE_OPTS"
+            ]
+        );
         let tmp = [(OsString::from("TMPDIR"), scratch.join("t").into_os_string())];
-        assert_eq!(scrubbed_env(tmp.into_iter(), &p).len(), 1);
+        assert_eq!(
+            scrubbed_env(tmp.into_iter(), &p).len(),
+            1 + NO_DAEMON_ENV.len()
+        );
         assert!(is_secret_var("lc_api_key"));
+    }
+
+    #[test]
+    fn cache_dirs_pass_only_inside_scratch_and_daemons_stay_off() {
+        let t = TempDir::new().unwrap();
+        let scratch = fs::canonicalize(t.path()).unwrap();
+        let (_t, p) = profile_with_extra(vec![scratch.clone()]);
+        let inside = scratch.join("cache").into_os_string();
+        let vars = [
+            (OsString::from("XDG_CACHE_HOME"), inside.clone()),
+            (OsString::from("npm_config_cache"), inside.clone()),
+            (OsString::from("XDG_CONFIG_HOME"), inside.clone()),
+            (OsString::from("NX_DAEMON"), OsString::from("true")),
+            (OsString::from("GRADLE_OPTS"), OsString::from("-Dx=1")),
+        ];
+        let out = scrubbed_env(vars.into_iter(), &p);
+        let get = |k: &str| out.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("XDG_CACHE_HOME"), Some(inside.clone()));
+        assert_eq!(get("npm_config_cache"), Some(inside));
+        assert_eq!(get("XDG_CONFIG_HOME"), None);
+        assert_eq!(get("NX_DAEMON"), Some("false".into()));
+        assert_eq!(get("TURBO_DAEMON"), Some("false".into()));
+        assert_eq!(get("GRADLE_OPTS"), Some("-Dorg.gradle.daemon=false".into()));
+        assert_eq!(out.iter().filter(|(n, _)| n == "NX_DAEMON").count(), 1);
+        let outside = [(
+            OsString::from("XDG_CACHE_HOME"),
+            OsString::from("/elsewhere"),
+        )];
+        assert!(scrubbed_env(outside.into_iter(), &p)
+            .iter()
+            .all(|(n, _)| n != "XDG_CACHE_HOME"));
     }
 
     #[test]
@@ -825,8 +910,8 @@ mod tests {
         )];
         let out = scrubbed_env(vars.into_iter(), &p);
         assert_eq!(
-            out,
-            [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))]
+            out[0],
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin"))
         );
     }
 }
