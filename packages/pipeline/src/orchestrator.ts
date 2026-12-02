@@ -89,6 +89,7 @@ import { type EscalationReport, FixLoopController, type RoundState, score } from
 import {
   linkNodeModules,
   type NodeModulesState,
+  nestedLinkPaths,
   nodeModulesTampered,
 } from "./node-modules-guard.js";
 import {
@@ -869,7 +870,7 @@ const nmTampered = async (wt: string, st: State): Promise<boolean> =>
  * sees exactly the tree `git add -A` commits; every removal is recorded for the report.
  */
 async function pruneForGates(wt: string, st: State, sig: { signal?: AbortSignal }): Promise<void> {
-  const removed = await pruneIgnored(wt, sig);
+  const removed = await pruneIgnored(wt, sig, nestedLinkPaths(st.nm));
   if (removed.length === 0) return;
   for (const r of removed) st.removedIgnored.add(r);
   const shown = removed.slice(0, 10).join(", ");

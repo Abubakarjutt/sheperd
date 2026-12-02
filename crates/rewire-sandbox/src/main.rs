@@ -97,6 +97,12 @@ enum Command {
         timeout_ms: Option<u64>,
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// Write one JSON verdict line to this inherited fd (>= 3) before
+        /// exiting, so the caller can tell the command's own exit code from
+        /// the sandbox's (124 timeout, 120 escape/error, 127 not found).
+        /// The fd is close-on-exec at once: the command never inherits it.
+        #[arg(long)]
+        status_fd: Option<i32>,
         #[arg(last = true, required = true, num_args = 1..)]
         cmd: Vec<OsString>,
     },
@@ -131,8 +137,10 @@ enum Outcome {
         canonical: PathBuf,
         rule: String,
     },
-    /// `exec`: exit with this code (the child's, or 124 on timeout).
+    /// `exec`: exit with this code (the child's).
     Exit(u8),
+    /// `exec`: the command ran past `--timeout-ms` and was killed (124).
+    TimedOut,
     /// `exec`: the command could not be resolved.
     NotFound(String),
     /// `exec`: a descendant outlived the command (killed; exit 120).
@@ -173,7 +181,24 @@ fn main() -> ExitCode {
         }
     };
 
-    match run(cli.command) {
+    let mut status = match &cli.command {
+        Command::Exec {
+            status_fd: Some(fd),
+            ..
+        } => match StatusFd::claim(*fd) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("rewire-sandbox: error: {e:#}");
+                return ExitCode::from(EXIT_INTERNAL);
+            }
+        },
+        _ => None,
+    };
+    let outcome = run(cli.command);
+    if let Some(s) = status.as_mut() {
+        s.report(&outcome);
+    }
+    match outcome {
         Ok(Outcome::Done) => ExitCode::SUCCESS,
         Ok(Outcome::Denied { canonical, rule }) => {
             let line = serde_json::json!({ "denied": canonical, "rule": rule });
@@ -181,6 +206,7 @@ fn main() -> ExitCode {
             ExitCode::from(EXIT_DENY)
         }
         Ok(Outcome::Exit(code)) => ExitCode::from(code),
+        Ok(Outcome::TimedOut) => ExitCode::from(exec::EXIT_TIMEOUT),
         Ok(Outcome::NotFound(cmd)) => {
             eprintln!("command not found: {cmd}");
             ExitCode::from(exec::EXIT_NOT_FOUND)
@@ -243,6 +269,7 @@ fn run(cmd: Command) -> Result<Outcome> {
             timeout_ms,
             cwd,
             cmd,
+            status_fd: _,
         } => Ok(
             match exec::run(exec::ExecArgs {
                 profile,
@@ -251,6 +278,7 @@ fn run(cmd: Command) -> Result<Outcome> {
                 cmd,
             })? {
                 exec::ExecOutcome::Exited(c) => Outcome::Exit(c),
+                exec::ExecOutcome::TimedOut => Outcome::TimedOut,
                 exec::ExecOutcome::Denied { canonical, rule } => {
                     Outcome::Denied { canonical, rule }
                 }
@@ -261,6 +289,58 @@ fn run(cmd: Command) -> Result<Outcome> {
                 }
             },
         ),
+    }
+}
+
+/// The `exec --status-fd` channel: the binary's own verdict, out of band
+/// from the command's stdout/stderr and exit code.
+struct StatusFd(fs::File);
+
+impl StatusFd {
+    /// Take ownership of an inherited fd and mark it close-on-exec before
+    /// anything is spawned, so the sandboxed command can never write to it.
+    fn claim(fd: i32) -> Result<StatusFd> {
+        use std::os::fd::FromRawFd;
+        if fd < 3 {
+            bail!("--status-fd must be 3 or higher, got {fd}");
+        }
+        // SAFETY: fcntl on an fd number; failure (EBADF) is checked.
+        let ok = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0;
+        if !ok {
+            bail!("--status-fd {fd} is not an open file descriptor");
+        }
+        // SAFETY: the fd is open (fcntl succeeded) and owned by us from now on.
+        Ok(StatusFd(unsafe { fs::File::from_raw_fd(fd) }))
+    }
+
+    fn report(&mut self, outcome: &Result<Outcome>) {
+        let v = verdict(outcome);
+        // A failed write leaves the caller with no verdict, which it treats
+        // as an internal failure (fail closed).
+        let _ = writeln!(self.0, "{v}");
+        let _ = self.0.flush();
+    }
+}
+
+/// The verdict line for an outcome. On Linux the command's exit code comes
+/// through bwrap from the in-namespace reaper, which reports an escape as
+/// exit 120 (see `reap.rs`); such a 120 is flagged `reaper` so the caller
+/// also checks stderr for the reaper's `sandbox: escaped descendant` line.
+fn verdict(outcome: &Result<Outcome>) -> serde_json::Value {
+    use serde_json::json;
+    match outcome {
+        Ok(Outcome::Exit(c)) if cfg!(target_os = "linux") && *c == EXIT_INTERNAL => {
+            json!({ "verdict": "exit", "code": c, "reaper": true })
+        }
+        Ok(Outcome::Exit(c)) => json!({ "verdict": "exit", "code": c }),
+        Ok(Outcome::TimedOut) => json!({ "verdict": "timeout" }),
+        Ok(Outcome::NotFound(_)) => json!({ "verdict": "not_found" }),
+        Ok(Outcome::Escaped(pid)) => json!({ "verdict": "escaped", "pid": pid }),
+        Ok(Outcome::Terminated { signal, escaped }) => {
+            json!({ "verdict": "terminated", "signal": signal, "escaped": escaped })
+        }
+        Ok(Outcome::Denied { .. }) => json!({ "verdict": "denied" }),
+        Ok(Outcome::Done) | Err(_) => json!({ "verdict": "error" }),
     }
 }
 

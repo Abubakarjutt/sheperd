@@ -19,6 +19,22 @@ test("every canonical config file pattern is a protected glob (S40)", () => {
   }
 });
 
+test("files that later run code on the host are protected (hooks, editor tasks, devcontainers)", () => {
+  for (const g of [
+    "**/.husky/**",
+    "**/.githooks/**",
+    "**/lefthook*.yml",
+    "**/.pre-commit-config.yaml",
+    "**/.vscode/**",
+    "**/.devcontainer/**",
+    "**/.devcontainer.json",
+    "**/.gitmodules",
+  ]) {
+    expect(DEFAULT_POLICY.protectedGlobs).toContain(g);
+  }
+  expect(DEFAULT_POLICY.credentialDenyGlobs).toContain("~/.yarnrc*");
+});
+
 test("the mise globs do not protect an ordinary source directory named mise", () => {
   expect(DEFAULT_POLICY.protectedGlobs).not.toContain("**/mise/**");
 });

@@ -240,14 +240,17 @@ test("oversize tool result is dropped, task survives, notice present", async () 
       call("read", { path: "big" }),
       call("read", { path: "big" }),
       call("read", { path: "big" }),
+      call("read", { path: "big" }),
+      call("read", { path: "big" }),
       text("done"),
       text(contractJson()),
     ],
     undefined,
-    readClient("é".repeat(150_000)),
+    // `read` pages at about 48 KB, so six full pages overflow the 200 KB exploration cap.
+    readClient(`${"é".repeat(1500)}\n`.repeat(200)),
   );
   await run();
-  const req = provider.requests[5];
+  const req = provider.requests[7];
   const content = req?.messages[0]?.content ?? "";
   expect(content).toContain("# Task\nadd a thing");
   expect(content).toContain("[tool result dropped");

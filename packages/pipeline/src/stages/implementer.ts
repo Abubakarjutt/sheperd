@@ -24,7 +24,12 @@ import { type ContextBudget, runAgent } from "@rewire/loop";
 import type { TsPack } from "@rewire/pack-typescript";
 import type { Policy } from "@rewire/policy";
 import type { ChatRequest, ChatResponse, ModelRef, Provider, StopReason } from "@rewire/providers";
-import { type CapabilityProfile, profileFor, SandboxClient } from "@rewire/sandbox";
+import {
+  type CapabilityProfile,
+  type ClientOptions,
+  profileFor,
+  SandboxClient,
+} from "@rewire/sandbox";
 import type { SkillSet } from "@rewire/skills";
 import { CODE_NOTICE, type CodeAccess, createTools, type WebAccess } from "@rewire/tools";
 import { withNotes } from "../agents-notes.js";
@@ -253,14 +258,21 @@ async function run(
 ): Promise<ImplementerResult> {
   const { policy, worktree } = input;
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), "rewire-implementer-")));
+  // The agent's own writable temp/cache dir (TMPDIR, XDG_CACHE_HOME, npm cache), separate from
+  // the gates' scratch so nothing the agent leaves there is read by a gate.
+  const agentScratch = realpathSync(mkdtempSync(join(tmpdir(), "rewire-implementer-agent-")));
   const owned: SandboxClient[] = [];
-  const build = (profile: CapabilityProfile): SandboxClient => {
-    const c = input.clientFactory ? input.clientFactory(profile) : new SandboxClient(profile);
+  const build = (profile: CapabilityProfile, opts?: ClientOptions): SandboxClient => {
+    const c = input.clientFactory
+      ? input.clientFactory(profile)
+      : new SandboxClient(profile, undefined, opts);
     owned.push(c);
     return c;
   };
   try {
-    const agentClient = input.client ?? build(profileFor(STAGE, worktree, policy, scratch));
+    const agentClient =
+      input.client ??
+      build(profileFor(STAGE, worktree, policy, agentScratch), { tmpdirInScratch: true });
     const verifyClient = build(profileFor("verify", worktree, policy, scratch));
     const ctx: GateContext = {
       worktree,
@@ -286,10 +298,12 @@ async function run(
         // one failed disposal must not skip the rest
       }
     }
-    try {
-      rmSync(scratch, { recursive: true, force: true });
-    } catch {
-      // best effort
+    for (const dir of [scratch, agentScratch]) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // best effort
+      }
     }
   }
 }

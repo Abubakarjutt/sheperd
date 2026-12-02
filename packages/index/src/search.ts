@@ -12,7 +12,7 @@ import {
   sourcesOf,
   View,
 } from "./rank.js";
-import { rgDeniedOnly } from "./rg.js";
+import { RG_SCOPE_ARGS, rgDeniedOnly } from "./rg.js";
 
 /** At most this many results; `total` says how many matched. */
 export const MAX_SEARCH_RESULTS = 30;
@@ -337,6 +337,7 @@ async function textHits(view: View, q: string, t: TextSearch): Promise<Scored[] 
     String(RG_MAX_PER_FILE),
     "--max-filesize",
     "1M",
+    ...RG_SCOPE_ARGS,
     "-e",
     q,
     "--",

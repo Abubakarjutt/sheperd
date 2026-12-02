@@ -10,18 +10,25 @@ const isTopNodeModules = (entry: string): boolean => entry.replace(/\/+$/, "") =
 
 /**
  * R38: delete every ignored untracked entry in the worktree except the top-level node_modules
- * link, so the gates see exactly what `git add -A` will commit. Trusted TS on the host (never
+ * link and the nested node_modules links in `keep`, so the gates see exactly what `git add -A`
+ * will commit. Trusted TS on the host (never
  * the sandbox). Returns the removed entries (worktree-relative, directories with a trailing
  * `/`). An entry whose parent no longer resolves inside the worktree (a directory swapped for a
  * symlink after listing) is refused with `stage_error`-class `tree_unsafe` rather than followed.
  */
-export async function pruneIgnored(worktree: string, sig: Sig = {}): Promise<string[]> {
+export async function pruneIgnored(
+  worktree: string,
+  sig: Sig = {},
+  keep: ReadonlySet<string> = new Set(),
+): Promise<string[]> {
   const out = await trustedGitOk(
     worktree,
     ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
     sig,
   );
-  const entries = out.split("\0").filter((e) => e !== "" && !isTopNodeModules(e));
+  const entries = out
+    .split("\0")
+    .filter((e) => e !== "" && !isTopNodeModules(e) && !keep.has(e.replace(/\/+$/, "")));
   if (entries.length === 0) return [];
   const root = await realpath(worktree);
   const removed: string[] = [];

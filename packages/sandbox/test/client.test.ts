@@ -116,12 +116,17 @@ test.skipIf(!mac)(
       pyfile,
       `import os,time\nif os.fork()==0:\n    os.setsid()\n    open(${JSON.stringify(pidfile)},"w").write(str(os.getpid()))\n    time.sleep(30)\n    os._exit(0)\n`,
     );
-    await expect(
-      c.exec(["sh", "-c", `python3 ${pyfile} & sleep 1; yes | head -c 5000000`], {
+    // The capped run comes back with head + tail (#9), or as an escape for the detached child.
+    const r = await c
+      .exec(["sh", "-c", `python3 ${pyfile} & sleep 1; yes | head -c 5000000`], {
         timeoutMs: 20000,
         cwd: root,
-      }),
-    ).rejects.toMatchObject({ code: "sandbox_unavailable" });
+      })
+      .catch((e: unknown) => e);
+    expect(
+      (r as { outputCapped?: boolean }).outputCapped === true ||
+        (r as { code?: string }).code === "sandbox_escape",
+    ).toBe(true);
     const pid = Number(readFileSync(pidfile, "utf8"));
     await new Promise((r) => setTimeout(r, 300));
     let alive = true;
@@ -134,6 +139,59 @@ test.skipIf(!mac)(
     expect(alive).toBe(false);
   },
 );
+
+test("implementer bash has a temp and cache dir in its scratch (#4), never in the worktree", async () => {
+  const root = tmp();
+  const scratch = tmp("rewire-scratch-");
+  const c = new SandboxClient(profileFor("implementer", root, DEFAULT_POLICY, scratch), undefined, {
+    tmpdirInScratch: true,
+  });
+  const r = await c.exec(
+    [
+      "sh",
+      "-c",
+      'f=$(mktemp) && echo ok > "$f" && cat "$f" && mkdir -p "$XDG_CACHE_HOME/x" && echo "$npm_config_cache"',
+    ],
+    { timeoutMs: 10000 },
+  );
+  expect(r.exitCode, r.stderr).toBe(0);
+  expect(r.stdout).toContain("ok\n");
+  expect(r.stdout).toContain(scratch);
+  // Test files stay write-denied.
+  const denied = await c.exec(["sh", "-c", "echo x > a.test.ts"], { timeoutMs: 10000 });
+  expect(denied.exitCode).not.toBe(0);
+  expect(existsSync(join(root, "a.test.ts"))).toBe(false);
+});
+
+test("a worktree's repo git config and rewire data are not readable from the implementer", async () => {
+  const repo = tmp();
+  mkdirSync(join(repo, ".git"), { recursive: true });
+  writeFileSync(join(repo, ".git", "config"), "url = https://u:TOKEN@x/y.git\n");
+  mkdirSync(join(repo, ".rewire", "sessions"), { recursive: true });
+  writeFileSync(join(repo, ".rewire", "sessions", "s.jsonl"), "TRANSCRIPT\n");
+  const wt = join(repo, ".rewire", "worktrees", "r1");
+  mkdirSync(wt, { recursive: true });
+  const c = new SandboxClient(
+    profileFor("implementer", wt, DEFAULT_POLICY, tmp("rewire-scratch-")),
+  );
+  const r = await c.exec(
+    ["sh", "-c", "cat ../../../.git/config; cat ../../sessions/s.jsonl; true"],
+    { timeoutMs: 10000 },
+  );
+  expect(r.stdout).not.toContain("TOKEN");
+  expect(r.stdout).not.toContain("TRANSCRIPT");
+  await expect(c.read(join(repo, ".git", "config"))).rejects.toMatchObject({
+    code: "path_protected",
+  });
+});
+
+test("a command's own exit 124 and 120 come back as plain exit codes", async () => {
+  const { root, c } = setup("chat");
+  const r124 = await c.exec(["sh", "-c", "echo hi; exit 124"], { timeoutMs: 10000, cwd: root });
+  expect(r124).toMatchObject({ exitCode: 124, timedOut: false, stdout: "hi\n" });
+  const r120 = await c.exec(["sh", "-c", "echo hi; exit 120"], { timeoutMs: 10000, cwd: root });
+  expect(r120).toMatchObject({ exitCode: 120, stdout: "hi\n" });
+});
 
 test("chat profile: exec cannot write the root but can write scratch", async () => {
   const { root, scratch, c } = setup("chat");

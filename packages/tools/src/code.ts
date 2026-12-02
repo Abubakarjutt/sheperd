@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { RewireError, redact, sanitizeTerminal } from "@rewire/core";
 import {
   type CodeIndex,
@@ -132,6 +132,40 @@ function unavailable(e: unknown): ToolResult {
   return fail(`code index unavailable: ${why}. Use read, grep and find instead.`);
 }
 
+/**
+ * Indexes whose root only the agent tools built over them change (a run worktree: the pipeline
+ * only touches it between stages, and every stage builds its tools anew). For those, a refresh
+ * is skipped while nothing wrote since the last complete one (#12): the file list, contents and
+ * the sandbox binary's verdicts cannot have changed, so the last pass is still the answer. Any
+ * write, edit or bash call, new tools (a new stage) or {@link CLEAN_TTL_MS} end the window.
+ * Not for a repo the user edits (the chat's shared index): that always refreshes.
+ */
+const ownWrites = new WeakSet<CodeIndex>();
+const cleanSince = new WeakMap<CodeIndex, number>();
+export const CLEAN_TTL_MS = 60_000;
+
+/** Something may have written the index's root: the next code tool refreshes. */
+export function markIndexDirty(index: CodeIndex): void {
+  cleanSince.delete(index);
+}
+
+/** `index.refresh`, skipped inside a clean window of an own-writes index. */
+export async function refreshIndex(
+  index: CodeIndex,
+  signal: AbortSignal | undefined,
+): Promise<RefreshResult> {
+  const since = cleanSince.get(index);
+  if (since !== undefined && Date.now() - since < CLEAN_TTL_MS) {
+    return { indexed: index.files().length, changed: 0, removed: 0, partial: false };
+  }
+  const started = Date.now();
+  const r = await index.refresh(signal);
+  // Clean from when the pass started: a write during it (none can happen while the agent waits
+  // on this call) would have marked the index dirty after this point anyway.
+  if (ownWrites.has(index) && !r.partial) cleanSince.set(index, started);
+  return r;
+}
+
 /** Refresh, or a tool result saying why not. A partial build adds a note. */
 async function fresh(
   index: CodeIndex,
@@ -139,8 +173,9 @@ async function fresh(
 ): Promise<{ ok: true; note: string } | { ok: false; result: ToolResult }> {
   let r: RefreshResult;
   try {
-    r = await index.refresh(signal);
+    r = await refreshIndex(index, signal);
   } catch (e) {
+    markIndexDirty(index);
     return { ok: false, result: unavailable(e) };
   }
   const note = r.partial
@@ -524,7 +559,15 @@ export async function worktreeCodeIndex(
   } catch {
     real = worktree;
   }
-  const index = openIndex(real, { policy, storeDir });
+  // A run worktree (`<repo>/.rewire/worktrees/<id>`) starts from the repo's own records: the
+  // content mostly matches, so most files need no parse (#12).
+  const wt = dirname(real);
+  const seed =
+    basename(wt) === "worktrees" && basename(dirname(wt)) === ".rewire"
+      ? { dir: join(dirname(dirname(wt)), ".rewire", "index"), root: dirname(dirname(wt)) }
+      : undefined;
+  const index = openIndex(real, { policy, storeDir, ...(seed ? { seed } : {}) });
+  ownWrites.add(index);
   return {
     index,
     async dispose() {

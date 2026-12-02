@@ -1,12 +1,12 @@
 import { RewireError } from "@rewire/core";
 import type { AgentTool } from "@rewire/loop";
 import type { Policy } from "@rewire/policy";
-import type { SandboxClient } from "@rewire/sandbox";
+import { type SandboxClient, SandboxEscapeError } from "@rewire/sandbox";
 import { evaluateBashCommand } from "./commands.js";
 import { capOutput, errorResult, fail, intArg, strArg, type ToolContext } from "./util.js";
 
 export const DEFAULT_BASH_TIMEOUT_MS = 120_000;
-/** Bounds for a model-chosen timeout (row 49): tools ignore the run's abort, so this caps a call. */
+/** Bounds for a model-chosen timeout (row 49); an abort of the run also stops the command. */
 export const MIN_BASH_TIMEOUT_MS = 1_000;
 export const MAX_BASH_TIMEOUT_MS = 600_000;
 /** The shell is pinned to an absolute path (#25), never resolved through PATH. */
@@ -30,7 +30,7 @@ export function bashTool(client: SandboxClient, policy: Policy, ctx: ToolContext
         required: ["command"],
       },
     },
-    async execute(args) {
+    async execute(args, signal) {
       const command = strArg(args, "command");
       if (command === undefined) return fail("command is required");
       const timeoutMs = Math.min(
@@ -41,21 +41,36 @@ export function bashTool(client: SandboxClient, policy: Policy, ctx: ToolContext
       const verdict = evaluateBashCommand(policy, command);
       if (verdict.forbidden) return fail(`command not allowed: ${verdict.message}`);
       try {
-        const r = await client.exec([SHELL, "-c", command], { timeoutMs });
-        const parts: string[] = [];
-        if (r.stdout) parts.push(`stdout:\n${r.stdout.replace(/\n$/, "")}`);
-        if (r.stderr) parts.push(`stderr:\n${r.stderr.replace(/\n$/, "")}`);
+        // The run's abort reaches the binary, which kills and sweeps the command's processes.
+        const r = await client.exec([SHELL, "-c", command], {
+          timeoutMs,
+          ...(signal ? { signal } : {}),
+        });
+        const parts = outputParts(r.stdout, r.stderr);
         if (r.timedOut) parts.push(`timed out after ${timeoutMs}ms`);
+        if (r.outputCapped) parts.push("output too large: the command was stopped");
         parts.push(`exit code ${r.exitCode}`);
         return { content: capOutput(parts.join("\n")), isError: r.exitCode !== 0 };
       } catch (e) {
+        if (e instanceof RewireError && e.code === "exec_aborted") {
+          return fail("command stopped: the run was aborted");
+        }
         if (e instanceof RewireError && e.code === "sandbox_escape") {
-          return fail(
+          const out = e instanceof SandboxEscapeError ? outputParts(e.stdout, e.stderr) : [];
+          out.push(
             `background processes are not allowed: a process outlived the command and the run was killed (${e.message}). The action did not complete cleanly.`,
           );
+          return fail(capOutput(out.join("\n")));
         }
         return errorResult(e, ctx);
       }
     },
   };
+}
+
+function outputParts(stdout: string, stderr: string): string[] {
+  const parts: string[] = [];
+  if (stdout) parts.push(`stdout:\n${stdout.replace(/\n$/, "")}`);
+  if (stderr) parts.push(`stderr:\n${stderr.replace(/\n$/, "")}`);
+  return parts;
 }
