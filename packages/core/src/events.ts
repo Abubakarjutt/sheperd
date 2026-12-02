@@ -97,6 +97,16 @@ export const RunEvent = z.discriminatedUnion("type", [
     calls: z.number().int().nonnegative(),
     stages: z.record(z.string(), z.number().int().nonnegative()),
   }),
+  /**
+   * A stage stopped to ask the user (the spec stage's open questions) and is waiting on the
+   * answers; `decided` is set when no one was there and the stage decided them itself.
+   */
+  z.object({
+    ...staged,
+    type: z.literal("clarification_asked"),
+    questions: z.array(z.string()),
+    decided: z.boolean().optional(),
+  }),
   z.object({ ...base, type: z.literal("fix_round"), round: z.number(), score: z.number() }),
   z.object({
     ...base,
