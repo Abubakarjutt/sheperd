@@ -14,6 +14,7 @@ import {
   getModelInfo,
   instrumentProvider,
   MIN_OLLAMA_VERSION,
+  modelThinks,
   normalizeOllamaHost,
   OLLAMA_IDLE_TIMEOUT_MS,
   OLLAMA_TIMEOUT_ENV,
@@ -22,6 +23,7 @@ import {
   OllamaTimeoutError,
   ollamaChatTimeoutMs,
   probeOllama,
+  resetThinkingCache,
   resolveOllamaKeepAlive,
   resolveOllamaTimeout,
 } from "../src/index.js";
@@ -371,6 +373,40 @@ describe("OllamaProvider", () => {
     const p = createProvider(ref, { OLLAMA_HOST: hostPort });
     await p.chat({ model: "tiny:1b", system: "s", messages: [], maxTokens: 5 });
     expect(chats()).toBe(1);
+  });
+  test("reasoning is sent as reasoning_effort only to a model with the thinking capability", async () => {
+    resetThinkingCache();
+    const p = new OllamaProvider(base);
+    const r = { model: "tiny:1b", system: "s", messages: [], maxTokens: 5 };
+    await p.chat({ ...r, reasoning: "low" });
+    expect(chatBodies[0]).not.toHaveProperty("reasoning_effort");
+    resetThinkingCache();
+    mock.capabilities = ["completion", "tools", "thinking"];
+    await p.chat({ ...r, reasoning: "low" });
+    await p.chat({ ...r, reasoning: "off" });
+    await p.chat(r);
+    expect(chatBodies[1]).toMatchObject({ reasoning_effort: "low" });
+    expect(chatBodies[2]).toMatchObject({ reasoning_effort: "none" });
+    expect(chatBodies[3]).not.toHaveProperty("reasoning_effort");
+    // The capability is asked once per model, not per call.
+    expect(hits["/api/show"]).toBe(2);
+    resetThinkingCache();
+    mock.showStatus = 500;
+    await p.chat({ ...r, reasoning: "high" });
+    expect(chatBodies[4]).not.toHaveProperty("reasoning_effort");
+    resetThinkingCache();
+  });
+  test("modelThinks: Ollama's thinking capability; known reasoning ids elsewhere; Claude only when asked", async () => {
+    resetThinkingCache();
+    expect(await modelThinks(ref, { baseUrl: base })).toBe(false);
+    resetThinkingCache();
+    mock.capabilities = ["completion", "thinking"];
+    expect(await modelThinks(ref, { baseUrl: base })).toBe(true);
+    resetThinkingCache();
+    expect(await modelThinks({ provider: "openai", model: "o3-mini" })).toBe(true);
+    expect(await modelThinks({ provider: "openai", model: "gpt-5" })).toBe(true);
+    expect(await modelThinks({ provider: "openai", model: "gpt-4o" })).toBe(false);
+    expect(await modelThinks({ provider: "anthropic", model: "claude-opus-5-5" })).toBe(false);
   });
   test("invalid tool-call arguments come back as an invalid call, never a throw", async () => {
     mock.chat = () => ({

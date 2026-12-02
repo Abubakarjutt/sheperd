@@ -10,6 +10,17 @@ import type { ChatRequest } from "../src/types.js";
 import { type FetchReply, openaiChunks, openaiSSE, scriptedFetch } from "./sse.js";
 
 describe("openai mapping", () => {
+  test("reasoning maps to reasoning_effort; off and unset send none", () => {
+    const req: ChatRequest = { model: "o3", system: "s", maxTokens: 5, messages: [] };
+    expect(toOpenAIParams({ ...req, reasoning: "high" }).reasoning_effort).toBe("high");
+    expect(toOpenAIParams({ ...req, reasoning: "low" }).reasoning_effort).toBe("low");
+    expect(toOpenAIParams({ ...req, reasoning: "off" })).not.toHaveProperty("reasoning_effort");
+    expect(toOpenAIParams(req)).not.toHaveProperty("reasoning_effort");
+    expect(toOpenAIParams(req, { reasoningEffort: "none" }).reasoning_effort).toBe("none");
+    expect(
+      toOpenAIParams({ ...req, reasoning: "high" }, { reasoningEffort: null }),
+    ).not.toHaveProperty("reasoning_effort");
+  });
   test("usage reports the cached part of the prompt when the server says", () => {
     const r = fromOpenAIResponse({
       choices: [{ finish_reason: "stop", message: { content: "x" } }],

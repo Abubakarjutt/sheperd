@@ -1,6 +1,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { RewireError } from "@rewire/core";
 import { providerError, streamCallbackFailed } from "./errors.js";
+import { ANTHROPIC_THINKING_BUDGET } from "./reasoning.js";
 import type { ChatRequest, ChatResponse, Provider, StopReason, ToolCall, Usage } from "./types.js";
 
 type CacheControl = { cache_control?: { type: "ephemeral" } };
@@ -54,7 +55,19 @@ export type AnthropicParamOptions = {
   cache?: boolean;
 };
 
+/** The thinking and redacted_thinking blocks among `blocks` (opaque, as the API sent them). */
+function reasoningOf(blocks: unknown[] | undefined): Block[] {
+  return (blocks ?? []).filter(
+    (b): b is Block =>
+      typeof b === "object" &&
+      b !== null &&
+      ((b as { type?: unknown }).type === "thinking" ||
+        (b as { type?: unknown }).type === "redacted_thinking"),
+  );
+}
+
 export function toAnthropicParams(req: ChatRequest, opts: AnthropicParamOptions = {}) {
+  const thinking = req.reasoning !== undefined && req.reasoning !== "off";
   const messages: AMessage[] = [];
   for (const m of req.messages) {
     if (m.role === "tool") {
@@ -74,7 +87,8 @@ export function toAnthropicParams(req: ChatRequest, opts: AnthropicParamOptions 
         messages.push({ role: "user", content: [block] });
       }
     } else if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
-      const content: Block[] = [];
+      // With thinking on, a tool-using turn's thinking blocks go back first, unchanged.
+      const content: Block[] = thinking ? reasoningOf(m.reasoningBlocks) : [];
       if (m.content !== "") content.push({ type: "text", text: m.content });
       for (const c of m.toolCalls) {
         content.push({ type: "tool_use", id: c.id, name: c.name, input: c.arguments });
@@ -91,7 +105,15 @@ export function toAnthropicParams(req: ChatRequest, opts: AnthropicParamOptions 
     messages: AMessage[];
     tools?: { name: string; description: string; input_schema: Record<string, unknown> }[];
     tool_choice?: { type: "none" };
+    thinking?: { type: "enabled"; budget_tokens: number };
   } = { model: req.model, system: req.system, max_tokens: req.maxTokens, messages };
+  if (thinking) {
+    // The budget comes on top of the reply's own cap, so thinking never eats the answer.
+    const budget =
+      ANTHROPIC_THINKING_BUDGET[req.reasoning as keyof typeof ANTHROPIC_THINKING_BUDGET];
+    params.thinking = { type: "enabled", budget_tokens: budget };
+    params.max_tokens = req.maxTokens + budget;
+  }
   if (req.tools && req.tools.length > 0) {
     params.tools = req.tools.map((t) => ({
       name: t.name,
@@ -149,8 +171,11 @@ function anthropicUsage(u: AResponse["usage"]): Usage {
 export function fromAnthropicResponse(resp: AResponse): ChatResponse {
   let text = "";
   const toolCalls: ToolCall[] = [];
+  const reasoningBlocks: unknown[] = [];
   for (const b of resp.content) {
-    if (b.type === "text" && typeof b.text === "string") {
+    if (b.type === "thinking" || b.type === "redacted_thinking") {
+      reasoningBlocks.push({ ...b });
+    } else if (b.type === "text" && typeof b.text === "string") {
       text += b.text;
     } else if (b.type === "tool_use") {
       const input = b.input;
@@ -168,7 +193,7 @@ export function fromAnthropicResponse(resp: AResponse): ChatResponse {
     }
   }
   return {
-    message: { text, toolCalls },
+    message: { text, toolCalls, ...(reasoningBlocks.length > 0 ? { reasoningBlocks } : {}) },
     stopReason: mapAnthropicStopReason(resp.stop_reason),
     usage: anthropicUsage(resp.usage),
   };

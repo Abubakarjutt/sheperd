@@ -29,6 +29,11 @@ export type OpenAIParamOptions = {
    * OpenAI-compatible docs do not list `tool_choice`).
    */
   dropToolsForNone?: boolean;
+  /**
+   * The `reasoning_effort` field: a value to send, null for none, undefined for the default
+   * mapping of `ChatRequest.reasoning` (its level; `off` sends nothing).
+   */
+  reasoningEffort?: string | null;
 };
 
 export function toOpenAIParams(req: ChatRequest, opts: OpenAIParamOptions = {}) {
@@ -63,9 +68,17 @@ export function toOpenAIParams(req: ChatRequest, opts: OpenAIParamOptions = {}) 
       function: { name: string; description: string; parameters: Record<string, unknown> };
     }[];
     tool_choice?: "none";
+    reasoning_effort?: string;
   } = { model: req.model, messages };
   if (opts.maxTokensField === "max_tokens") params.max_tokens = req.maxTokens;
   else params.max_completion_tokens = req.maxTokens;
+  const effort =
+    opts.reasoningEffort !== undefined
+      ? opts.reasoningEffort
+      : req.reasoning !== undefined && req.reasoning !== "off"
+        ? req.reasoning
+        : null;
+  if (effort !== null) params.reasoning_effort = effort;
   if (req.tools && req.tools.length > 0 && !(req.toolChoice === "none" && opts.dropToolsForNone)) {
     params.tools = req.tools.map((t) => ({
       type: "function" as const,

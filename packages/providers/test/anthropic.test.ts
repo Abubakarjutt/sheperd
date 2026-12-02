@@ -6,6 +6,7 @@ import {
   mapAnthropicStopReason,
   toAnthropicParams,
 } from "../src/anthropic.js";
+import { ANTHROPIC_THINKING_BUDGET } from "../src/reasoning.js";
 import type { ChatRequest } from "../src/types.js";
 import { anthropicEvents, anthropicSSE, type FetchReply, scriptedFetch } from "./sse.js";
 
@@ -118,6 +119,61 @@ describe("anthropic prompt caching", () => {
     const r = await p.chat({ ...req, maxTokens: 32_000 });
     expect([created, streamed]).toEqual([1, 1]);
     expect(r.message.text).toBe("ok");
+  });
+});
+
+describe("anthropic thinking", () => {
+  const thinkingBlock = { type: "thinking", thinking: "hmm", signature: "sig" };
+  test("reasoning enables thinking with its budget on top of max_tokens; off and unset do not", () => {
+    const req: ChatRequest = { model: "m", system: "s", maxTokens: 8192, messages: [] };
+    const p = toAnthropicParams({ ...req, reasoning: "medium" });
+    expect(p.thinking).toEqual({
+      type: "enabled",
+      budget_tokens: ANTHROPIC_THINKING_BUDGET.medium,
+    });
+    expect(p.max_tokens).toBe(8192 + ANTHROPIC_THINKING_BUDGET.medium);
+    expect(toAnthropicParams({ ...req, reasoning: "off" })).not.toHaveProperty("thinking");
+    expect(toAnthropicParams(req)).not.toHaveProperty("thinking");
+    expect(toAnthropicParams(req).max_tokens).toBe(8192);
+  });
+  test("thinking blocks come back in reasoningBlocks and go first in the tool turn they belong to", () => {
+    const r = fromAnthropicResponse({
+      content: [
+        thinkingBlock,
+        { type: "redacted_thinking", data: "x" },
+        { type: "tool_use", id: "a", name: "t", input: {} },
+      ],
+      stop_reason: "tool_use",
+    });
+    expect(r.message.reasoningBlocks).toEqual([
+      thinkingBlock,
+      { type: "redacted_thinking", data: "x" },
+    ]);
+    const messages = [
+      { role: "user" as const, content: "go" },
+      {
+        role: "assistant" as const,
+        content: "",
+        toolCalls: r.message.toolCalls,
+        reasoningBlocks: r.message.reasoningBlocks,
+      },
+      { role: "tool" as const, content: "ok", toolCallId: "a" },
+    ];
+    const on = toAnthropicParams({
+      model: "m",
+      system: "s",
+      maxTokens: 10,
+      messages,
+      reasoning: "low",
+    });
+    expect(on.messages[1]?.content).toEqual([
+      thinkingBlock,
+      { type: "redacted_thinking", data: "x" },
+      { type: "tool_use", id: "a", name: "t", input: {} },
+    ]);
+    // Without thinking on, the blocks are not sent.
+    const off = toAnthropicParams({ model: "m", system: "s", maxTokens: 10, messages });
+    expect(off.messages[1]?.content).toEqual([{ type: "tool_use", id: "a", name: "t", input: {} }]);
   });
 });
 

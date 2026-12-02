@@ -298,6 +298,36 @@ export async function showOllamaModel(baseUrl: string, model: string): Promise<O
   };
 }
 
+const thinkingCache = new Map<string, Promise<boolean | undefined>>();
+
+/** Forgets cached `thinking` capability answers (tests). */
+export function resetThinkingCache(): void {
+  thinkingCache.clear();
+}
+
+/**
+ * Whether /api/show lists the `thinking` capability for `model`: cached per server and model, and
+ * undefined (not cached) when the server cannot say.
+ */
+export function ollamaCapabilityThinking(
+  baseUrl: string,
+  model: string,
+): Promise<boolean | undefined> {
+  const key = `${baseUrl}\0${model}`;
+  let p = thinkingCache.get(key);
+  if (p === undefined) {
+    p = showOllamaModel(baseUrl, model).then(
+      (s) => s.capabilities.includes("thinking"),
+      () => {
+        thinkingCache.delete(key);
+        return undefined;
+      },
+    );
+    thinkingCache.set(key, p);
+  }
+  return p;
+}
+
 /** The loaded instance of `model` from `/api/ps`, or null when it is not loaded. */
 export async function getLoadedOllamaModel(
   baseUrl: string,
@@ -479,6 +509,14 @@ export class OllamaProvider implements Provider {
       }, ms);
     };
     const signal = req.signal ? AbortSignal.any([req.signal, timer.signal]) : timer.signal;
+    // A think setting goes only to a model with the `thinking` capability: Ollama refuses it
+    // for others. Unknown (an /api/show failure) sends nothing, the server default.
+    let reasoningEffort: string | null = null;
+    if (req.reasoning !== undefined) {
+      if ((await ollamaCapabilityThinking(this.baseUrl, req.model)) === true) {
+        reasoningEffort = req.reasoning === "off" ? "none" : req.reasoning;
+      }
+    }
     const started = Date.now();
     let resp: unknown;
     // Set once a streamed reply has started: a transport failure after that is a dropped request.
@@ -496,6 +534,7 @@ export class OllamaProvider implements Provider {
         toOpenAIStreamParams(req, {
           maxTokensField: "max_tokens",
           dropToolsForNone: true,
+          reasoningEffort,
         }) as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
         { signal, timeout: limit.ms + SDK_TIMEOUT_SLACK_MS },
       );

@@ -167,8 +167,14 @@ export type ChatMessage = {
   content: string;
   toolCalls?: ToolCall[];
   toolCallId?: string;
+  /**
+   * Provider-opaque reasoning blocks of an assistant message, sent back as they came: Anthropic
+   * requires a tool-using turn's thinking blocks (with their signatures) when thinking is on.
+   * Only the provider that wrote them reads them; never shown or logged.
+   */
+  reasoningBlocks?: unknown[];
 };
-export type AssistantMessage = { text: string; toolCalls: ToolCall[] };
+export type AssistantMessage = { text: string; toolCalls: ToolCall[]; reasoningBlocks?: unknown[] };
 export type Usage = {
   /** Every prompt token of the call, cached or not. */
   inputTokens: number;
@@ -195,6 +201,11 @@ export type ChatRequest = {
    */
   toolChoice?: "none";
   maxTokens: number;
+  /**
+   * How much the model may reason first (`ReasoningLevel`; see `REASONING_LEVELS` for the
+   * per-provider mapping). Unset: the provider's own default, and the request is as before.
+   */
+  reasoning?: "off" | "low" | "medium" | "high";
   signal?: AbortSignal;
   /**
    * Optional wall-clock cap for the call; honored by providers that support it (ollama: on a

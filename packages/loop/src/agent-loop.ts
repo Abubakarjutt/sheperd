@@ -346,6 +346,11 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
       content: text === "" && toolCalls.length === 0 ? NO_TEXT : text,
     };
     if (toolCalls.length > 0) assistant.toolCalls = toolCalls.map((c) => storedCall(c, tools));
+    // Opaque to everything but the provider that wrote them (Anthropic thinking blocks, which
+    // must go back with a tool-using turn while thinking is on).
+    if (res.message.reasoningBlocks && res.message.reasoningBlocks.length > 0) {
+      assistant.reasoningBlocks = res.message.reasoningBlocks;
+    }
     messages.push(assistant);
 
     if (lastTurn) {
