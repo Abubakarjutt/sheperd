@@ -383,6 +383,45 @@ describe("lint gate", () => {
     expect(JSON.stringify(r.details)).toContain("bad");
   });
 
+  test("details hold parsed file:line:rule entries; a baseline excuses pre-existing ones", async () => {
+    const { root, ctx } = await makeRepo();
+    const pack = {
+      ...ctx.pack,
+      lintCommand: [
+        "node",
+        "-e",
+        "process.stdout.write(require('fs').readFileSync('lint.txt','utf8')); process.exit(1)",
+      ],
+    };
+    const row = (line: number, msg: string, rule: string) =>
+      `  ${line}:1  error  ${msg}  ${rule}\n`;
+    write(root, "lint.txt", `${root}/src/math.ts\n${row(1, "old problem", "no-old")}`);
+    const base = await lintGate.baseline?.({ ...ctx, pack });
+    expect(base).toMatchObject({ failed: true });
+    const baseline = { lint: base as NonNullable<typeof base> };
+    write(root, "lint.txt", `${root}/src/math.ts\n${row(4, "old problem", "no-old")}`);
+    const same = await lintGate.run({ ...ctx, pack, baseline });
+    expect(same.status).toBe("pass");
+    write(
+      root,
+      "lint.txt",
+      `${root}/src/math.ts\n${row(4, "old problem", "no-old")}${row(9, "new problem", "no-new")}`,
+    );
+    const r = await lintGate.run({ ...ctx, pack, baseline });
+    expect(r.status).toBe("fail");
+    expect(r.summary).toContain("src/math.ts:9:1 no-new new problem");
+    expect((r.details as { diagnostics: unknown[] }).diagnostics).toEqual([
+      {
+        file: "src/math.ts",
+        line: 9,
+        col: 1,
+        severity: "error",
+        rule: "no-new",
+        message: "new problem",
+      },
+    ]);
+  });
+
   test("zero exit passes", async () => {
     const { ctx } = await makeRepo();
     const pack = { ...ctx.pack, lintCommand: ["node", "-e", "0"] };

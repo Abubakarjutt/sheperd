@@ -192,7 +192,8 @@ async function check(ctx: GateContext): Promise<Checked> {
     kind: "ran",
     exitCode,
     diagnostics,
-    unparsed: exitCode !== 0 && diagnostics.length === 0 ? lines.map(normalizeLine) : [],
+    unparsed:
+      exitCode !== 0 && diagnostics.length === 0 ? lines.map((l) => normalizeLine(l, roots)) : [],
     lines,
     projects,
     notes,

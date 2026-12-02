@@ -161,14 +161,18 @@ export function parseLint(
       header = relPath(line.trim(), roots);
       continue;
     }
-    other.push(normalizeLine(line));
+    other.push(normalizeLine(line, roots));
   }
   return { diagnostics, other };
 }
 
 /** A line with digits and the worktree paths taken out, for an order-free fallback comparison. */
-export function normalizeLine(line: string): string {
-  return line
+export function normalizeLine(line: string, roots: readonly string[] = []): string {
+  let out = line;
+  for (const r of [...roots].sort((a, b) => b.length - a.length)) {
+    if (r !== "") out = out.split(r).join("<root>");
+  }
+  return out
     .replace(/\d+(?:\.\d+)?/g, "N")
     .replace(/\s+/g, " ")
     .trim();
