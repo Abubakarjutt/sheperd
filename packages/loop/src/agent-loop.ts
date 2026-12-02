@@ -6,6 +6,7 @@ import {
   DEFAULT_CONTEXT_WINDOW,
   formulaLimit,
   type ToolCall,
+  type Usage,
 } from "@rewire/providers";
 import { fitRequest } from "./context-budget.js";
 import type { AgentTool, RunAgentOptions, RunAgentResult, ToolResult } from "./types.js";
@@ -30,6 +31,27 @@ export const DEFAULT_MAX_TOKENS = 8192;
  * `lengthNudge` and continues; the next one ends the run as a final reply did before.
  */
 export const MAX_LENGTH_CONTINUES = 3;
+
+/**
+ * How many prompt tokens a call had to read rather than take from the server's prefix cache, or
+ * undefined when that is unknown, for the reading speed (#46): a cache hit read in a moment would
+ * otherwise make the model look many times faster than it reads, and the guard would let through
+ * prompts it cannot read in time after the next cache miss. Known when the provider reports its
+ * cache hits; when the request only appended to the previous one (the previous prompt is the
+ * most a cache can hold, so this can only understate the speed); and on a run's first call
+ * without prior history (nothing of it was sent before). After a clearing or with prior history
+ * the cached share is unknown, so the call is not a sample.
+ */
+export function uncachedRead(
+  usage: Usage,
+  prevInput: number | undefined,
+  appendOnly: boolean,
+  fresh: boolean,
+): number | undefined {
+  if (usage.cachedInputTokens !== undefined) return usage.inputTokens - usage.cachedInputTokens;
+  if (prevInput === undefined) return fresh ? usage.inputTokens : undefined;
+  return appendOnly ? usage.inputTokens - prevInput : undefined;
+}
 
 /** With `wrapUp`, the model is told how many calls are left once this many or fewer remain. */
 export const WRAP_UP_TURNS = 3;
@@ -183,9 +205,13 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
   const cleared = new Map<number, string>();
   let window = DEFAULT_CONTEXT_WINDOW;
   let windowReads = 0;
-  // The fastest reading speed this run has shown at least (#46): input tokens over a whole call's
-  // time, which also covers writing the reply, so it never overstates how fast the model reads.
+  // The fastest reading speed this run has shown at least (#46): tokens the model had to read
+  // (`uncachedRead`) over the time to its first output when the call streamed (every Ollama
+  // call), else over the whole call (which includes writing, so it can only understate).
   let readRate: number | undefined;
+  // The previous call's prompt tokens, and whether this request only appended to that prompt.
+  let prevInput: number | undefined;
+  let appendOnly = false;
   const readWindow = async (): Promise<void> => {
     windowReads++;
     try {
@@ -224,6 +250,7 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
           ...(readable !== undefined && readable < limit ? { readable } : {}),
         });
         sent = fit.messages;
+        appendOnly = fit.newly === 0;
         estimated = budget.estimator.estimate(opts.system, sent, specs);
         if (fit.newly > 0) {
           opts.emit({
@@ -252,6 +279,7 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
     let res: ChatResponse;
     turns++;
     const started = Date.now();
+    let firstChunkAt: number | undefined;
     try {
       res = await provider.chat({
         model: opts.model,
@@ -262,6 +290,13 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
         maxTokens,
         ...(signal ? { signal } : {}),
         ...(opts.onText ? { onDelta: opts.onText } : {}),
+        ...(budget?.replyTimeoutMs !== undefined
+          ? {
+              onFirstChunk: () => {
+                firstChunkAt ??= Date.now();
+              },
+            }
+          : {}),
       });
     } catch (e) {
       if (signal?.aborted || (e instanceof RewireError && e.code === "provider_aborted")) {
@@ -271,11 +306,12 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
     }
     if (signal?.aborted) return finish("aborted");
     if (budget) {
-      const secs = (Date.now() - started) / 1000;
-      const read = res.usage.inputTokens;
-      if (Number.isFinite(read) && read >= MIN_RATE_SAMPLE && secs > 0) {
+      const secs = ((firstChunkAt ?? Date.now()) - started) / 1000;
+      const read = uncachedRead(res.usage, prevInput, appendOnly, history.length === 0);
+      if (read !== undefined && Number.isFinite(read) && read >= MIN_RATE_SAMPLE && secs > 0) {
         readRate = Math.max(readRate ?? 0, read / secs);
       }
+      prevInput = res.usage.inputTokens;
       if (estimated !== undefined) {
         try {
           budget.estimator.observe?.(estimated, res.usage.inputTokens);

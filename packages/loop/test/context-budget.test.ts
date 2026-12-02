@@ -2,7 +2,13 @@ import { RunEvent } from "@rewire/core";
 import type { ChatMessage, Provider } from "@rewire/providers";
 import { call, FauxProvider, formulaLimit, text } from "@rewire/providers";
 import { describe, expect, test, vi } from "vitest";
-import { type AgentTool, type ContextBudget, clearedStub, runAgent } from "../src/index.js";
+import {
+  type AgentTool,
+  type ContextBudget,
+  clearedStub,
+  runAgent,
+  uncachedRead,
+} from "../src/index.js";
 
 /** One token per character: sizes in tests read directly as tokens. */
 const chars = {
@@ -188,6 +194,67 @@ describe("runAgent context budget (#42)", () => {
     } finally {
       now.mockRestore();
     }
+  });
+
+  test("reading speed: uncached tokens over the time to the first chunk, not cache hits (#46)", async () => {
+    // Each call: 40 s to its first chunk, 100 s in all; 20,000 prompt tokens of which 18,000
+    // came from the server's prefix cache. Read: 2,000 tokens in 40 s = 50 tokens/s, so a 300 s
+    // reply timeout allows 50 × 0.8 × 300 = 12,000. Counting the cache hit as read (20,000 / 100 s)
+    // would allow 48,000, a prompt the model cannot read in time after a cache miss.
+    let clock = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      const inner = new FauxProvider([...reads(6), text("done")]);
+      const streaming: Provider = {
+        async chat(req) {
+          clock += 40_000;
+          req.onFirstChunk?.();
+          clock += 60_000;
+          const r = await inner.chat(req);
+          return {
+            ...r,
+            usage: { inputTokens: 20_000, outputTokens: 10, cachedInputTokens: 18_000 },
+          };
+        },
+      };
+      const big: AgentTool = {
+        ...bigRead,
+        execute: async (args) => ({
+          content: `${String(args.path)}:${"x".repeat(5000)}`,
+          isError: false,
+        }),
+      };
+      const { done, events } = run(
+        streaming,
+        {
+          window: async () => 200_000,
+          estimator: chars,
+          limit: () => 100_000,
+          replyTimeoutMs: 300_000,
+        },
+        { tools: [big] },
+      );
+      expect((await done).endedBy).toBe("model");
+      const reading = events.filter(
+        (e) => e.type === "context_cleared" && e.reason === "reading_time",
+      );
+      expect(reading[0]).toMatchObject({ limit: 12000 });
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  test("uncachedRead: provider-reported hits, append-only deltas, a fresh first call, else unknown", () => {
+    const u = (inputTokens: number, cachedInputTokens?: number) => ({
+      inputTokens,
+      outputTokens: 1,
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    });
+    expect(uncachedRead(u(1000, 900), 500, false, false)).toBe(100);
+    expect(uncachedRead(u(5000), undefined, false, true)).toBe(5000);
+    expect(uncachedRead(u(5000), undefined, false, false)).toBeUndefined();
+    expect(uncachedRead(u(7000), 5000, true, true)).toBe(2000);
+    expect(uncachedRead(u(7000), 5000, false, true)).toBeUndefined();
   });
 
   test("a failing window read keeps the default; the estimator sees each real count", async () => {
