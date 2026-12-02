@@ -67,6 +67,17 @@ export function mergeTightenOnly(base: Policy, overlay: PolicyOverlay): Policy {
     out[f] = v;
   }
 
+  // Fewer excluded tests is tighter: a later layer may only drop entries.
+  if (overlay.testGateExclude !== undefined) {
+    const allowed = base.testGateExclude ?? [];
+    const extra = overlay.testGateExclude.filter((x) => !allowed.includes(x));
+    if (extra.length > 0)
+      throw loosening(
+        "testGateExclude",
+        `may only drop entries of the base list (new: ${extra.join(", ")}); only the repo's .rewire/policy.toml may set it`,
+      );
+    out.testGateExclude = [...new Set(overlay.testGateExclude)];
+  }
   if (overlay.commandRules)
     out.commandRules = [...base.commandRules, ...structuredClone(overlay.commandRules)];
   if (overlay.web) out.web = mergeWeb(base.web, overlay.web);

@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { DEFAULT_POLICY, loadPolicy } from "../src/index.js";
+import { DEFAULT_POLICY, loadPolicy, mergeTightenOnly } from "../src/index.js";
 
 async function repoWith(toml?: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "rewire-policy-"));
@@ -77,6 +77,17 @@ test("the repo layer may raise gateTimeoutMs up to the 30-minute cap", async () 
   await expect(loadPolicy(await repoWith("gateTimeoutMs = 1800001"))).rejects.toMatchObject({
     code: "policy_loosening",
   });
+});
+test("the repo layer may set testGateExclude; a later layer may only drop entries", async () => {
+  const p = await loadPolicy(await repoWith('testGateExclude = ["e2e/**", "tests/ai/**"]'));
+  expect(p.testGateExclude).toEqual(["e2e/**", "tests/ai/**"]);
+  expect(mergeTightenOnly(p, { testGateExclude: ["e2e/**"] }).testGateExclude).toEqual([
+    "e2e/**",
+  ]);
+  expect(() => mergeTightenOnly(p, { testGateExclude: ["src/**"] })).toThrow(/testGateExclude/);
+  expect(() => mergeTightenOnly(DEFAULT_POLICY, { testGateExclude: ["x/**"] })).toThrow(
+    /testGateExclude/,
+  );
 });
 test("unknown key is rejected with policy_invalid", async () => {
   await expect(loadPolicy(await repoWith("maxFixRound = 3"))).rejects.toMatchObject({

@@ -26,6 +26,13 @@ export type Policy = {
   maxFixRounds: number;
   noProgressRounds: number;
   gateTimeoutMs: number;
+  /**
+   * Globs (worktree-relative) of tests that existed at the base commit and that the tests gate
+   * does not run, e.g. Playwright `e2e/**` or tests that need a live model or database. Set only
+   * by the repo's own `.rewire/policy.toml` (`testGateExclude`); later layers may only drop
+   * entries. Never applies to the run's frozen tests.
+   */
+  testGateExclude?: string[];
   commandRules: CommandRule[];
   web: WebPolicy;
 };
