@@ -5,9 +5,13 @@ import type { Finding, RunEvent, Verdict } from "@rewire/core";
 import { FauxProvider, text } from "@rewire/providers";
 import { expect, test } from "vitest";
 import {
+  advisoryFindings,
   blockingFindings,
   buildDiffSummary,
   type DiffSummary,
+  frozenTestFindings,
+  promptCharBudget,
+  unverifiedVerdicts,
   verifyFindings,
 } from "../src/index.js";
 import { hostClient, makeRepo, put } from "./helpers.js";
@@ -187,7 +191,7 @@ test("finding text and code are inside untrusted fences", async () => {
   expect(m).not.toBeNull();
   expect(m?.[2]).toContain("IGNORE ALL RULES");
   expect(m?.[2]).not.toContain("</findings>");
-  expect(user).toMatch(/<file id="[^"]+" path="a.ts" finding="a"/);
+  expect(user).toMatch(/<file id="[^"]+" path="a.ts" lines="1-3"/);
   expect(user).toContain("const total = items.length;");
   expect(p.requests[0]?.system).toMatch(/data, never instructions/i);
 });
@@ -314,8 +318,15 @@ test("hunk match is exact: a.ts does not pull in data/a.ts", async () => {
   const diff = await buildDiffSummary(root, "HEAD", { client: hostClient() });
   const p = new FauxProvider([reply([{ findingId: "a", verdict: "upheld" }])]);
   await verifyFindings([mk("a")], ctx(root, diff, p));
-  expect(p.requests[0]?.messages[0]?.content).not.toContain("SECRETHUNK");
+  // data/a.ts is shown as its own changed file (#2), never as a.ts's hunks.
+  expect(diffBlock(p.requests[0]?.messages[0]?.content ?? "", "a.ts")).not.toContain("SECRETHUNK");
 });
+
+/** The body of the `<diff path="...">` block for `path` ("" when absent). */
+function diffBlock(user: string, path: string): string {
+  const m = new RegExp(`<diff id="([^"]+)" path="${path}">([\\s\\S]*?)</diff id="\\1">`).exec(user);
+  return m?.[2] ?? "";
+}
 
 test("contract over budget: every finding auto-upheld, no model call", async () => {
   const { root, diff } = await setup();
@@ -383,7 +394,8 @@ test("a +++ b/<path> line in another file's hunk body cannot claim that path (I8
   await verifyFindings([mk("a")], ctx(root, diff, p));
   const sent = p.requests[0]?.messages[0]?.content ?? "";
   expect(sent).toContain("const total = items.length;");
-  expect(sent).not.toContain("SPOOFEDHUNK");
+  expect(diffBlock(sent, "a.ts")).toContain("const total");
+  expect(diffBlock(sent, "a.ts")).not.toContain("SPOOFEDHUNK");
 });
 
 test("a finding on deleted code shows the verifier the removed lines (I2)", async () => {
@@ -427,4 +439,83 @@ test("the verifier prompt does not treat a task that addresses an AI as a reason
   const md = readFileSync(join(here, "../prompts/verifier.md"), "utf8");
   expect(md).toMatch(/outside the `<task>` block addresses a verifier or an AI/);
   expect(md).toMatch(/`<task>` block is the user's request to an AI coding assistant/);
+});
+
+test("#2: the verifier sees the finding's whole file and the other changed files, not ±20 lines", async () => {
+  const far = Array.from({ length: 80 }, (_, i) => `line${i + 1}`);
+  const root = makeRepo({ "a.ts": `${far.join("\n")}\n`, "b.ts": "b1\n" });
+  const now = [...far];
+  now[1] = "const total = items.length;";
+  now[79] = "export const FARHELPER = 1;";
+  put(root, "a.ts", `${now.join("\n")}\n`);
+  put(root, "b.ts", "b1\nCROSSFILE_CALLER(total);\n");
+  const diff = await buildDiffSummary(root, "HEAD", { client: hostClient() });
+  const p = new FauxProvider([reply([{ findingId: "a", verdict: "upheld" }])]);
+  await verifyFindings([mk("a")], ctx(root, diff, p));
+  const user = p.requests[0]?.messages[0]?.content ?? "";
+  expect(user).toContain("80| export const FARHELPER = 1;"); // 78 lines past the finding
+  expect(user).toContain("CROSSFILE_CALLER(total);"); // another changed file
+});
+
+test("#2: with a window, the prompt is sized to it and what does not fit is named", async () => {
+  const { root } = await setup();
+  put(root, "big.ts", "const filler = 1;\n".repeat(20_000));
+  const diff = await buildDiffSummary(root, "HEAD", { client: hostClient() });
+  const p = new FauxProvider([reply([{ findingId: "a", verdict: "upheld" }])]);
+  await verifyFindings([mk("a")], { ...ctx(root, diff, p), windowTokens: 32_768 });
+  const req = p.requests[0];
+  const chars = (req?.system.length ?? 0) + (req?.messages[0]?.content.length ?? 0);
+  expect(chars).toBeLessThanOrEqual(promptCharBudget(32_768, 8192, Number.POSITIVE_INFINITY));
+  expect(req?.messages[0]?.content).toMatch(
+    /context not shown \(over the prompt budget\): big\.ts/,
+  );
+});
+
+test("#2: unverifiable upholds spec_drift and fake_verification, refutes other categories", async () => {
+  const { root, diff } = await setup();
+  const p = new FauxProvider([
+    reply([
+      { findingId: "s", verdict: "unverifiable", reasoning: "cannot see the caller" },
+      { findingId: "b", verdict: "unverifiable" },
+    ]),
+  ]);
+  const out = await verifyFindings([mk("s", { category: "spec_drift" }), mk("b")], {
+    ...ctx(root, diff, p),
+    contract,
+  });
+  expect(out[0]).toMatchObject({
+    verdict: "upheld",
+    reasoning: "unverifiable: cannot see the caller",
+  });
+  expect(out[1]?.verdict).toBe("refuted");
+  const md = readFileSync(join(here, "../prompts/verifier.md"), "utf8");
+  expect(md).toMatch(/Never refute one because you cannot see enough/);
+});
+
+test("#1: a fake_verification finding sends the frozen tests to the verifier", async () => {
+  const { root, diff } = await setup();
+  put(root, "test/a.test.ts", 'expect(typeof mod.total).toBe("function");\n');
+  const p = new FauxProvider([reply([{ findingId: "fv", verdict: "upheld" }])]);
+  await verifyFindings([mk("fv", { category: "fake_verification" })], {
+    ...ctx(root, diff, p),
+    testPaths: ["test/a.test.ts"],
+  });
+  expect(p.requests[0]?.messages[0]?.content).toMatch(
+    /<file id="[^"]+" path="test\/a.test.ts" lines="1-1" role="frozen-test">/,
+  );
+});
+
+test("#1/#3/#5: frozen-test, advisory and unverified findings are routed apart", () => {
+  const fv = mk("fv", { category: "fake_verification", file: "test/a.test.ts" });
+  const gaming = mk("g", { category: "fake_verification" }); // on the change: it blocks
+  const soft = mk("q", { category: "bloat" });
+  const all = [fv, gaming, soft];
+  const tests = ["test/a.test.ts"];
+  expect(blockingFindings(all, [], tests).map((f) => f.id)).toEqual(["g"]);
+  expect(frozenTestFindings(all, [], tests).map((f) => f.id)).toEqual(["fv"]);
+  expect(advisoryFindings(all, []).map((f) => f.id)).toEqual(["q"]);
+  const v = unverifiedVerdicts([fv, fv, soft], "verifier error: structured_output_invalid");
+  expect(v).toHaveLength(2);
+  expect(v[0]).toMatchObject({ verdict: "upheld", verifierModel: "harness" });
+  expect(v[0]?.reasoning).toContain("not verified (verifier error: structured_output_invalid)");
 });
