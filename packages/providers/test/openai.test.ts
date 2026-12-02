@@ -71,40 +71,67 @@ describe("openai mapping", () => {
       usage: { inputTokens: 5, outputTokens: 6 },
     });
   });
-  test.each(["{not json", "[1]", "null", '"s"'])(
-    "bad tool args %s -> provider_bad_tool_args",
+  test.each(["{not json", "[1]", "null", '"s"', ""])(
+    "bad tool args %j: the call is marked invalid with empty arguments, never thrown",
     (args) => {
-      expect(() =>
-        fromOpenAIResponse({
-          choices: [
-            {
-              finish_reason: "tool_calls",
-              message: {
-                content: null,
-                tool_calls: [
-                  { id: "a", type: "function", function: { name: "t", arguments: args } },
-                ],
-              },
+      const r = fromOpenAIResponse({
+        choices: [
+          {
+            finish_reason: "tool_calls",
+            message: {
+              content: null,
+              tool_calls: [{ id: "a", type: "function", function: { name: "t", arguments: args } }],
             },
-          ],
-        }),
-      ).toThrowError(expect.objectContaining({ code: "provider_bad_tool_args" }));
+          },
+        ],
+      });
+      expect(r.message.toolCalls).toEqual([
+        { id: "a", name: "t", arguments: {}, invalid: expect.any(String) },
+      ]);
     },
   );
-  test("empty arguments string is bad too (fail closed)", () => {
-    expect(() =>
+  test("missing, empty and duplicate tool-call ids get stable synthetic ids", () => {
+    const resp = () =>
       fromOpenAIResponse({
         choices: [
           {
             finish_reason: "tool_calls",
             message: {
               content: null,
-              tool_calls: [{ id: "a", type: "function", function: { name: "t", arguments: "" } }],
+              tool_calls: [
+                { id: "", type: "function", function: { name: "t", arguments: "{}" } },
+                {
+                  id: undefined as unknown as string,
+                  type: "function",
+                  function: { name: "t", arguments: '{"a":1}' },
+                },
+                { id: "dup", type: "function", function: { name: "u", arguments: "{}" } },
+                { id: "dup", type: "function", function: { name: "u", arguments: "{}" } },
+              ],
             },
           },
         ],
-      }),
-    ).toThrowError(expect.objectContaining({ code: "provider_bad_tool_args" }));
+      });
+    const ids = resp().message.toolCalls.map((c) => c.id);
+    expect(ids.every((id) => id !== "")).toBe(true);
+    expect(new Set(ids).size).toBe(4);
+    expect(ids[2]).toBe("dup");
+    expect(resp().message.toolCalls.map((c) => c.id)).toEqual(ids);
+    // The ids round-trip: the next request carries them on the calls and their results.
+    const params = toOpenAIParams({
+      model: "m",
+      system: "s",
+      maxTokens: 5,
+      messages: [
+        {
+          role: "assistant",
+          content: "",
+          toolCalls: resp().message.toolCalls.map(({ invalid: _, ...c }) => c),
+        },
+        ...ids.map((id) => ({ role: "tool" as const, content: "r", toolCallId: id })),
+      ],
+    });
+    expect(params.messages.filter((m) => m.role === "tool")).toHaveLength(4);
   });
 });
 
@@ -268,7 +295,7 @@ describe("openai streaming (onDelta)", () => {
     expect(err).toMatchObject({ code: "provider_aborted" });
     expect(deltas).toEqual(["part"]);
   });
-  test("bad tool args in a stream fail closed like the non-streamed path", async () => {
+  test("bad tool args in a stream are marked invalid like the non-streamed path", async () => {
     const { provider } = mk(() => ({
       sse: openaiSSE(
         openaiChunks({
@@ -277,9 +304,10 @@ describe("openai streaming (onDelta)", () => {
         }),
       ),
     }));
-    await expect(provider.chat({ ...req, onDelta: () => {} })).rejects.toMatchObject({
-      code: "provider_bad_tool_args",
-    });
+    const r = await provider.chat({ ...req, onDelta: () => {} });
+    expect(r.message.toolCalls).toEqual([
+      { id: "a", name: "t", arguments: {}, invalid: expect.stringMatching(/not valid JSON/) },
+    ]);
   });
   test("a stream that closes cleanly without a finish reason throws, never resolves", async () => {
     const { provider } = mk(() => ({

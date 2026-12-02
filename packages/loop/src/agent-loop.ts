@@ -21,6 +21,8 @@ const READING_SHARE = 0.8;
 const MIN_READABLE = 8000;
 /** Calls with fewer input tokens say little about reading speed. */
 const MIN_RATE_SAMPLE = 1000;
+/** Turns in a row with only malformed tool calls before the stage fails (`provider_bad_tool_args`). */
+export const MAX_INVALID_ARG_TURNS = 3;
 
 function truncate(content: string): string {
   const buf = Buffer.from(content, "utf8");
@@ -87,7 +89,9 @@ async function runTool(
 }
 
 /** The call as history keeps it: its tool's `storedArguments` in place of the real ones. */
-function storedCall(call: ToolCall, tools: AgentTool[]): ToolCall {
+function storedCall(withMarker: ToolCall, tools: AgentTool[]): ToolCall {
+  const { invalid: _invalid, ...call } = withMarker;
+  if (_invalid !== undefined) return call;
   const owner = tools.find((t) => t.spec.name === call.name);
   if (!owner?.storedArguments) return call;
   let stored: Record<string, unknown> | undefined;
@@ -131,6 +135,7 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
   const usage = { inputTokens: 0, outputTokens: 0 };
   let turns = 0;
   let lastText = "";
+  let invalidTurns = 0;
 
   const finish = (endedBy: RunAgentResult["endedBy"], error?: RewireError): RunAgentResult => ({
     messages,
@@ -286,6 +291,11 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
             content: `Tool call "${call.name}" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.`,
             isError: true,
           };
+        } else if (call.invalid !== undefined) {
+          result = {
+            content: `Tool call "${call.name}" was not executed: ${call.invalid}. Re-issue it with arguments that are one complete JSON object matching the tool's schema; split very large content into smaller calls.`,
+            isError: true,
+          };
         } else {
           const t0 = Date.now();
           result = await runTool(call, tools, hooks, signal);
@@ -317,6 +327,20 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
           summary: `${call.name} ${shown.slice(0, 200)}`,
         });
       }
+      // Malformed arguments go back to the model (above); a model that sends nothing else turn
+      // after turn is not going to recover, so the stage fails as it did before, just later.
+      if (toolCalls.every((c) => c.invalid !== undefined)) {
+        invalidTurns++;
+        if (invalidTurns >= MAX_INVALID_ARG_TURNS) {
+          return finish(
+            "error",
+            new RewireError(
+              "provider_bad_tool_args",
+              `the model sent only tool calls with invalid arguments for ${invalidTurns} turns in a row`,
+            ),
+          );
+        }
+      } else invalidTurns = 0;
       continue;
     }
 

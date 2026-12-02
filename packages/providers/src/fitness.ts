@@ -101,6 +101,12 @@ async function smokeTest(
     return `tool call check failed: expected exactly one tool call, got ${calls.length}`;
   }
   const call = calls[0] as (typeof calls)[number];
+  if (call.invalid !== undefined) {
+    throw new RewireError(
+      "provider_bad_tool_args",
+      `tool call "${call.name}" is malformed: ${call.invalid}`,
+    );
+  }
   if (call.name !== "echo") {
     return `tool call check failed: called "${call.name}" instead of "echo"`;
   }

@@ -150,7 +150,17 @@ export function parseModelRef(s: string): ModelRef {
   return { provider, model };
 }
 
-export type ToolCall = { id: string; name: string; arguments: Record<string, unknown> };
+export type ToolCall = {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  /**
+   * Set (with `arguments` empty) when the model sent arguments that are not a JSON object: why.
+   * The agent loop answers such a call with an error result instead of running it, and never
+   * stores this field in the history.
+   */
+  invalid?: string;
+};
 export type ToolSpec = { name: string; description: string; inputSchema: Record<string, unknown> };
 export type ChatMessage = {
   role: "user" | "assistant" | "tool";

@@ -334,7 +334,7 @@ describe("OllamaProvider", () => {
     await p.chat({ model: "tiny:1b", system: "s", messages: [], maxTokens: 5 });
     expect(chats()).toBe(1);
   });
-  test("invalid tool-call arguments fail closed with provider_bad_tool_args", async () => {
+  test("invalid tool-call arguments come back as an invalid call, never a throw", async () => {
     mock.chat = () => ({
       choices: [
         {
@@ -346,12 +346,10 @@ describe("OllamaProvider", () => {
       ],
     });
     const p = new OllamaProvider(base);
-    await expect(
-      p.chat({ model: "tiny:1b", system: "s", messages: [], maxTokens: 5 }),
-    ).rejects.toMatchObject({
-      code: "provider_bad_tool_args",
-      message: expect.stringContaining("ollama"),
-    });
+    const r = await p.chat({ model: "tiny:1b", system: "s", messages: [], maxTokens: 5 });
+    expect(r.message.toolCalls).toEqual([
+      { id: "c", name: "echo", arguments: {}, invalid: expect.any(String) },
+    ]);
   });
   test("connection failure maps to ollama_unreachable", async () => {
     const p = new OllamaProvider("http://127.0.0.1:1");

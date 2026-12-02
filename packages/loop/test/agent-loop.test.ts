@@ -126,6 +126,40 @@ describe("runAgent", () => {
     );
   });
 
+  test("a call with invalid arguments goes back to the model as an error result", async () => {
+    const bad = {
+      id: "b1",
+      name: "write",
+      arguments: {},
+      invalid: "the arguments are not valid JSON",
+    };
+    const faux = new FauxProvider([{ toolCalls: [bad] }, call("write", { p: 1 }), text("ok")]);
+    const write = mkTool("write");
+    const res = await runAgent(base(faux, [write.tool]));
+    expect(res.endedBy).toBe("model");
+    expect(write.execute).toHaveBeenCalledTimes(1);
+    const sent = faux.requests[1]?.messages ?? [];
+    expect(sent.find((m) => m.role === "tool")?.content).toMatch(
+      /^Tool call "write" was not executed: the arguments are not valid JSON\. Re-issue/,
+    );
+    // The marker never reaches the history.
+    const stored = sent.find((m) => m.role === "assistant")?.toolCalls?.[0];
+    expect(stored).toEqual({ id: "b1", name: "write", arguments: {} });
+  });
+
+  test("only invalid calls for 3 turns in a row fail with provider_bad_tool_args", async () => {
+    const bad = () => ({
+      toolCalls: [
+        { id: "", name: "write", arguments: {}, invalid: "the arguments are not valid JSON" },
+      ],
+    });
+    const faux = new FauxProvider([bad(), bad(), bad(), text("never")]);
+    const res = await runAgent(base(faux, [mkTool("write").tool]));
+    expect(res.endedBy).toBe("error");
+    expect(res.error?.code).toBe("provider_bad_tool_args");
+    expect(faux.requests).toHaveLength(3);
+  });
+
   test("beforeToolCall block returns error result without executing", async () => {
     const faux = new FauxProvider([call("write", {}), text("ok")]);
     const write = mkTool("write");
