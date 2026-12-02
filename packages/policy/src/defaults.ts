@@ -26,6 +26,13 @@ export type Policy = {
   maxFixRounds: number;
   noProgressRounds: number;
   gateTimeoutMs: number;
+  /**
+   * Globs (worktree-relative) of tests that existed at the base commit and that the tests gate
+   * does not run, e.g. Playwright `e2e/**` or tests that need a live model or database. Set only
+   * by the repo's own `.rewire/policy.toml` (`testGateExclude`); later layers may only drop
+   * entries. Never applies to the run's frozen tests.
+   */
+  testGateExclude?: string[];
   commandRules: CommandRule[];
   web: WebPolicy;
 };
@@ -195,7 +202,7 @@ export const DEFAULT_POLICY: Policy = deepFreeze({
     "**/id_rsa*",
     "**/id_ed25519*",
   ],
-  gates: ["frozen-tests", "tsc", "lint", "tests", "semgrep", "gitleaks", "audit"],
+  gates: ["frozen-tests", "tsc", "lint", "tests", "suppressions", "semgrep", "gitleaks", "audit"],
   reviewerMinConfidence: 0.5,
   maxFixRounds: 6,
   noProgressRounds: 2,

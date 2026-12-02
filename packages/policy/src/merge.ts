@@ -6,7 +6,29 @@ import { domainWithin } from "./web.js";
 export type PolicyOverlay = Partial<Omit<Policy, "web">> & { web?: Partial<WebPolicy> };
 
 const ARRAY_FIELDS = ["testGlobs", "protectedGlobs", "credentialDenyGlobs", "gates"] as const;
+/** Built-in gates added after v0.1 policies were written (see the gates merge below). */
+const LATER_GATES: readonly string[] = ["suppressions"];
 const LOWER_ONLY = ["maxFixRounds", "noProgressRounds", "gateTimeoutMs"] as const;
+
+/**
+ * The highest gate timeout any layer may set. The built-in default (300 s) is too low for a large
+ * project's test suite, so the repo's own `.rewire/policy.toml` may raise it up to this cap
+ * (`withRepoGateTimeout`); every later layer may only lower it. A gate that runs out of time is
+ * an `error`, never a pass, so a longer timeout does not loosen verification.
+ */
+export const GATE_TIMEOUT_MAX_MS = 1_800_000;
+
+/**
+ * The repo layer's gate timeout: any positive value up to `GATE_TIMEOUT_MAX_MS`, raising the
+ * built-in default included. Above the cap is `policy_loosening`.
+ */
+export function withRepoGateTimeout(base: Policy, gateTimeoutMs: number): Policy {
+  if (!(gateTimeoutMs > 0))
+    throw loosening("gateTimeoutMs", `must be positive (got ${gateTimeoutMs})`);
+  if (gateTimeoutMs > GATE_TIMEOUT_MAX_MS)
+    throw loosening("gateTimeoutMs", `may not be raised above ${GATE_TIMEOUT_MAX_MS} (30 minutes)`);
+  return { ...structuredClone(base), gateTimeoutMs };
+}
 
 function loosening(field: string, why: string): RewireError {
   return new RewireError("policy_loosening", `policy_loosening: ${field} ${why}`);
@@ -22,7 +44,11 @@ export function mergeTightenOnly(base: Policy, overlay: PolicyOverlay): Policy {
   for (const f of ARRAY_FIELDS) {
     const v = overlay[f];
     if (v === undefined) continue;
-    const missing = base[f].filter((x) => !v.includes(x));
+    // A gate added to the built-ins after a repo wrote its list is kept (the union below), not
+    // read as a removal: an older `gates = [...]` does not name it and must keep loading.
+    const missing = base[f].filter(
+      (x) => !v.includes(x) && !(f === "gates" && LATER_GATES.includes(x)),
+    );
     if (missing.length > 0)
       throw loosening(f, `must be a superset of the base (missing: ${missing.join(", ")})`);
     out[f] = [...new Set([...base[f], ...v])];
@@ -47,6 +73,17 @@ export function mergeTightenOnly(base: Policy, overlay: PolicyOverlay): Policy {
     out[f] = v;
   }
 
+  // Fewer excluded tests is tighter: a later layer may only drop entries.
+  if (overlay.testGateExclude !== undefined) {
+    const allowed = base.testGateExclude ?? [];
+    const extra = overlay.testGateExclude.filter((x) => !allowed.includes(x));
+    if (extra.length > 0)
+      throw loosening(
+        "testGateExclude",
+        `may only drop entries of the base list (new: ${extra.join(", ")}); only the repo's .rewire/policy.toml may set it`,
+      );
+    out.testGateExclude = [...new Set(overlay.testGateExclude)];
+  }
   if (overlay.commandRules)
     out.commandRules = [...base.commandRules, ...structuredClone(overlay.commandRules)];
   if (overlay.web) out.web = mergeWeb(base.web, overlay.web);

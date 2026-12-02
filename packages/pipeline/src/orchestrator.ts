@@ -34,11 +34,13 @@ import {
   auditGate,
   frozenTestsGate,
   type Gate,
+  type GateBaseline,
   type GateContext,
   gitleaksGate,
   lintGate,
   runGates,
   semgrepGate,
+  suppressionsGate,
   testsGate,
   tscGate,
   verifyFrozen,
@@ -86,6 +88,7 @@ import {
   wantsFailureReport,
 } from "./failure-report.js";
 import { type EscalationReport, FixLoopController, type RoundState, score } from "./fix-loop.js";
+import { gateBaselines } from "./gate-baseline.js";
 import {
   linkNodeModules,
   type NodeModulesState,
@@ -119,6 +122,8 @@ export type PipelineSeams = {
   hypothesisTimeoutMs?: number;
   /** Pauses before each model-call retry (#43); default `RETRY_DELAYS_MS`. `[]` turns retries off. */
   retryDelays?: readonly number[];
+  /** Skip the base-commit gate baseline (every gate judges the whole tree). */
+  noGateBaseline?: boolean;
 };
 
 /** What a run shows the user at an approval checkpoint. */
@@ -215,6 +220,7 @@ export const GATE_REGISTRY: Readonly<Record<string, Gate>> = {
   tsc: tscGate,
   lint: lintGate,
   tests: testsGate,
+  suppressions: suppressionsGate,
   semgrep: semgrepGate,
   gitleaks: gitleaksGate,
   audit: auditGate,
@@ -1107,6 +1113,25 @@ async function execute(ctx: Ctx): Promise<void> {
     frozenCommit = (await trustedGitOk(worktree, ["rev-parse", "HEAD"], sig)).trim();
   }
 
+  // What the gates find at the base commit (cached per commit): they fail only on new problems.
+  st.stage = "baseline";
+  const baseline = input.seams?.noGateBaseline
+    ? {}
+    : await gateBaselines({
+        repo,
+        runId,
+        head,
+        policy,
+        pack,
+        gates: policy.gates
+          .map((n) => ({ ...GATE_REGISTRY, ...input.seams?.gates })[n])
+          .filter((g): g is Gate => g !== undefined),
+        build: ctx.build,
+        ...sig,
+        onNote: (note) => st.tried.push(`gate baseline: ${note}`),
+      });
+  checkAbort(ctx);
+
   const controller = new FixLoopController(policy);
   for (let round = 1; ; round++) {
     checkAbort(ctx);
@@ -1127,6 +1152,7 @@ async function execute(ctx: Ctx): Promise<void> {
         ? { feedback: [resumeNote, feedback].filter((f) => f !== undefined).join("\n\n") }
         : {}),
       ...(input.seams?.implementerMaxTurns ? { maxTurns: input.seams.implementerMaxTurns } : {}),
+      gateBaseline: baseline,
       gateGuard: preGate(worktree, st, sig),
       ...(input.skills ? { skills: input.skills } : {}),
       ...(input.agentsNotes ? { agentsNotes: input.agentsNotes } : {}),
@@ -1143,7 +1169,7 @@ async function execute(ctx: Ctx): Promise<void> {
     }
 
     st.stage = "gates";
-    const gates = await runAllGates(ctx, { worktree, head, pack, contract, manifest });
+    const gates = await runAllGates(ctx, { worktree, head, pack, contract, manifest, baseline });
     st.gates = gates;
     checkAbort(ctx);
 
@@ -1316,6 +1342,7 @@ async function runAllGates(
     pack: TsPack;
     contract: Contract;
     manifest: FrozenTestManifest;
+    baseline?: Readonly<Record<string, GateBaseline>>;
   },
 ): Promise<GateResult[]> {
   const { policy, signal } = ctx.input;
@@ -1400,6 +1427,7 @@ async function runAllGates(
           policy,
           manifest: a.manifest,
           contract: a.contract,
+          ...(a.baseline ? { baseline: a.baseline } : {}),
           scratch,
           runId: ctx.runId,
           stage: "gates",

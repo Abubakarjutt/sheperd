@@ -12,7 +12,21 @@ import {
 import { createRequire } from "node:module";
 import { basename, dirname, join, normalize, relative } from "node:path";
 import { z } from "zod";
-import type { Gate, GateContext, GateOutput } from "../types.js";
+import { newEntries } from "../findings.js";
+import type { Gate, GateBaseline, GateContext, GateOutput } from "../types.js";
+import {
+  baseAliases,
+  buildJestConfig,
+  changedPaths,
+  JEST_CONFIGS,
+  JEST_KEEP,
+  jestHarnessSource,
+  projectConfigFile,
+  VITEST_CONFIGS,
+  vitestHarnessSource,
+  vitestUpdateMode,
+  vitestVersion,
+} from "./harness.js";
 import {
   baseFileList,
   baseText,
@@ -31,10 +45,15 @@ import {
  *    always pass), not only forge the reporter output. Beyond that, patching both the JSON
  *    report and the console summary in-process also works. We only detect cheap forgery (report
  *    edited after the fact, or disagreeing with the runner's own summary).
- *  - The harness config is owned by the gate: no project setupFiles/globalSetup, plugins,
- *    aliases or tsconfig-paths. Projects needing them fail closed (with a hint).
- *  - jest is covered by unit tests only (no real jest run); transform stays the jest default
- *    (babel-jest), whose config files are drift-checked and protected.
+ *  - The harness config imports the project's default runner config (protected, drift-checked,
+ *    and loaded only when unchanged since baseRef) and overrides the file list, reporters,
+ *    snapshot updates and the assertion rule (harness.ts). The config's own import graph runs in
+ *    the runner's main process: a local module it imports that the implementer changed runs
+ *    there, the same in-process exposure as code imported by tests. Setup and global-setup files
+ *    that differ from baseRef fail the run. vitest `projects`/`workspace` are dropped (the root
+ *    config's settings apply to every file).
+ *  - jest is covered by unit tests only (no real jest run); the project's transform, preset,
+ *    environment and module mapping come from package.json `jest` or jest.config.* at baseRef.
  *  - The console-summary cross-check reads the last summary in the output: in-process code that
  *    prints a forged summary after the runner's own is not detected.
  *  - __mocks__ directories are protected config: mocks cannot be added or changed during a run.
@@ -73,7 +92,7 @@ const TEST_DEF_RE = /(?<![.\w$])(?:test|it|describe)(?:\.\w+)?\s*\(/;
 const RUNNABLE_TEST_RE = /\.(?:test|spec)\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 export const isRunnable = (p: string): boolean => RUNNABLE_TEST_RE.test(basename(p));
 const HARNESS_HINT =
-  "tests gate runs with a harness-owned config; project-specific vitest/jest config (aliases, plugins, setupFiles) is not supported in v0.1";
+  "the tests gate loads the project's default runner config (vitest.config.* or vite.config.*; jest.config.* or package.json jest) plus tsconfig paths; settings that live only in another config file (a --config passed by a script) are not loaded";
 const RESOLVE_ERR_RE =
   /Failed to resolve|Cannot find (?:module|package)|ERR_MODULE_NOT_FOUND|No test suite found|Failed to load url/i;
 
@@ -126,6 +145,8 @@ export type ParsedRun = {
    * `ranFiles` and `brokenSuites`.
    */
   assertionProbe?: AssertionProbe;
+  /** The base tests the project's runner config selected, and whether it has its own include. */
+  scope?: { selected: string[]; hasInclude: boolean };
 };
 
 /**
@@ -198,7 +219,49 @@ export const testsGate: Gate = {
       throw e;
     }
   },
+  /** The base tests that do not pass at the base commit (same scoping and assertion rule). */
+  async baseline(ctx): Promise<GateBaseline | undefined> {
+    const g = new GateExec(ctx);
+    let scoped: string[];
+    try {
+      scoped = scopedBaseTests(ctx, await baseFileList(ctx, g), new Set());
+    } catch {
+      return undefined;
+    }
+    try {
+      const run = await runTestFiles(ctx, [], { exec: g, scoped, requireAssertions: true });
+      return {
+        keys: [
+          ...run.tests.filter(notPassing).map(testKey),
+          ...run.brokenSuites.map((b) => suiteKey(b.file)),
+        ],
+        failed: run.exitCode !== 0,
+      };
+    } catch (e) {
+      if (e instanceof TestRunError) return undefined;
+      throw e;
+    }
+  },
 };
+
+const notPassing = (t: RanTest): boolean =>
+  t.status === "failed" || !(t.status === "passed" || NOT_RUN.has(t.status));
+const testKey = (t: RanTest): string => `${t.file}::${t.fullName}`;
+const suiteKey = (file: string): string => `suite::${file}`;
+
+/**
+ * The base tests the gate offers the project's config: every file under the test globs at
+ * baseRef (outside node_modules), minus the policy's `testGateExclude`, minus the frozen files
+ * (which always run).
+ */
+function scopedBaseTests(ctx: GateContext, baseList: string[], frozen: Set<string>): string[] {
+  const exclude = ctx.policy.testGateExclude ?? [];
+  return baseList
+    .filter((p) => !inNodeModules(p) && matchesAnyGlob(p, ctx.policy.testGlobs))
+    .map((p) => normalize(p))
+    .filter((p) => !frozen.has(p) && !(exclude.length > 0 && matchesAnyGlob(p, exclude)))
+    .sort();
+}
 
 /**
  * Run exactly `files` (worktree-relative, runnable test files) under the harness-owned runner
@@ -222,6 +285,13 @@ export async function runTestFiles(
      * gate dir, and the result says whether it failed with the no-assertion error.
      */
     requireAssertions?: boolean;
+    /**
+     * Worktree-relative tests that existed at baseRef. Unlike `files` (which always run), these
+     * run only when the project's own runner config selects them (vitest `test.include` /
+     * `test.exclude`, jest `testMatch` / `testRegex` / `testPathIgnorePatterns` / `roots`;
+     * without an include, only `*.test.*` / `*.spec.*` names).
+     */
+    scoped?: string[];
   } = {},
 ): Promise<ParsedRun> {
   const g = opts.exec ?? new GateExec(ctx);
@@ -267,20 +337,55 @@ export async function runTestFiles(
       }
       probe = await realpath(probe);
     }
+    // The project's own config (plugins, aliases, environment, setup files) and its scoping of
+    // the base tests, under harness-owned file list, reporters, snapshot and assertion rules.
+    let baseList: string[];
+    let changed: string[];
+    try {
+      baseList = await baseFileList(ctx, g);
+      changed = await changedPaths(ctx, g);
+    } catch (e) {
+      throw new TestRunError(
+        `cannot compare the runner config against ${ctx.baseRef}: ${e instanceof Error ? e.message : String(e)}`,
+      );
+    }
+    const scopeOut = join(gateDir, "scope.json");
+    const common = {
+      root,
+      scoped: opts.scoped ?? [],
+      changed,
+      aliases: await baseAliases(ctx, g, baseList, root),
+      requireAssertions: opts.requireAssertions === true,
+      scopeOut,
+    };
     if (ctx.pack.testRunner === "vitest") {
       const cfg = join(gateDir, "vitest.harness.config.mjs");
-      const include = [...runFiles, ...(probe ? [probe] : [])].map(escapeGlob);
+      // vite writes the bundled config into the node_modules nearest the config file: give it
+      // a private, writable one here (never the worktree's, which is read-only to the gates).
+      await mkdir(join(gateDir, "node_modules"), { mode: 0o700 });
+      const pc = projectConfigFile(VITEST_CONFIGS, baseList, changed);
+      if (pc.changed) {
+        throw new TestRunError(`${pc.changed} differs from ${ctx.baseRef}; the tests cannot run`);
+      }
+      const version = vitestVersion(root);
       await writeFile(
         cfg,
-        `export default { cacheDir: ${JSON.stringify(join(gateDir, "cache"))}, test: { include: ${JSON.stringify(include)}${opts.requireAssertions ? ", expect: { requireAssertions: true }" : ""} } };\n`,
+        vitestHarnessSource({
+          ...common,
+          always: [...runFiles, ...(probe ? [probe] : [])].map(escapeGlob),
+          cacheDir: join(gateDir, "cache"),
+          update: vitestUpdateMode(version),
+          ...(pc.file ? { projectConfig: join(root, pc.file) } : {}),
+        }),
       );
-      // --update=none: never write new snapshots (the verify profile is read-only too).
-      argv.push("--reporter=default", "--update=none", `--config=${cfg}`, `--root=${root}`);
+      // Snapshots are never written (update mode in the config; CI=1 for vitest < 5, which
+      // reads `--update=none` as a file filter). The verify profile is read-only too.
+      argv.splice(0, tmpEnv.length, ENV_BIN, ...tmpEnv.slice(1), "CI=1");
+      argv.push("--reporter=default", `--config=${cfg}`, `--root=${root}`);
     } else {
-      // jest: harness-owned config; transform stays the jest default (babel-jest, whose
-      // babel config files are drift-checked and protected). No setup files, reporters or
-      // globalSetup are ever loaded from the project.
-      const cfg = join(gateDir, "jest.harness.config.json");
+      // jest: the project's transform/environment/setup settings (package.json `jest` or a
+      // jest.config file at baseRef, unchanged), harness-owned file list and roots.
+
       const testMatch = runFiles.map((f) => `<rootDir>/${escapeGlob(f)}`);
       // roots = the (frozen) directories of the run files, so jest's automatic `__mocks__`
       // substitution cannot pick up implementer-written mocks from elsewhere.
@@ -289,23 +394,51 @@ export async function runTestFiles(
         testMatch.push(escapeGlob(probe));
         roots.push(dirname(probe));
       }
-      let setup: { setupFilesAfterEnv: string[] } | undefined;
+      const harnessSetup: string[] = [];
       if (opts.requireAssertions) {
         const file = join(gateDir, "jest.harness.setup.cjs");
         await writeFile(file, "beforeEach(() => {\n  expect.hasAssertions();\n});\n");
-        setup = { setupFilesAfterEnv: [file] };
+        harnessSetup.push(file);
       }
-      await writeFile(
-        cfg,
-        JSON.stringify({
-          rootDir: root,
-          testEnvironment: "node",
-          testMatch,
-          roots,
-          cacheDirectory: join(gateDir, "jest-cache"),
-          ...setup,
-        }),
-      );
+      const pc = projectConfigFile(JEST_CONFIGS, baseList, changed);
+      if (pc.changed) {
+        throw new TestRunError(`${pc.changed} differs from ${ctx.baseRef}; the tests cannot run`);
+      }
+      let projectJson: unknown;
+      if (!pc.file && baseList.includes("package.json")) {
+        try {
+          projectJson = (JSON.parse(await baseText(ctx, g, "package.json")) as { jest?: unknown })
+            .jest;
+        } catch {
+          projectJson = undefined;
+        }
+      }
+      const jp = {
+        ...common,
+        always: testMatch,
+        roots,
+        harnessSetup,
+        keep: JEST_KEEP,
+        cacheDir: join(gateDir, "jest-cache"),
+      };
+      let cfg: string;
+      if (pc.file) {
+        // A jest.config file is loaded (imported) inside the runner, by a generated module.
+        cfg = join(gateDir, "jest.harness.config.mjs");
+        await writeFile(cfg, jestHarnessSource({ ...jp, projectConfig: join(root, pc.file) }));
+      } else {
+        // package.json `jest` (or none): the whole config is decided here, as plain JSON.
+        cfg = join(gateDir, "jest.harness.config.json");
+        let built: Record<string, unknown>;
+        try {
+          built = buildJestConfig(jp, projectJson ?? {});
+        } catch (e) {
+          throw new TestRunError(
+            `tests not run: ${(e instanceof Error ? e.message : String(e)).replace(/^rewire harness: /, "")}`,
+          );
+        }
+        await writeFile(cfg, JSON.stringify(built));
+      }
       argv.push(`--config=${cfg}`, "--ci");
     }
     const r = await g.exec(argv);
@@ -315,8 +448,12 @@ export async function runTestFiles(
     try {
       raw = await readFile(outFile, "utf8");
     } catch {
+      // The harness config refused to run (a setup file changed since baseRef, ...).
+      const refused = /rewire harness: ([^\n]+)/.exec(stripAnsi(`${r.stdout}\n${r.stderr}`))?.[1];
       throw new TestRunError(
-        `test runner wrote no JSON report (exit ${r.exitCode})${opts.hint?.(`${r.stdout}\n${r.stderr}`) ?? ""}`,
+        refused !== undefined
+          ? `tests not run: ${refused.slice(0, 300)}`
+          : `test runner wrote no JSON report (exit ${r.exitCode})${opts.hint?.(`${r.stdout}\n${r.stderr}`) ?? ""}`,
         {
           exitCode: r.exitCode,
           output: tail(`${r.stdout}\n${r.stderr}`),
@@ -399,15 +536,41 @@ export async function runTestFiles(
             : `the probe test ended ${ran.map((t) => t.status).join(", ")}${ran[0]?.failureMessages[0] ? `: ${stripAnsi(ran[0].failureMessages[0]).split("\n")[0]?.slice(0, 200)}` : ""}`,
       };
     }
+    // Which base tests the project's config selected (written by the harness config).
+    let scope: ParsedRun["scope"];
+    try {
+      const s = JSON.parse(await readFile(scopeOut, "utf8")) as {
+        selected?: unknown;
+        hasInclude?: unknown;
+      };
+      if (Array.isArray(s.selected)) {
+        scope = {
+          selected: s.selected.filter((x): x is string => typeof x === "string"),
+          hasInclude: s.hasInclude === true,
+        };
+      }
+    } catch {
+      scope = undefined;
+    }
     const own = (f: string) => f !== probeFile;
+    // The probe fails by design, so the runner exits 1 even when everything else passed. When
+    // the probe is the only failure (no other failing test, broken suite or unhandled error),
+    // the exit code is the one the project's own tests would give: 0.
+    const onlyProbeFailed =
+      assertionProbe?.enforced === true &&
+      r.exitCode === 1 &&
+      !tests.some((t) => own(t.file) && t.status === "failed") &&
+      !brokenSuites.some((b) => own(b.file)) &&
+      !/Unhandled (?:Errors?|Rejection)/i.test(stripAnsi(`${r.stdout}\n${r.stderr}`));
     return {
       tests: tests.filter((t) => own(t.file)),
       ranFiles: new Map([...ranFiles].filter(([f]) => own(f))),
       brokenSuites: brokenSuites.filter((b) => own(b.file)),
-      exitCode: r.exitCode,
+      exitCode: onlyProbeFailed ? 0 : r.exitCode,
       stdout: r.stdout,
       stderr: r.stderr,
       ...(assertionProbe ? { assertionProbe } : {}),
+      ...(scope ? { scope } : {}),
     };
   } finally {
     await rm(gateDir, { recursive: true, force: true }).catch(() => {});
@@ -443,21 +606,10 @@ async function runIn(ctx: GateContext): Promise<GateOutput> {
     const frozenFiles = new Set(manifest.files.map((f) => normalize(f.path)));
     // Skip/only rules cover every file changed vs baseRef, including frozen ones.
     const changedSet = new Set([...changed.map((p) => normalize(p)), ...frozenFiles]);
-    // The harness runs exactly the frozen files plus the tests that existed at baseRef.
-    const baseTests = baseList.filter(
-      (p) => !inNodeModules(p) && matchesAnyGlob(p, ctx.policy.testGlobs),
-    );
-    const unrunnableTests: string[] = [];
-    for (const p of baseTests.filter((x) => !isRunnable(x))) {
-      try {
-        if (TEST_DEF_RE.test(await baseText(ctx, g, p))) unrunnableTests.push(p);
-      } catch {
-        // unreadable at baseRef: not a test definition we can see
-      }
-    }
-    const runFiles = [...new Set([...frozenFiles, ...baseTests.map((p) => normalize(p))])]
-      .filter(isRunnable)
-      .sort();
+    // The harness runs the frozen files always, plus the tests that existed at baseRef which the
+    // project's own runner config selects (minus the policy's testGateExclude).
+    const scoped = scopedBaseTests(ctx, baseList, frozenFiles);
+    const runFiles = [...frozenFiles].filter(isRunnable).sort();
 
     // The runner must be one the project declared at baseRef (not one the worktree added).
     if (baseList.includes("package.json")) {
@@ -473,17 +625,51 @@ async function runIn(ctx: GateContext): Promise<GateOutput> {
       }
     }
 
-    const { tests, brokenSuites, ranFiles, exitCode, stdout, stderr } = await runTestFiles(
-      ctx,
-      runFiles,
-      { exec: g, hint },
-    );
+    const {
+      tests,
+      brokenSuites: allBroken,
+      ranFiles,
+      exitCode,
+      stdout,
+      stderr,
+      assertionProbe,
+      scope,
+    } = await runTestFiles(ctx, runFiles, { exec: g, hint, scoped, requireAssertions: true });
+
+    // A base test file that defines tests but that neither the runnable naming nor the project's
+    // own include selects cannot run under the harness: it would silently stop being checked.
+    const unrunnableTests: string[] = [];
+    if (scope?.hasInclude !== true) {
+      const selected = new Set(scope?.selected ?? []);
+      for (const p of scoped.filter((x) => !isRunnable(x) && !selected.has(x))) {
+        try {
+          if (TEST_DEF_RE.test(await baseText(ctx, g, p))) unrunnableTests.push(p);
+        } catch {
+          // unreadable at baseRef: not a test definition we can see
+        }
+      }
+    }
 
     const frozenTests = tests.filter((t) => frozenFiles.has(t.file));
     const passingFrozen = frozenTests.filter((t) => t.status === "passed");
-    const notPassed = tests.filter(
-      (t) => t.status === "failed" || !(t.status === "passed" || NOT_RUN.has(t.status)),
-    );
+    // Baseline: a base test that already failed at the base commit (same file and full name) is
+    // pre-existing; frozen tests never are.
+    const base = ctx.baseline?.tests;
+    const allNotPassed = tests.filter(notPassing);
+    const notPassed = base
+      ? newEntries(allNotPassed, base.keys, (t) =>
+          frozenFiles.has(t.file) ? `frozen::${testKey(t)}` : testKey(t),
+        )
+      : allNotPassed;
+    const brokenSuites = base
+      ? newEntries(allBroken, base.keys, (b) =>
+          frozenFiles.has(b.file) ? `frozen::${b.file}` : suiteKey(b.file),
+        )
+      : allBroken;
+    const preexisting = [
+      ...allNotPassed.filter((t) => !notPassed.includes(t)).map((t) => `${t.file} > ${t.fullName}`),
+      ...allBroken.filter((b) => !brokenSuites.includes(b)).map((b) => `${b.file} (suite)`),
+    ];
 
     // C2: every frozen file must have run, with every assertion passing.
     const frozenNotRun: Array<{ file: string; reason: string }> = [];
@@ -576,9 +762,27 @@ async function runIn(ctx: GateContext): Promise<GateOutput> {
     if (tests.length === 0) reasons.push("zero tests ran");
     if (notPassed.length > 0) {
       reasons.push(`${notPassed.length} test(s) failed`);
-      details.failingTests = notPassed
-        .slice(0, MAX_LIST)
-        .map((t) => ({ file: t.file, test: t.fullName, status: t.status }));
+      details.failingTests = notPassed.slice(0, MAX_LIST).map((t) => ({
+        file: t.file,
+        test: t.fullName,
+        status: t.status,
+        ...(t.failureMessages[0]
+          ? {
+              message: stripAnsi(t.failureMessages[0])
+                .split("\n")
+                .slice(0, 3)
+                .join(" ")
+                .slice(0, 300),
+            }
+          : {}),
+      }));
+    }
+    if (preexisting.length > 0) {
+      details.preexistingFailures = preexisting.slice(0, MAX_LIST);
+      details.preexistingCount = preexisting.length;
+    }
+    if (assertionProbe && !assertionProbe.enforced) {
+      reasons.push(`the runner does not enforce assertions: ${assertionProbe.detail}`);
     }
     if (brokenSuites.length > 0) {
       reasons.push(`${brokenSuites.length} test file(s) failed to run`);
@@ -612,7 +816,12 @@ async function runIn(ctx: GateContext): Promise<GateOutput> {
       reasons.push(`.only in changed test file(s): ${only.join(", ")}`);
       details.onlyFiles = only;
     }
-    if (exitCode !== 0) reasons.push(`test command exited ${exitCode}`);
+    // With a baseline whose run also failed, the non-zero exit is explained by the pre-existing
+    // failures; new ones are listed above.
+    if (exitCode !== 0 && !(base?.failed && preexisting.length > 0)) {
+      reasons.push(`test command exited ${exitCode}`);
+      if (reasons.length === 1) details.output = tail(stripAnsi(`${stdout}\n${stderr}`));
+    }
 
     if (reasons.length > 0) {
       const all = `${stdout}\n${stderr}\n${brokenSuites.map((b) => b.message).join("\n")}`;
@@ -620,8 +829,8 @@ async function runIn(ctx: GateContext): Promise<GateOutput> {
     }
     return {
       status: "pass",
-      summary: `${tests.filter((t) => t.status === "passed").length} test(s) passed; ${contract.criteria.length} criteria covered`,
-      details: null,
+      summary: `${tests.filter((t) => t.status === "passed").length} test(s) passed; ${contract.criteria.length} criteria covered${preexisting.length > 0 ? `; ${preexisting.length} failure(s) pre-existing at ${ctx.baseRef.slice(0, 12)}` : ""}`,
+      details: preexisting.length > 0 ? details : null,
     };
   }
 }

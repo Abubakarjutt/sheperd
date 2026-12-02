@@ -1,0 +1,18 @@
+{
+  // Mirrors a Next.js app: incremental, an `@/` paths alias, JSONC comments.
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "incremental": true,
+    "skipLibCheck": true,
+    "types": [],
+    "paths": {
+      "@/*": ["./*"]
+    }
+  },
+  "include": ["next-env.d.ts", "**/*.ts"],
+  "exclude": ["node_modules", "e2e"]
+}
