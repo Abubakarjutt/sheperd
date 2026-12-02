@@ -231,6 +231,8 @@ test("the spec-compliance prompt covers criterion kinds and mislabels", () => {
   expect(prompt).toMatch(/every acceptance criterion of kind `change`/);
   expect(prompt).toMatch(/kind `preserve` is behaviour that already worked/);
   expect(prompt).toMatch(/Mislabelled criteria/);
+  // Criteria no frozen test holds are a checklist for this reviewer.
+  expect(prompt).toMatch(/`verification` is `typecheck` or `review`.*checklist/);
 });
 
 test("the task text reaches a seesTask reviewer fenced and redacted, and no other reviewer", async () => {
