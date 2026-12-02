@@ -3,7 +3,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { basename, delimiter, isAbsolute, join, matchesGlob, relative, sep } from "node:path";
 import { RewireError } from "@rewire/core";
 import { CONFIG_FILE_GLOBS } from "@rewire/policy";
-import type { ExecResult, SandboxClient } from "@rewire/sandbox";
+import { type ExecResult, macDeveloperBin, type SandboxClient } from "@rewire/sandbox";
 import { INSTALL_HINTS } from "../runner.js";
 import type { GateContext, GateOutput } from "../types.js";
 
@@ -27,8 +27,15 @@ export function resolveBin(name: string, pathEnv: string | undefined = process.e
   throw new RewireError("binary_missing", `command not found: ${name}`);
 }
 
-export const resolveGit = (pathEnv: string | undefined = process.env.PATH): string =>
-  resolveBin("git", pathEnv);
+/**
+ * git, pinned like any binary (#25). On macOS the real binary in the active developer directory
+ * comes first: `/usr/bin/git` is an xcrun shim that, inside the sandbox, cannot cache its lookup
+ * and costs ~2 s per call (73 calls, ~157 s of a 162 s test run, before this).
+ */
+export const resolveGit = (pathEnv: string | undefined = process.env.PATH): string => {
+  const dev = macDeveloperBin();
+  return dev !== undefined ? join(dev, "git") : resolveBin("git", pathEnv);
+};
 
 /** `<worktree>/node_modules/.bin/<bin>` if it exists and is executable (never npx, which may download). */
 export function localBin(worktree: string, bin: string): string | undefined {

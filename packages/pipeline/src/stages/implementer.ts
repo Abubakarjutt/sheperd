@@ -67,8 +67,14 @@ export type ImplementerInput = {
   pack: TsPack;
   /** Reviewer findings from the fix loop, prepended under "Required fixes". */
   feedback?: string;
-  /** What the gates found at the base commit: the fast gates fail only on new problems. */
-  gateBaseline?: Readonly<Record<string, GateBaseline>>;
+  /**
+   * What the gates found at the base commit: the fast gates fail only on new problems. May be a
+   * promise still being computed (it runs alongside the implementer's model turns, #56); it is
+   * awaited only when the fast gates first run.
+   */
+  gateBaseline?:
+    | Readonly<Record<string, GateBaseline>>
+    | Promise<Readonly<Record<string, GateBaseline>>>;
   emit: (e: RunEvent) => void;
   runId: string;
   /** Default 60. */
@@ -312,7 +318,6 @@ async function run(
       policy,
       manifest: input.manifest,
       contract: input.contract,
-      ...(input.gateBaseline ? { baseline: input.gateBaseline } : {}),
       scratch,
       runId: input.runId,
       stage: STAGE,
@@ -421,6 +426,9 @@ async function execute(
       };
     }
     const blocked = input.gateGuard ? await input.gateGuard() : undefined;
+    if (input.gateBaseline !== undefined && ctx.baseline === undefined) {
+      ctx.baseline = await input.gateBaseline;
+    }
     fastGates =
       blocked === undefined
         ? await runGates(gates, ctx, safeEmit)

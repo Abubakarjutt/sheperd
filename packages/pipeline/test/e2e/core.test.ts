@@ -112,8 +112,9 @@ describe.skipIf(!sandboxAvailable)(
         "outline",
       ]);
       expect(tw.requests[0]?.system).toContain(TEST_WRITER_CODE_NOTICE);
-      // The spec's compile call has no tools at all.
-      expect(names(spec.requests[2])).toEqual([]);
+      // The spec compiles the contract as the last turn of its exploration (#59): same tools, so
+      // the provider's prompt cache holds.
+      expect(names(spec.requests[2])).toEqual(names(spec.requests[0]));
       expect(rev.requests.length).toBeGreaterThan(0);
       expect(ver.requests.length).toBeGreaterThan(0);
       for (const r of [...rev.requests, ...ver.requests]) {

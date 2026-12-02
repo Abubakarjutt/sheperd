@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   accessSync,
@@ -744,14 +744,20 @@ export class SandboxClient {
     // With `tmpdirInScratch`, TMPDIR and the tool caches point into the profile's own scratch
     // (the binary passes them only when they are inside an extraWrite dir).
     const scratch = this.tmpdirInScratch ? this.profile.extraWrite[0] : undefined;
+    const devBin = macDeveloperBin();
     const env =
-      scratch === undefined
+      scratch === undefined && devBin === undefined
         ? undefined
         : {
             ...process.env,
-            TMPDIR: scratch,
-            XDG_CACHE_HOME: join(scratch, ".cache"),
-            npm_config_cache: join(scratch, ".npm"),
+            ...(devBin !== undefined ? { PATH: withDeveloperBin(process.env.PATH, devBin) } : {}),
+            ...(scratch !== undefined
+              ? {
+                  TMPDIR: scratch,
+                  XDG_CACHE_HOME: join(scratch, ".cache"),
+                  npm_config_cache: join(scratch, ".npm"),
+                }
+              : {}),
           };
     const started = Date.now();
     const r = await run(this.bin, this.limits(opts.timeoutMs + this.execGraceMs), args, {
@@ -875,4 +881,41 @@ function verdictOf(r: Raw): Verdict {
     default:
       return { kind: "error" };
   }
+}
+
+let developerBin: string | null | undefined;
+
+/**
+ * macOS only: the active developer directory's `usr/bin` (Xcode or the Command Line Tools), where
+ * the `/usr/bin/git`, `make`, `clang`… shims forward every call. Inside the sandbox a shim cannot
+ * write its lookup cache, so each call re-runs the Xcode lookup: 1.37 s per `git` call against
+ * 0.05 s for the real binary, measured on a Mac with Xcode selected. Putting this directory first
+ * on PATH runs the same tools the shims would, without the lookup. Resolved once per process from
+ * `xcode-select -p`; undefined elsewhere, or when it does not hold an executable `git`.
+ */
+export function macDeveloperBin(): string | undefined {
+  if (developerBin !== undefined) return developerBin ?? undefined;
+  developerBin = null;
+  if (process.platform !== "darwin") return undefined;
+  try {
+    const dir = execFileSync("/usr/bin/xcode-select", ["-p"], {
+      encoding: "utf8",
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const bin = join(dir, "usr", "bin");
+    if (isAbsolute(dir) && !dir.includes("\n")) {
+      accessSync(join(bin, "git"), constants.X_OK);
+      developerBin = bin;
+    }
+  } catch {
+    // No developer tools: the shims (or whatever PATH holds) are used as before.
+  }
+  return developerBin ?? undefined;
+}
+
+/** `bin` first on `path`, once. */
+export function withDeveloperBin(path: string | undefined, bin: string): string {
+  const rest = (path ?? "").split(delimiter).filter((p) => p !== "" && p !== bin);
+  return [bin, ...rest].join(delimiter);
 }

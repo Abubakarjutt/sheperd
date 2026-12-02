@@ -1229,10 +1229,11 @@ async function execute(ctx: Ctx): Promise<void> {
   }
 
   // What the gates find at the base commit (cached per commit): they fail only on new problems.
-  st.stage = "baseline";
-  const baseline = input.seams?.noGateBaseline
-    ? {}
-    : await gateBaselines({
+  // It runs alongside the implementer's model turns (which take minutes) and is awaited only
+  // where gates need it, so a run does not wait for a full extra gate pass up front.
+  const baselineP: Promise<Readonly<Record<string, GateBaseline>>> = input.seams?.noGateBaseline
+    ? Promise.resolve({})
+    : gateBaselines({
         repo,
         runId,
         head,
@@ -1245,7 +1246,8 @@ async function execute(ctx: Ctx): Promise<void> {
         ...sig,
         onNote: (note) => st.tried.push(`gate baseline: ${note}`),
       });
-  checkAbort(ctx);
+  // A rejection is observed where it is awaited; never leave it unhandled meanwhile.
+  baselineP.catch(() => {});
 
   const controller = new FixLoopController(policy);
   for (let round = 1; ; round++) {
@@ -1268,7 +1270,7 @@ async function execute(ctx: Ctx): Promise<void> {
         ? { feedback: [resumeNote, feedback].filter((f) => f !== undefined).join("\n\n") }
         : {}),
       ...(input.seams?.implementerMaxTurns ? { maxTurns: input.seams.implementerMaxTurns } : {}),
-      gateBaseline: baseline,
+      gateBaseline: baselineP,
       gateGuard: preGate(worktree, st, sig),
       ...(input.skills ? { skills: input.skills } : {}),
       ...(input.agentsNotes ? { agentsNotes: input.agentsNotes } : {}),
@@ -1293,6 +1295,8 @@ async function execute(ctx: Ctx): Promise<void> {
     }
 
     st.stage = "gates";
+    const baseline = await baselineP;
+    checkAbort(ctx);
     const gates = await runAllGates(ctx, { worktree, head, pack, contract, manifest, baseline });
     st.gates = gates;
     checkAbort(ctx);

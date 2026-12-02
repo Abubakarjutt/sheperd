@@ -9,7 +9,7 @@ import {
 import { join } from "node:path";
 import { DEFAULT_POLICY } from "@rewire/policy";
 import { expect, test } from "vitest";
-import { profileFor, SandboxClient } from "../src/index.js";
+import { macDeveloperBin, profileFor, SandboxClient, withDeveloperBin } from "../src/index.js";
 import { tmp } from "./helpers.js";
 
 const mac = process.platform === "darwin";
@@ -262,4 +262,16 @@ test("without it (the gates), the scratch dir is not TMPDIR, so it stays as the 
   expect(r.stdout === "unset" || !realpathSync(r.stdout).startsWith(realpathSync(scratch))).toBe(
     true,
   );
+});
+
+test("on macOS the developer tools dir comes first on PATH, so git skips the xcrun shim", async () => {
+  expect(withDeveloperBin("/usr/bin:/bin:/x/usr/bin", "/x/usr/bin")).toBe(
+    "/x/usr/bin:/usr/bin:/bin",
+  );
+  expect(withDeveloperBin(undefined, "/x")).toBe("/x");
+  const bin = macDeveloperBin();
+  if (!mac || bin === undefined) return;
+  const { c } = setup("spec");
+  const r = await c.exec(["sh", "-c", "command -v git"], { timeoutMs: 20_000 });
+  expect(r.stdout.trim()).toBe(join(bin, "git"));
 });

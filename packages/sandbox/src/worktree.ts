@@ -3,6 +3,7 @@ import { accessSync, constants } from "node:fs";
 import { appendFile, mkdir, readFile, realpath } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { RewireError } from "@rewire/core";
+import { macDeveloperBin } from "./client.js";
 
 export type GitResult = { code: number; stdout: string; stderr: string };
 
@@ -27,6 +28,12 @@ let gitBin: string | undefined;
 /** git resolved once to an absolute path on the host PATH (#25). */
 export function pinnedGit(): string {
   if (gitBin) return gitBin;
+  // macOS: the real binary, not the xcrun shim (see macDeveloperBin).
+  const dev = macDeveloperBin();
+  if (dev !== undefined) {
+    gitBin = join(dev, "git");
+    return gitBin;
+  }
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (!dir || !isAbsolute(dir)) continue;
     const p = join(dir, "git");
