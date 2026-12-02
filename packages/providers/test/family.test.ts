@@ -26,7 +26,29 @@ describe("modelFamily", () => {
     expect(fam("qwq:32b")).toBe("qwen");
     expect(fam("codeqwen:7b")).toBe("qwen");
     expect(fam("codegemma:7b")).toBe("gemma");
-    expect(fam("deepseek-r1:14b")).toBe("deepseek");
+    expect(fam("deepseek-r1:14b")).toBe("qwen");
+  });
+  test("mistral lineage: codestral, devstral, magistral, ministral and mixtral are mistral", () => {
+    const fam = (model: string) => modelFamily({ provider: "ollama", model });
+    for (const m of ["codestral:22b", "devstral:24b", "magistral:24b", "ministral-3:8b"]) {
+      expect(fam(m)).toBe("mistral");
+    }
+    expect(fam("mixtral:8x7b")).toBe("mistral");
+    expect(modelFamily(parseModelRef("azure:Codestral-2501"))).toBe("mistral");
+  });
+  test("deepseek-r1 distills count as their base family; the full model stays deepseek", () => {
+    const fam = (model: string) => modelFamily({ provider: "ollama", model });
+    expect(fam("deepseek-r1")).toBe("qwen");
+    expect(fam("deepseek-r1:1.5b")).toBe("qwen");
+    expect(fam("deepseek-r1:8b")).toBe("qwen");
+    expect(fam("deepseek-r1:some-custom-tag")).toBe("qwen");
+    expect(fam("deepseek-r1:70b")).toBe("llama");
+    expect(fam("deepseek-r1:671b")).toBe("deepseek");
+    expect(fam("hf.co/unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF:Q4_K_M")).toBe("llama");
+    expect(fam("hf.co/x/DeepSeek-R1-Distill-Qwen-7B-GGUF")).toBe("qwen");
+    expect(fam("deepseek-v3")).toBe("deepseek");
+    expect(modelFamily(parseModelRef("azure:DeepSeek-R1-Distill-Llama-70B"))).toBe("llama");
+    expect(modelFamily(parseModelRef("azure:DeepSeek-R1"))).toBe("deepseek");
   });
   test("ollama registry/namespace prefixes are stripped", () => {
     expect(
@@ -90,7 +112,7 @@ describe("cloud providers and endpoints", () => {
     ["Meta-Llama-3.1-70B-Instruct", "llama"],
     ["codellama-34b", "llama"],
     ["Mistral-Large-2411", "mistral"],
-    ["mixtral-8x7b", "mixtral"],
+    ["mixtral-8x7b", "mistral"],
     ["claude-opus-5-5", "claude"],
     ["Phi-4", "phi"],
     ["qwen2.5-72b", "qwen"],
