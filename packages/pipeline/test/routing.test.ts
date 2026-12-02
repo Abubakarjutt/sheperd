@@ -500,9 +500,11 @@ describe("Gemma and Azure deployments of other vendors are not independent", () 
     const r = resolveRouting(refs("gemini:gemma-3-27b-it", "ollama:gemma3:27b"));
     expect(r.independence).toBe("same-family");
   });
-  test("azure:DeepSeek-R1 and ollama:deepseek-r1 are one family", () => {
-    const r = resolveRouting(refs("azure:DeepSeek-R1", "ollama:deepseek-r1:70b"));
+  test("azure:DeepSeek-R1 and ollama:deepseek-r1:671b are one family; a llama distill is llama", () => {
+    const r = resolveRouting(refs("azure:DeepSeek-R1", "ollama:deepseek-r1:671b"));
     expect(r.independence).toBe("same-family");
+    const d = resolveRouting(refs("ollama:llama3.3:70b", "ollama:deepseek-r1:70b"));
+    expect(d.independence).toBe("same-family");
   });
   test("[providers.azure] family loads, is registered, and a later file without it clears it", async () => {
     const m = await loadModelsFile(

@@ -91,6 +91,7 @@ import {
   type NodeModulesState,
   nodeModulesTampered,
 } from "./node-modules-guard.js";
+import { type OutputConfig, tuneProvider } from "./output.js";
 import {
   type CheckpointRecord,
   type ReportData,
@@ -136,6 +137,12 @@ export type RunPipelineInput = {
   repo: string;
   routing: RoleRouting;
   providers: (ref: ModelRef) => Provider;
+  /**
+   * Output caps and reasoning per role and model (models.toml `[output]`), applied to every
+   * role's calls by `tuneProvider`. Unset: the defaults only (which change nothing for a model
+   * that does not reason).
+   */
+  output?: OutputConfig;
   /**
    * The Ollama reply timeout for the preflight smoke test (`resolveOllamaTimeout` with the
    * models.toml settings). Unset: REWIRE_OLLAMA_TIMEOUT_S from process.env, else the default;
@@ -433,7 +440,8 @@ async function runPipelineImpl(input: RunPipelineInput): Promise<RunOutcome> {
   const usage: Partial<Record<Role, Usage>> = {};
   const providerFor = (role: Role): Provider => {
     // Transient model failures are retried, not escalated (#43); each retry is logged.
-    const inner = retrying(input.providers(input.routing[role]), {
+    const ref = input.routing[role];
+    const inner = retrying(tuneProvider(input.providers(ref), ref, role, input.output), {
       ...(input.seams?.retryDelays ? { delays: input.seams.retryDelays } : {}),
       onRetry: (r) =>
         log.emit({
@@ -1563,6 +1571,8 @@ export async function reviewRange(o: {
   runId: string;
   routing: RoleRouting;
   providers: (ref: ModelRef) => Provider;
+  /** As `RunPipelineInput.output`. */
+  output?: OutputConfig;
   policy: Policy;
   emit: (e: RunEvent) => void;
   signal?: AbortSignal;
@@ -1581,7 +1591,7 @@ export async function reviewRange(o: {
         emit: o.emit,
         build: (profile) => (factory ? factory(profile) : new SandboxClient(profile)),
         providerFor: (role) =>
-          retrying(o.providers(o.routing[role]), {
+          retrying(tuneProvider(o.providers(o.routing[role]), o.routing[role], role, o.output), {
             ...(o.seams?.retryDelays ? { delays: o.seams.retryDelays } : {}),
           }),
         ...(o.signal ? { signal: o.signal } : {}),

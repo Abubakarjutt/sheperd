@@ -180,9 +180,9 @@ describe("runAgent", () => {
     expect(echo.execute).toHaveBeenCalledTimes(1);
     expect(faux.requests[1]?.messages.at(-1)).toEqual({
       role: "user",
-      content: lengthNudge(8192),
+      content: lengthNudge(),
     });
-    expect(lengthNudge(8192)).toMatch(/output limit \(8192 tokens\).*smaller/);
+    expect(lengthNudge()).toMatch(/output token limit.*smaller/);
   });
 
   test("length continuations are bounded: the 4th cut-off reply in a row ends the run", async () => {

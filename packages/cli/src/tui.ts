@@ -303,6 +303,7 @@ export async function chatCommand(o: ChatOptions, io: ChatIo): Promise<number> {
         repo,
         routing: () => control.current(),
         providers,
+        output: models.output,
         // `/model` picks from the available models, so any of them can reach a run.
         ...ollamaTimeoutOption(
           [...models.available, ...Object.values(models.overrides).filter((r) => r !== undefined)],

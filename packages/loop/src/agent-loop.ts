@@ -65,8 +65,8 @@ export function wrapUpNote(left: number): string {
 }
 
 /** What the loop tells a model whose reply hit the output cap before it acted or finished. */
-export function lengthNudge(maxTokens: number): string {
-  return `Your reply hit the output limit (${maxTokens} tokens) before you finished or called a tool, so nothing was done. Continue in smaller steps: think less before acting, make one tool call at a time, and write large files in smaller pieces (create the file with part of it, then add the rest with further edits).`;
+export function lengthNudge(): string {
+  return `Your reply hit the output token limit before you finished or called a tool, so nothing was done. Continue in smaller steps: think less before acting, make one tool call at a time, and write large files in smaller pieces (create the file with part of it, then add the rest with further edits).`;
 }
 
 function truncate(content: string): string {
@@ -443,7 +443,7 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
     if (res.stopReason === "length" && !hooks?.finishTurn) {
       if (lengthStops < MAX_LENGTH_CONTINUES) {
         lengthStops++;
-        messages.push({ role: "user", content: lengthNudge(maxTokens) });
+        messages.push({ role: "user", content: lengthNudge() });
         continue;
       }
     } else lengthStops = 0;
