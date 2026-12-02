@@ -298,6 +298,53 @@ describe("tsc gate", () => {
     expect(JSON.stringify(r.details)).toContain("TS2322");
   });
 
+  test("an incremental tsconfig does not fail on the read-only worktree (TS5033)", async () => {
+    const { root, ctx } = await makeRepo();
+    const cfg = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
+    cfg.compilerOptions.incremental = true;
+    write(root, "tsconfig.json", JSON.stringify(cfg));
+    const r = await tscGate.run(ctx);
+    expect(r.summary).toBe("tsc clean");
+    expect(r.status).toBe("pass");
+    expect(existsSync(join(root, "tsconfig.tsbuildinfo"))).toBe(false);
+  });
+
+  test("a solution tsconfig checks each referenced project", async () => {
+    const { root, ctx } = await makeRepo();
+    const cfg = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
+    write(root, "tsconfig.app.json", JSON.stringify({ ...cfg, include: ["src"] }));
+    write(
+      root,
+      "tsconfig.json",
+      JSON.stringify({ files: [], references: [{ path: "./tsconfig.app.json" }] }),
+    );
+    expect((await tscGate.run(ctx)).status).toBe("pass");
+    write(root, "src/bad.ts", 'export const n: number = "x";\n');
+    const r = await tscGate.run(ctx);
+    expect(r.status).toBe("fail");
+    expect(JSON.stringify(r.details)).toContain("src/bad.ts");
+  });
+
+  test("with a baseline, only new diagnostics fail", async () => {
+    const { root, ctx } = await makeRepo();
+    write(root, "src/old.ts", 'export const o: number = "pre-existing";\n');
+    const base = await tscGate.baseline?.(ctx);
+    expect(base?.failed).toBe(true);
+    const baseline = { tsc: base as NonNullable<typeof base> };
+    // An unrelated edit that shifts the old error's line is not new.
+    write(root, "src/old.ts", '// moved\nexport const o: number = "pre-existing";\n');
+    const same = await tscGate.run({ ...ctx, baseline });
+    expect(same.status).toBe("pass");
+    expect(same.summary).toContain("1 pre-existing");
+    write(root, "src/bad.ts", 'export const n: number = "x";\n');
+    const r = await tscGate.run({ ...ctx, baseline });
+    expect(r.status).toBe("fail");
+    expect(r.summary).toContain("src/bad.ts:1");
+    const d = r.details as { diagnostics: Array<{ file: string }>; preexisting: string[] };
+    expect(d.diagnostics.map((x) => x.file)).toEqual(["src/bad.ts"]);
+    expect(d.preexisting[0]).toContain("src/old.ts");
+  });
+
   test("missing local tsc is an error", async () => {
     const { root, ctx } = await makeRepo();
     unlinkSync(join(root, "node_modules"));

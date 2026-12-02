@@ -40,7 +40,20 @@ export type GateContext = {
    * processes are bounded by the same clock as the runner's timeout.
    */
   deadline?: number;
+  /**
+   * What each gate found at the base commit (the run's `baseRef`), by gate name. A gate with an
+   * entry fails only on findings that are not in it (new failing tests, new diagnostics); the
+   * pre-existing ones go into its details as context. Absent: the gate judges the whole tree.
+   */
+  baseline?: Readonly<Record<string, GateBaseline>>;
 };
+
+/**
+ * A gate's findings at the base commit, computed by `Gate.baseline` in a checkout of that
+ * commit. `keys` are the gate's own comparison keys (multiset); `failed` says the base run did
+ * not pass (a non-zero exit with nothing parseable still counts).
+ */
+export type GateBaseline = { keys: string[]; failed: boolean };
 
 export type GateOutput = Omit<GateResult, "durationMs" | "gate" | "category">;
 
@@ -48,4 +61,10 @@ export interface Gate {
   name: string;
   category: SlopCategory;
   run(ctx: GateContext): Promise<GateOutput>;
+  /**
+   * Optional: run the gate's check in `ctx.worktree`, a clean checkout of the base commit, and
+   * return what it found. Returns undefined when the base cannot be judged (the gate then
+   * judges the whole tree, as without a baseline).
+   */
+  baseline?(ctx: GateContext): Promise<GateBaseline | undefined>;
 }
