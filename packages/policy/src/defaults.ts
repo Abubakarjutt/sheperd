@@ -115,6 +115,21 @@ export const DEFAULT_POLICY: Policy = deepFreeze({
     "**/pnpm-lock.yaml",
     "**/yarn.lock",
     ...CONFIG_FILE_GLOBS,
+    // Files that run code on the user's machine outside the sandbox later: git hook managers
+    // (run on the user's next commit), editor tasks (`.vscode/tasks.json` `runOn: folderOpen`),
+    // dev containers (`postCreateCommand`) and submodule URLs (fetched by git on the host).
+    "**/.husky/**",
+    "**/.githooks/**",
+    "**/lefthook*.yml",
+    "**/lefthook*.yaml",
+    "**/.lefthook*.yml",
+    "**/.lefthook*.yaml",
+    "**/.lefthook/**",
+    "**/.pre-commit-config.yaml",
+    "**/.vscode/**",
+    "**/.devcontainer/**",
+    "**/.devcontainer.json",
+    "**/.gitmodules",
   ],
   // `~` is kept unexpanded here; the sandbox layer expands it.
   credentialDenyGlobs: [
@@ -123,6 +138,8 @@ export const DEFAULT_POLICY: Policy = deepFreeze({
     "~/.config/gh/**",
     "~/.netrc",
     "~/.npmrc",
+    // Yarn's user config holds registry tokens (`npmAuthToken` in ~/.yarnrc.yml).
+    "~/.yarnrc*",
     "**/.env*",
     "~/Library/Keychains/**",
     // I10: other credential stores an agent could read and send to a provider.
