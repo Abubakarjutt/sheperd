@@ -52,14 +52,19 @@ import {
   type ModelRef,
   type OllamaTimeout,
   type Provider,
+  refreshContextWindow,
   structured,
   type Usage,
 } from "@rewire/providers";
 import {
+  advisoryFindings,
   blockingFindings,
   buildDiffSummary,
+  checkIndependence,
   type DiffSummary,
+  frozenTestFindings,
   runPanel,
+  unverifiedVerdicts,
   verifyFindings,
   wrapUntrusted,
 } from "@rewire/reviewers";
@@ -104,6 +109,7 @@ import {
 } from "./report.js";
 import { loadResumable, resumeFeedback } from "./resume.js";
 import { retrying } from "./retry.js";
+import { type RelatedIndex, relatedContext } from "./review-context.js";
 import { ROLES, type Role, type RoleRouting } from "./routing.js";
 import { endRunSkills } from "./skills.js";
 import { runImplementerStage } from "./stages/implementer.js";
@@ -1175,17 +1181,28 @@ async function execute(ctx: Ctx): Promise<void> {
 
     const reviewEscalation: string[] = [];
     let blocking: Finding[] = [];
+    let advisory: Finding[] = [];
     st.review = { ran: false, kept: [], verdicts: [], dropped: [], escalationReasons: [] };
     if (gates.length > 0 && gates.every((g) => g.status === "pass")) {
       st.stage = "review";
-      const r = await review(ctx, { worktree, frozenCommit, contract });
+      const testPaths = manifest.files.map((f) => f.path);
+      const r = await review(ctx, { worktree, frozenCommit, contract, testPaths });
       st.review = r.data;
       blocking = r.blocking;
+      advisory = r.advisory;
       reviewEscalation.push(...r.data.escalationReasons);
+      // #1: frozen tests that do not verify the contract cannot be fixed by another round.
+      if (r.frozenTest.length > 0) throw frozenTestEscalation(r.frozenTest);
     }
     checkAbort(ctx);
 
-    const state: RoundState = { round, gateFailures: gates, blocking, reviewEscalation };
+    const state: RoundState = {
+      round,
+      gateFailures: gates,
+      blocking,
+      reviewEscalation,
+      advisory,
+    };
     const sc = score(state);
     st.rounds.push({ round, score: sc });
     log.emit({ type: "fix_round", runId, ts: new Date().toISOString(), round, score: sc });
@@ -1472,10 +1489,7 @@ async function runAllGates(
  * Panel, then refutation. Never throws for a review failure (only for an abort): a panel or
  * verifier error becomes a review-escalation reason, so the round can never be `done` (#22).
  */
-async function review(
-  ctx: Ctx,
-  a: { worktree: string; frozenCommit: string; contract: Contract },
-): Promise<{ data: ReviewData; blocking: Finding[] }> {
+async function review(ctx: Ctx, a: ReviewTarget): Promise<ReviewOutcome> {
   const { input } = ctx;
   return reviewDiff(
     {
@@ -1486,9 +1500,49 @@ async function review(
       emit: ctx.log.emit,
       build: ctx.build,
       providerFor: ctx.providerFor,
+      ...(ctx.code.index ? { index: ctx.code.index.index as unknown as RelatedIndex } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
     },
     a,
+  );
+}
+
+/** What is reviewed: the worktree's diff against `frozenCommit`, plus the frozen test paths. */
+type ReviewTarget = {
+  worktree: string;
+  frozenCommit: string;
+  contract: Contract;
+  /** The frozen tests (not in the diff): shown read-only to spec-compliance and the verifier. */
+  testPaths?: readonly string[];
+};
+
+type ReviewOutcome = {
+  data: ReviewData;
+  blocking: Finding[];
+  /** Upheld soft-category findings: low-weight feedback for the fix loop, never blocking. */
+  advisory: Finding[];
+  /** Upheld fake_verification findings on frozen tests: only a human can resolve them. */
+  frozenTest: Finding[];
+};
+
+/**
+ * The escalation for upheld findings that the frozen tests do not verify the contract (#1): the
+ * implementer cannot edit frozen tests, so no fix round can resolve them.
+ */
+function frozenTestEscalation(found: Finding[]): Escalation {
+  const where = found.map((f) => `${f.file}:${f.lineStart}`).join(", ");
+  return new Escalation(
+    "review_incomplete",
+    found,
+    found.map(
+      (f) =>
+        `frozen test does not verify the contract: ${f.file}:${f.lineStart}-${f.lineEnd}: ${errClip(f.failureScenario)}`,
+    ),
+    {
+      hypothesis: `The reviewer (upheld by the verifier) found that the frozen tests at ${where} do not really test the contract (a vacuous assertion, an input shape the code never receives, or a criterion clause no test exercises), so passing them would prove nothing. The implementer cannot change frozen tests.`,
+      question:
+        "Are these tests too weak for the criteria? If so, re-run the task (saying what the tests must check) so new tests are written; if the tests are adequate, re-run and accept the risk.",
+    },
   );
 }
 
@@ -1501,26 +1555,51 @@ type ReviewDeps = {
   emit: (e: RunEvent) => void;
   build: (profile: CapabilityProfile) => SandboxClient;
   providerFor: (role: Role) => Provider;
+  /** The worktree's code index: context for the quality reviewer (#5). */
+  index?: RelatedIndex;
   signal?: AbortSignal;
 };
 
 /** The review panel and the verifier over the worktree's diff against `frozenCommit`. */
-async function reviewDiff(
-  deps: ReviewDeps,
-  a: { worktree: string; frozenCommit: string; contract: Contract },
-): Promise<{ data: ReviewData; blocking: Finding[] }> {
+async function reviewDiff(deps: ReviewDeps, a: ReviewTarget): Promise<ReviewOutcome> {
   const { policy, routing, signal, runId } = deps;
   const log = { emit: deps.emit };
   const input = { task: deps.task };
   const ctx = { providerFor: deps.providerFor };
   const sig = signal ? { signal } : {};
   const escalationReasons: string[] = [];
+  const testPaths = a.testPaths ?? [];
+  // #7: independence as the roles really are. Reduced independence is announced on every review;
+  // a routing that claims cross-family while a role shares the implementer's family is a lie the
+  // review cannot vouch for, so it is incomplete.
+  const indep = checkIndependence(routing, routing.independence);
+  if (indep.shared.length > 0) {
+    log.emit({
+      type: "tool_call",
+      runId,
+      ts: new Date().toISOString(),
+      stage: "review",
+      tool: "review_independence",
+      isError: indep.falseClaim,
+      summary: `reduced independence: the ${indep.shared.join(" and ")} share(s) the implementer's model family`,
+    });
+  }
+  if (indep.falseClaim) {
+    escalationReasons.push(
+      `routing claims cross-family review, but the ${indep.shared.join(" and ")} share(s) the implementer's model family`,
+    );
+  }
+  // #8: prompts are sized to each model's window as the server reports it now.
+  const windowOf = async (ref: ModelRef): Promise<number | undefined> =>
+    (await refreshContextWindow(ref).catch(() => undefined))?.window;
   const client = deps.build(profileFor("review", a.worktree, policy, a.worktree));
   try {
     let diff: DiffSummary;
     let panel: Awaited<ReturnType<typeof runPanel>>;
     try {
       diff = await buildDiffSummary(a.worktree, a.frozenCommit, { client, ...sig });
+      const related = deps.index ? await relatedContext(deps.index, diff, signal) : "";
+      const reviewerWindow = await windowOf(routing.reviewer);
       panel = await runPanel({
         diff,
         contract: a.contract,
@@ -1532,6 +1611,9 @@ async function reviewDiff(
         emit: log.emit,
         runId,
         client,
+        ...(testPaths.length > 0 ? { testPaths } : {}),
+        ...(related !== "" ? { related } : {}),
+        ...(reviewerWindow !== undefined ? { windowTokens: reviewerWindow } : {}),
         ...sig,
       });
     } catch (e) {
@@ -1540,11 +1622,14 @@ async function reviewDiff(
       return {
         data: { ran: true, kept: [], verdicts: [], dropped: [], escalationReasons },
         blocking: [],
+        advisory: [],
+        frozenTest: [],
       };
     }
     escalationReasons.push(...panel.escalationReasons);
     let verdicts: Verdict[] = [];
     try {
+      const verifierWindow = await windowOf(routing.verifier);
       verdicts = await verifyFindings(panel.kept, {
         worktree: a.worktree,
         diff,
@@ -1555,17 +1640,24 @@ async function reviewDiff(
         contract: a.contract,
         task: input.task,
         client,
+        ...(testPaths.length > 0 ? { testPaths } : {}),
+        ...(verifierWindow !== undefined ? { windowTokens: verifierWindow } : {}),
         ...sig,
       });
     } catch (e) {
       if (signal?.aborted) throw e;
-      // No verdicts: blockingFindings treats every kept finding as upheld.
-      verdicts = [];
-      escalationReasons.push(`verifier error: ${errCode(e)}: ${errClip(e)}`);
+      // #3, fail closed: every kept finding counts as upheld, each says so in the report, and
+      // the review is incomplete, so the round can never be `done`. It cannot loop forever: the
+      // fix loop's budget, no-progress and oscillation limits still end the run in escalation.
+      const why = `verifier error: ${errCode(e)}: ${errClip(e)}`;
+      verdicts = unverifiedVerdicts(panel.kept, why);
+      escalationReasons.push(why);
     }
     return {
       data: { ran: true, kept: panel.kept, verdicts, dropped: panel.dropped, escalationReasons },
-      blocking: blockingFindings(panel.kept, verdicts),
+      blocking: blockingFindings(panel.kept, verdicts, testPaths),
+      advisory: advisoryFindings(panel.kept, verdicts),
+      frozenTest: frozenTestFindings(panel.kept, verdicts, testPaths),
     };
   } finally {
     try {
