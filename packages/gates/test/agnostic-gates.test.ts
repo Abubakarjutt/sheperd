@@ -710,6 +710,7 @@ describe("gitleaks gate", () => {
     expect(text).not.toContain(AWS_KEY);
     expect(text).toContain("aws-access-token");
     expect(text).toContain("src/cfg.js");
+    expect(r.summary).toContain("src/cfg.js:1 aws-access-token");
     expect((r.details as { network: string }).network).toBe("deny");
   });
 
@@ -1098,8 +1099,9 @@ describe("audit gate", () => {
       },
     } as unknown as SandboxClient;
     const r = await auditGate.run({ ...ctx, registryClient: client });
-    expect(prefixes).toHaveLength(2);
-    expect(new Set(prefixes).size).toBe(2);
+    // Two projects, plus tools/b once more with its baseRef manifests (the advisory baseline).
+    expect(prefixes).toHaveLength(3);
+    expect(new Set(prefixes).size).toBe(3);
     expect(r.status).toBe("fail");
     expect(JSON.stringify(r.details)).toContain("lodash");
     expect(JSON.stringify(r.details)).toContain("tools/b");
