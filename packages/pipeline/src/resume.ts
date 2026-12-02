@@ -207,6 +207,12 @@ export async function restartWithAnswer(
   if (!RUN_ID.test(runId)) return undefined;
   const events = await readEvents(repo, runId);
   if (events === undefined) return undefined;
+  // Frozen tests: a real resume (which reports why, if it cannot), never a restart.
+  const frozen = await readFile(join(repo, ".rewire", "runs", runId, "manifest.json")).then(
+    () => true,
+    () => false,
+  );
+  if (frozen) return undefined;
   const resumable = await loadResumable(repo, runId).then(
     () => true,
     () => false,
