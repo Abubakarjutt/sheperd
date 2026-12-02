@@ -10,16 +10,20 @@ import {
   assertRoleFit,
   createProvider,
   FITNESS_TEST_VERSION,
+  fromOpenAIResponse,
   getModelInfo,
   instrumentProvider,
   MIN_OLLAMA_VERSION,
+  modelThinks,
   normalizeOllamaHost,
   OLLAMA_IDLE_TIMEOUT_MS,
   OLLAMA_TIMEOUT_ENV,
   OllamaProvider,
   type OllamaTimeout,
+  OllamaTimeoutError,
   ollamaChatTimeoutMs,
   probeOllama,
+  resetThinkingCache,
   resolveOllamaKeepAlive,
   resolveOllamaTimeout,
 } from "../src/index.js";
@@ -58,6 +62,30 @@ const toolCall = (value: unknown) => ({
     },
   ],
 });
+type ChatBody = {
+  choices: {
+    finish_reason: string;
+    message: {
+      content?: string | null;
+      tool_calls?: { id: string; function: { name: string; arguments: string } }[];
+    };
+  }[];
+  usage?: { prompt_tokens: number; completion_tokens: number };
+};
+/** The SSE chunks a streamed reply with the same content as `body` would have. */
+const bodyToChunks = (body: ChatBody): unknown[] => {
+  const c = body.choices[0];
+  return openaiChunks({
+    text: c?.message.content ? [c.message.content] : [],
+    toolCalls: (c?.message.tool_calls ?? []).map((t) => ({
+      id: t.id,
+      name: t.function.name,
+      argPieces: [t.function.arguments],
+    })),
+    finish: c?.finish_reason ?? "stop",
+    ...(body.usage ? { usage: body.usage } : {}),
+  });
+};
 const goodChat = (body: Record<string, unknown>) =>
   body.tools ? toolCall("ping") : structuredOk();
 
@@ -94,6 +122,18 @@ beforeEach(async () => {
         res.writeHead(status, { "content-type": "application/json" });
         res.end(typeof body === "string" ? body : JSON.stringify(body));
       };
+      // A plain chat body, as SSE when the request asked for a stream (every call does).
+      const reply = (out: unknown) => {
+        const asked = (JSON.parse(raw || "{}") as { stream?: unknown }).stream === true;
+        if (!asked || typeof out === "string") return json(200, out);
+        if ((out as ChatBody).choices?.length === 0) {
+          // Only a usage chunk: a stream with no choice and no finish reason.
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          return void res.end(openaiSSE([{ id: "c", choices: [], usage: { prompt_tokens: 1 } }]));
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(openaiSSE(bodyToChunks(out as ChatBody)));
+      };
       if (path === "/api/version") return json(200, { version: mock.version });
       if (path === "/api/show") {
         return mock.showStatus === 200
@@ -116,7 +156,7 @@ beforeEach(async () => {
         if (out === "hang") return;
         if (typeof out === "object" && out !== null && "__delayMs" in out) {
           const { __delayMs } = out as { __delayMs: number };
-          setTimeout(() => json(200, structuredOk()), __delayMs);
+          setTimeout(() => reply(structuredOk()), __delayMs);
           return;
         }
         if (typeof out === "object" && out !== null && "__drip" in out) {
@@ -148,7 +188,7 @@ beforeEach(async () => {
         if (typeof out === "object" && out !== null && "__status" in out) {
           return json((out as { __status: number }).__status, { error: "server error" });
         }
-        return json(200, out);
+        return reply(out);
       }
       json(404, {});
     });
@@ -305,7 +345,7 @@ describe("resolveOllamaTimeout", () => {
       .chat({ model: "tiny:1b", system: "s", messages: [], maxTokens: 5 })
       .catch((e) => e);
     expect(err).toMatchObject({ code: "ollama_timeout" });
-    expect(err.message).toMatch(/timed out after 1s/);
+    expect(err.message).toMatch(/no output within 1s/);
     expect(err.message).toMatch(/models\.toml/);
   });
 });
@@ -334,7 +374,41 @@ describe("OllamaProvider", () => {
     await p.chat({ model: "tiny:1b", system: "s", messages: [], maxTokens: 5 });
     expect(chats()).toBe(1);
   });
-  test("invalid tool-call arguments fail closed with provider_bad_tool_args", async () => {
+  test("reasoning is sent as reasoning_effort only to a model with the thinking capability", async () => {
+    resetThinkingCache();
+    const p = new OllamaProvider(base);
+    const r = { model: "tiny:1b", system: "s", messages: [], maxTokens: 5 };
+    await p.chat({ ...r, reasoning: "low" });
+    expect(chatBodies[0]).not.toHaveProperty("reasoning_effort");
+    resetThinkingCache();
+    mock.capabilities = ["completion", "tools", "thinking"];
+    await p.chat({ ...r, reasoning: "low" });
+    await p.chat({ ...r, reasoning: "off" });
+    await p.chat(r);
+    expect(chatBodies[1]).toMatchObject({ reasoning_effort: "low" });
+    expect(chatBodies[2]).toMatchObject({ reasoning_effort: "none" });
+    expect(chatBodies[3]).not.toHaveProperty("reasoning_effort");
+    // The capability is asked once per model, not per call.
+    expect(hits["/api/show"]).toBe(2);
+    resetThinkingCache();
+    mock.showStatus = 500;
+    await p.chat({ ...r, reasoning: "high" });
+    expect(chatBodies[4]).not.toHaveProperty("reasoning_effort");
+    resetThinkingCache();
+  });
+  test("modelThinks: Ollama's thinking capability; known reasoning ids elsewhere; Claude only when asked", async () => {
+    resetThinkingCache();
+    expect(await modelThinks(ref, { baseUrl: base })).toBe(false);
+    resetThinkingCache();
+    mock.capabilities = ["completion", "thinking"];
+    expect(await modelThinks(ref, { baseUrl: base })).toBe(true);
+    resetThinkingCache();
+    expect(await modelThinks({ provider: "openai", model: "o3-mini" })).toBe(true);
+    expect(await modelThinks({ provider: "openai", model: "gpt-5" })).toBe(true);
+    expect(await modelThinks({ provider: "openai", model: "gpt-4o" })).toBe(false);
+    expect(await modelThinks({ provider: "anthropic", model: "claude-opus-5-5" })).toBe(false);
+  });
+  test("invalid tool-call arguments come back as an invalid call, never a throw", async () => {
     mock.chat = () => ({
       choices: [
         {
@@ -346,12 +420,10 @@ describe("OllamaProvider", () => {
       ],
     });
     const p = new OllamaProvider(base);
-    await expect(
-      p.chat({ model: "tiny:1b", system: "s", messages: [], maxTokens: 5 }),
-    ).rejects.toMatchObject({
-      code: "provider_bad_tool_args",
-      message: expect.stringContaining("ollama"),
-    });
+    const r = await p.chat({ model: "tiny:1b", system: "s", messages: [], maxTokens: 5 });
+    expect(r.message.toolCalls).toEqual([
+      { id: "c", name: "echo", arguments: {}, invalid: expect.any(String) },
+    ]);
   });
   test("connection failure maps to ollama_unreachable", async () => {
     const p = new OllamaProvider("http://127.0.0.1:1");
@@ -366,11 +438,11 @@ describe("OllamaProvider", () => {
       .chat({ model: "m", system: "s", messages: [], maxTokens: 5 })
       .catch((e) => e);
     expect(err).toMatchObject({ code: "ollama_timeout" });
-    expect(err.message).toMatch(/timed out after 100ms/);
+    expect(err.message).toMatch(/no output within 100ms/);
     expect(err.message).toMatch(/REWIRE_OLLAMA_TIMEOUT_S/);
     expect(err.hint).toMatch(/REWIRE_OLLAMA_TIMEOUT_S/);
   });
-  test("a non-streamed reply keeps one total timeout, even while the server is working", async () => {
+  test("a call without onDelta still times out when no output starts within the reply timeout", async () => {
     mock.chat = () => ({ __delayMs: 600 });
     const p = new OllamaProvider(base, tmo(200));
     const t0 = Date.now();
@@ -378,8 +450,41 @@ describe("OllamaProvider", () => {
       .chat({ model: "m", system: "s", messages: [], maxTokens: 5 })
       .catch((e) => e);
     expect(err).toMatchObject({ code: "ollama_timeout" });
-    expect(err.message).toMatch(/timed out after 200ms/);
+    expect(err.message).toMatch(/no output within 200ms/);
+    expect(err).toBeInstanceOf(OllamaTimeoutError);
+    expect(err.kind).toBe("first");
     expect(Date.now() - t0).toBeLessThan(550);
+  });
+  test("a call without onDelta is streamed: a long reply outlives the reply timeout (pipeline calls)", async () => {
+    const text = Array.from({ length: 12 }, (_, i) => `w${i} `);
+    const evs = openaiChunks({ text, finish: "stop" }).map((c) => `data: ${JSON.stringify(c)}\n\n`);
+    mock.chat = () => ({ __drip: [...evs, "data: [DONE]\n\n"], everyMs: 50 });
+    const p = new OllamaProvider(base, tmo(250), { idleTimeoutMs: 200 });
+    let first = 0;
+    const t0 = Date.now();
+    const r = await p.chat({
+      model: "m",
+      system: "s",
+      messages: [],
+      maxTokens: 5,
+      onFirstChunk: () => first++,
+    });
+    expect(Date.now() - t0).toBeGreaterThan(500);
+    expect(r.message.text).toBe(text.join(""));
+    expect(first).toBe(1);
+    expect(chatBodies[0]).toMatchObject({ stream: true });
+  });
+  test("a call without onDelta that goes silent mid-reply fails on the idle timeout", async () => {
+    const evs = openaiChunks({ text: ["a", "b"], finish: "stop" }).map(
+      (c) => `data: ${JSON.stringify(c)}\n\n`,
+    );
+    mock.chat = () => ({ __drip: evs.slice(0, 2), everyMs: 20, after: "hang" });
+    const p = new OllamaProvider(base, tmo(5_000), { idleTimeoutMs: 150 });
+    const err = await p
+      .chat({ model: "m", system: "s", messages: [], maxTokens: 5 })
+      .catch((e) => e);
+    expect(err).toMatchObject({ code: "ollama_timeout", kind: "idle" });
+    expect(err.message).toMatch(/no output for 150ms/);
   });
   test("on the default, the hint says the variable is not set in this process", async () => {
     mock.chat = () => "hang";
@@ -417,7 +522,7 @@ describe("OllamaProvider", () => {
       .chat({ model: "tiny:1b", system: "s", messages: [], maxTokens: 5 })
       .catch((e) => e);
     expect(err).toMatchObject({ code: "ollama_timeout" });
-    expect(err.message).toMatch(/timed out after 1s/);
+    expect(err.message).toMatch(/no output within 1s/);
     expect(err.message).toMatch(/REWIRE_OLLAMA_TIMEOUT_S/);
     expect(Date.now() - t0).toBeLessThan(10_000);
   });
@@ -484,18 +589,22 @@ describe("OllamaProvider streaming (onDelta)", () => {
         usage,
       },
     },
-  ])("$name: streamed equals non-streamed, and only the streamed body has stream", async (c) => {
-    mock.chat = (b) => (b.stream ? { __sse: openaiSSE(openaiChunks(c.chunks)) } : c.json);
-    const p = new OllamaProvider(base);
-    const plain = await p.chat(req);
-    const deltas: string[] = [];
-    const streamed = await p.chat({ ...req, onDelta: (d) => deltas.push(d) });
-    expect(streamed).toEqual(plain);
-    expect(deltas.join("")).toBe(plain.message.text);
-    expect(chatBodies[0]).not.toHaveProperty("stream");
-    expect(chatBodies[0]).not.toHaveProperty("stream_options");
-    expect(chatBodies[1]).toMatchObject({ stream: true, stream_options: { include_usage: true } });
-  });
+  ])(
+    "$name: with or without onDelta, the streamed reply equals the non-streamed one",
+    async (c) => {
+      mock.chat = (b) => (b.stream ? { __sse: openaiSSE(openaiChunks(c.chunks)) } : c.json);
+      const p = new OllamaProvider(base);
+      const plain = await p.chat(req);
+      const deltas: string[] = [];
+      const streamed = await p.chat({ ...req, onDelta: (d) => deltas.push(d) });
+      expect(plain).toEqual(fromOpenAIResponse(c.json, "ollama"));
+      expect(streamed).toEqual(plain);
+      expect(deltas.join("")).toBe(plain.message.text);
+      for (const body of chatBodies) {
+        expect(body).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+      }
+    },
+  );
   const partial = () =>
     openaiSSE(openaiChunks({ text: ["par", "tial"], finish: "stop" }).slice(0, 3), false);
   const events = (text: string[]) =>
@@ -799,7 +908,7 @@ describe("assertRoleFit", () => {
       ollamaTimeout: { ms: 150, source: "models.toml" },
     }).catch((e) => e);
     expect(err).toMatchObject({ code: "ollama_timeout" });
-    expect(err.message).toMatch(/timed out after 150ms/);
+    expect(err.message).toMatch(/no output within 150ms/);
     expect(err.message).toMatch(/models\.toml/);
   });
   test("chat timeout is not cached and has a distinct message", async () => {
@@ -809,7 +918,7 @@ describe("assertRoleFit", () => {
       chatTimeoutMs: 100,
     }).catch((e) => e);
     expect(err).toMatchObject({ code: "ollama_timeout" });
-    expect(err.message).toMatch(/timed out after/);
+    expect(err.message).toMatch(/no output within/);
     expect(err.message).not.toMatch(/not reachable/);
     await expect(readFile(join(cache, "fitness.json"), "utf8")).rejects.toThrow();
   });
@@ -832,9 +941,9 @@ describe("assertRoleFit", () => {
     await expect(fit("implementer")).rejects.toMatchObject({ code: "model_unfit" });
     expect((await readCache())["sha256:abc:implementer"].ok).toBe(false);
   });
-  test("a chat response with no choices is provider_bad_response, not cached, re-run next call", async () => {
+  test("a reply with no choices (a stream with no finish) is a dropped request, not cached, re-run next call", async () => {
     mock.chat = () => ({ choices: [] });
-    await expect(fit("reviewer")).rejects.toMatchObject({ code: "provider_bad_response" });
+    await expect(fit("reviewer")).rejects.toMatchObject({ code: "ollama_request_dropped" });
     await expect(readFile(join(cache, "fitness.json"), "utf8")).rejects.toThrow();
     mock.chat = goodChat;
     await fit("reviewer");
@@ -938,6 +1047,8 @@ describe("instrumentProvider (#55)", () => {
         messages: 1,
       });
       expect(typeof calls[0].ms).toBe("number");
+      // Streamed internally, so the prompt-reading time is known without onDelta.
+      expect(typeof calls[0].firstChunkMs).toBe("number");
       expect(calls[1]).toMatchObject({ ok: false });
       expect(JSON.stringify(lines)).not.toContain("hello");
     } finally {

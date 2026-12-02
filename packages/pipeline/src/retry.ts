@@ -1,5 +1,10 @@
 import { RewireError } from "@rewire/core";
-import type { ChatRequest, ChatResponse, Provider } from "@rewire/providers";
+import {
+  type ChatRequest,
+  type ChatResponse,
+  OllamaTimeoutError,
+  type Provider,
+} from "@rewire/providers";
 
 /**
  * Retrying a run's model calls (design decision #43). A run is long and unattended, so one model
@@ -48,6 +53,21 @@ export function transient(e: unknown): boolean {
   }
 }
 
+/**
+ * Retries of a request that timed out before any output (Ollama's first-chunk timeout, or a
+ * total one): sending the identical prompt again costs another whole reply timeout and mostly
+ * fails the same way (the model reads it too slowly), so it gets one retry (a model that was
+ * still loading), not three. A reply that stalled after it started (`idle`) keeps the full
+ * schedule: that is a passing hiccup.
+ */
+export const MAX_SLOW_RETRIES = 1;
+
+/** Whether `e` is a timeout before any output (see `MAX_SLOW_RETRIES`). */
+export function tooSlow(e: unknown): boolean {
+  if (!(e instanceof RewireError) || e.code !== "ollama_timeout") return false;
+  return !(e instanceof OllamaTimeoutError && e.kind === "idle");
+}
+
 export type RetryEvent = { attempt: number; code: string; delayMs: number };
 
 export type RetryOptions = {
@@ -91,12 +111,14 @@ export function retrying(provider: Provider, o: RetryOptions = {}): Provider {
             },
           }
         : req;
+      let slowRetries = 0;
       for (let attempt = 0; ; attempt++) {
         try {
           return await provider.chat(sent);
         } catch (e) {
           const delay = delays[attempt];
           if (delay === undefined || streamed || req.signal?.aborted || !transient(e)) throw e;
+          if (tooSlow(e) && slowRetries++ >= MAX_SLOW_RETRIES) throw e;
           try {
             o.onRetry?.({ attempt: attempt + 1, code: (e as RewireError).code, delayMs: delay });
           } catch {

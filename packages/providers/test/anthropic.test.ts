@@ -6,10 +6,190 @@ import {
   mapAnthropicStopReason,
   toAnthropicParams,
 } from "../src/anthropic.js";
+import { ANTHROPIC_THINKING_BUDGET } from "../src/reasoning.js";
 import type { ChatRequest } from "../src/types.js";
 import { anthropicEvents, anthropicSSE, type FetchReply, scriptedFetch } from "./sse.js";
 
+describe("anthropic prompt caching", () => {
+  const req: ChatRequest = {
+    model: "m",
+    system: "SYS",
+    maxTokens: 50,
+    tools: [{ name: "t", description: "d", inputSchema: { type: "object" } }],
+    messages: [
+      { role: "user", content: "task" },
+      { role: "assistant", content: "", toolCalls: [{ id: "a", name: "t", arguments: {} }] },
+      { role: "tool", content: "r1", toolCallId: "a" },
+      { role: "assistant", content: "", toolCalls: [{ id: "b", name: "t", arguments: {} }] },
+      { role: "tool", content: "r2", toolCallId: "b" },
+    ],
+  };
+  test("breakpoints on the system prompt and the last block of the last two user messages", () => {
+    const p = toAnthropicParams(req, { cache: true });
+    expect(p.system).toEqual([{ type: "text", text: "SYS", cache_control: { type: "ephemeral" } }]);
+    const marked = JSON.stringify(p).match(/cache_control/g) ?? [];
+    expect(marked).toHaveLength(3);
+    expect(p.messages[0]).toEqual({ role: "user", content: "task" });
+    expect(p.messages[2]).toEqual({
+      role: "user",
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "a",
+          content: "r1",
+          cache_control: { type: "ephemeral" },
+        },
+      ],
+    });
+    expect(p.messages[4]?.content).toEqual([
+      {
+        type: "tool_result",
+        tool_use_id: "b",
+        content: "r2",
+        cache_control: { type: "ephemeral" },
+      },
+    ]);
+    // Without `cache` the params are as before.
+    expect(JSON.stringify(toAnthropicParams(req))).not.toContain("cache_control");
+  });
+  test("a plain user message becomes a text block with the breakpoint; the next call keeps the prefix", () => {
+    const one = toAnthropicParams(
+      { ...req, messages: [{ role: "user", content: "hi" }] },
+      { cache: true },
+    );
+    expect(one.messages[0]?.content).toEqual([
+      { type: "text", text: "hi", cache_control: { type: "ephemeral" } },
+    ]);
+  });
+  test("usage: input is the whole prompt; cache reads and writes are reported beside it", () => {
+    const r = fromAnthropicResponse({
+      content: [{ type: "text", text: "x" }],
+      stop_reason: "end_turn",
+      usage: {
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_input_tokens: 900,
+        cache_creation_input_tokens: 90,
+      },
+    });
+    expect(r.usage).toEqual({
+      inputTokens: 1000,
+      outputTokens: 5,
+      cachedInputTokens: 900,
+      cacheWriteTokens: 90,
+    });
+    const plain = fromAnthropicResponse({
+      content: [],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 10, output_tokens: 5 },
+    });
+    expect(plain.usage).toEqual({ inputTokens: 10, outputTokens: 5 });
+  });
+  test("a request over the SDK's non-streaming cap is streamed without onDelta", async () => {
+    let streamed = 0;
+    let created = 0;
+    const final = { content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: {} };
+    const client = {
+      messages: {
+        create: async () => {
+          created++;
+          return final;
+        },
+        stream: () => {
+          streamed++;
+          const handlers: Record<string, (e: unknown) => void> = {};
+          return {
+            on(ev: string, h: (e: unknown) => void) {
+              handlers[ev] = h;
+              return this;
+            },
+            abort() {},
+            async finalMessage() {
+              handlers.streamEvent?.({ type: "content_block_start" });
+              handlers.streamEvent?.({ type: "message_stop" });
+              return final;
+            },
+          };
+        },
+      },
+    } as unknown as ConstructorParameters<typeof AnthropicProvider>[1];
+    const p = new AnthropicProvider("k", client);
+    await p.chat({ ...req, maxTokens: 8192 });
+    expect([created, streamed]).toEqual([1, 0]);
+    const r = await p.chat({ ...req, maxTokens: 32_000 });
+    expect([created, streamed]).toEqual([1, 1]);
+    expect(r.message.text).toBe("ok");
+  });
+});
+
+describe("anthropic thinking", () => {
+  const thinkingBlock = { type: "thinking", thinking: "hmm", signature: "sig" };
+  test("reasoning enables thinking with its budget on top of max_tokens; off and unset do not", () => {
+    const req: ChatRequest = { model: "m", system: "s", maxTokens: 8192, messages: [] };
+    const p = toAnthropicParams({ ...req, reasoning: "medium" });
+    expect(p.thinking).toEqual({
+      type: "enabled",
+      budget_tokens: ANTHROPIC_THINKING_BUDGET.medium,
+    });
+    expect(p.max_tokens).toBe(8192 + ANTHROPIC_THINKING_BUDGET.medium);
+    expect(toAnthropicParams({ ...req, reasoning: "off" })).not.toHaveProperty("thinking");
+    expect(toAnthropicParams(req)).not.toHaveProperty("thinking");
+    expect(toAnthropicParams(req).max_tokens).toBe(8192);
+  });
+  test("thinking blocks come back in reasoningBlocks and go first in the tool turn they belong to", () => {
+    const r = fromAnthropicResponse({
+      content: [
+        thinkingBlock,
+        { type: "redacted_thinking", data: "x" },
+        { type: "tool_use", id: "a", name: "t", input: {} },
+      ],
+      stop_reason: "tool_use",
+    });
+    expect(r.message.reasoningBlocks).toEqual([
+      thinkingBlock,
+      { type: "redacted_thinking", data: "x" },
+    ]);
+    const messages = [
+      { role: "user" as const, content: "go" },
+      {
+        role: "assistant" as const,
+        content: "",
+        toolCalls: r.message.toolCalls,
+        reasoningBlocks: r.message.reasoningBlocks,
+      },
+      { role: "tool" as const, content: "ok", toolCallId: "a" },
+    ];
+    const on = toAnthropicParams({
+      model: "m",
+      system: "s",
+      maxTokens: 10,
+      messages,
+      reasoning: "low",
+    });
+    expect(on.messages[1]?.content).toEqual([
+      thinkingBlock,
+      { type: "redacted_thinking", data: "x" },
+      { type: "tool_use", id: "a", name: "t", input: {} },
+    ]);
+    // Without thinking on, the blocks are not sent.
+    const off = toAnthropicParams({ model: "m", system: "s", maxTokens: 10, messages });
+    expect(off.messages[1]?.content).toEqual([{ type: "tool_use", id: "a", name: "t", input: {} }]);
+  });
+});
+
 describe("anthropic mapping", () => {
+  test("toolChoice none keeps the tools and sends tool_choice none", () => {
+    const p = toAnthropicParams({
+      model: "m",
+      system: "s",
+      maxTokens: 5,
+      messages: [{ role: "user", content: "hi" }],
+      tools: [{ name: "t", description: "d", inputSchema: { type: "object" } }],
+      toolChoice: "none",
+    });
+    expect(p.tools).toHaveLength(1);
+    expect(p.tool_choice).toEqual({ type: "none" });
+  });
   test("request: system field, tool_use blocks, merged tool_results", () => {
     const p = toAnthropicParams({
       model: "m",
@@ -231,7 +411,7 @@ describe("anthropic streaming (onDelta)", () => {
   test("without onDelta the request body is exactly toAnthropicParams", async () => {
     const { provider, bodies } = mk(() => ({ json: cases[0]?.json }));
     await provider.chat(req);
-    expect(bodies[0]).toEqual(JSON.parse(JSON.stringify(toAnthropicParams(req))));
+    expect(bodies[0]).toEqual(JSON.parse(JSON.stringify(toAnthropicParams(req, { cache: true }))));
   });
   test("abort mid-stream throws provider_aborted", async () => {
     const ac = new AbortController();
@@ -369,7 +549,7 @@ describe("anthropic onFirstChunk", () => {
     let n = 0;
     await provider.chat({ ...req, onFirstChunk: () => n++ });
     expect(n).toBe(0);
-    expect(bodies[0]).toEqual(JSON.parse(JSON.stringify(toAnthropicParams(req))));
+    expect(bodies[0]).toEqual(JSON.parse(JSON.stringify(toAnthropicParams(req, { cache: true }))));
     await provider.chat({ ...req, onDelta: () => {} });
     await provider.chat({ ...req, onDelta: () => {}, onFirstChunk: () => n++ });
     expect(bodies[2]).toEqual(bodies[1]);

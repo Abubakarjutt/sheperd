@@ -151,7 +151,11 @@ async function settle<T>(p: Promise<T>): Promise<T | undefined> {
  * request failing only removes that source; a model missing from /api/tags gets the default
  * (even if /api/show answered: conservative on a transient /api/tags failure).
  */
-async function ollamaWindow(baseUrl: string, model: string): Promise<ContextWindow> {
+async function ollamaWindow(
+  baseUrl: string,
+  model: string,
+  env: NodeJS.ProcessEnv,
+): Promise<ContextWindow> {
   const [loaded, tag, show] = await Promise.all([
     settle(getLoadedOllamaModel(baseUrl, model)),
     settle(findOllamaTag(baseUrl, model)),
@@ -167,7 +171,12 @@ async function ollamaWindow(baseUrl: string, model: string): Promise<ContextWind
   if (tag === undefined) return digest !== undefined ? { ...DEFAULT, digest } : DEFAULT;
   const fromShow = show?.numCtx ?? show?.contextLength ?? null;
   if (fromShow !== null) {
-    return withDigest(Math.min(fromShow, OLLAMA_PROVISIONAL_WINDOW_CAP), "model");
+    // The runtime context, when this process knows the server's setting: Ollama loads a model
+    // with OLLAMA_CONTEXT_LENGTH, not its trained maximum (an MLX runner logs `context_length=
+    // 262144 projected_context_length=65536`). /api/ps reports the runtime one once loaded.
+    const runtime = positiveInt(Number((env.OLLAMA_CONTEXT_LENGTH ?? "").trim() || Number.NaN));
+    const cap = Math.min(OLLAMA_PROVISIONAL_WINDOW_CAP, runtime ?? OLLAMA_PROVISIONAL_WINDOW_CAP);
+    return withDigest(Math.min(fromShow, cap), "model");
   }
   return withDigest(DEFAULT_CONTEXT_WINDOW, "default");
 }
@@ -210,7 +219,7 @@ export async function contextWindow(
     }
     case "ollama": {
       const baseUrl = resolveBaseUrl(opts, env);
-      return baseUrl === undefined ? DEFAULT : ollamaWindow(baseUrl, ref.model);
+      return baseUrl === undefined ? DEFAULT : ollamaWindow(baseUrl, ref.model, env);
     }
   }
 }

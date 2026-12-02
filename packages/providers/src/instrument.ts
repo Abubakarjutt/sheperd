@@ -30,16 +30,14 @@ export function instrumentProvider(
         ...(req.timeoutMs !== undefined ? { timeoutMs: req.timeoutMs } : {}),
       };
       const onFirstChunk = req.onFirstChunk;
-      const wrapped: ChatRequest =
-        req.onDelta === undefined
-          ? req
-          : {
-              ...req,
-              onFirstChunk: () => {
-                firstChunkMs = Date.now() - started;
-                onFirstChunk?.();
-              },
-            };
+      // Always passed: a provider that streams without `onDelta` (Ollama) reports it too.
+      const wrapped: ChatRequest = {
+        ...req,
+        onFirstChunk: () => {
+          firstChunkMs = Date.now() - started;
+          onFirstChunk?.();
+        },
+      };
       try {
         const res = await inner.chat(wrapped);
         logEvent("model_call", {

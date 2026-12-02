@@ -523,6 +523,7 @@ async function runPlanImpl(input: PlanInput): Promise<RunOutcome> {
       runId: st.planId,
       routing: input.routing,
       providers: input.providers,
+      ...(input.output ? { output: input.output } : {}),
       policy: input.policy,
       emit,
       ...(input.signal ? { signal: input.signal } : {}),

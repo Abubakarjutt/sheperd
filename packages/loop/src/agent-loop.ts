@@ -6,6 +6,7 @@ import {
   DEFAULT_CONTEXT_WINDOW,
   formulaLimit,
   type ToolCall,
+  type Usage,
 } from "@rewire/providers";
 import { fitRequest } from "./context-budget.js";
 import type { AgentTool, RunAgentOptions, RunAgentResult, ToolResult } from "./types.js";
@@ -21,6 +22,52 @@ const READING_SHARE = 0.8;
 const MIN_READABLE = 8000;
 /** Calls with fewer input tokens say little about reading speed. */
 const MIN_RATE_SAMPLE = 1000;
+/** Turns in a row with only malformed tool calls before the stage fails (`provider_bad_tool_args`). */
+export const MAX_INVALID_ARG_TURNS = 3;
+/** A request's output cap when the stage sets none. */
+export const DEFAULT_MAX_TOKENS = 8192;
+/**
+ * Replies in a row cut off at the output cap with no tool call that the loop answers with
+ * `lengthNudge` and continues; the next one ends the run as a final reply did before.
+ */
+export const MAX_LENGTH_CONTINUES = 3;
+
+/**
+ * How many prompt tokens a call had to read rather than take from the server's prefix cache, or
+ * undefined when that is unknown, for the reading speed (#46): a cache hit read in a moment would
+ * otherwise make the model look many times faster than it reads, and the guard would let through
+ * prompts it cannot read in time after the next cache miss. Known when the provider reports its
+ * cache hits; when the request only appended to the previous one (the previous prompt is the
+ * most a cache can hold, so this can only understate the speed); and on a run's first call
+ * without prior history (nothing of it was sent before). After a clearing or with prior history
+ * the cached share is unknown, so the call is not a sample.
+ */
+export function uncachedRead(
+  usage: Usage,
+  prevInput: number | undefined,
+  appendOnly: boolean,
+  fresh: boolean,
+): number | undefined {
+  if (usage.cachedInputTokens !== undefined) return usage.inputTokens - usage.cachedInputTokens;
+  if (prevInput === undefined) return fresh ? usage.inputTokens : undefined;
+  return appendOnly ? usage.inputTokens - prevInput : undefined;
+}
+
+/** With `wrapUp`, the model is told how many calls are left once this many or fewer remain. */
+export const WRAP_UP_TURNS = 3;
+
+/** The `wrapUp` note for a request with `left` calls left, this one included. */
+export function wrapUpNote(left: number): string {
+  if (left <= 1) {
+    return "This is your last turn in this run: tools are off now. Reply with a short final summary: what you did, what is still missing or failing, and what the next step needs to know.";
+  }
+  return `Note: ${left} turns are left in this run, this one included; the last one has no tools. Prioritise finishing what matters most, in few large steps.`;
+}
+
+/** What the loop tells a model whose reply hit the output cap before it acted or finished. */
+export function lengthNudge(): string {
+  return `Your reply hit the output token limit before you finished or called a tool, so nothing was done. Continue in smaller steps: think less before acting, make one tool call at a time, and write large files in smaller pieces (create the file with part of it, then add the rest with further edits).`;
+}
 
 function truncate(content: string): string {
   const buf = Buffer.from(content, "utf8");
@@ -87,7 +134,9 @@ async function runTool(
 }
 
 /** The call as history keeps it: its tool's `storedArguments` in place of the real ones. */
-function storedCall(call: ToolCall, tools: AgentTool[]): ToolCall {
+function storedCall(withMarker: ToolCall, tools: AgentTool[]): ToolCall {
+  const { invalid: _invalid, ...call } = withMarker;
+  if (_invalid !== undefined) return call;
   const owner = tools.find((t) => t.spec.name === call.name);
   if (!owner?.storedArguments) return call;
   let stored: Record<string, unknown> | undefined;
@@ -131,6 +180,9 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
   const usage = { inputTokens: 0, outputTokens: 0 };
   let turns = 0;
   let lastText = "";
+  let invalidTurns = 0;
+  let lengthStops = 0;
+  const maxTokens = opts.maxTokens ?? DEFAULT_MAX_TOKENS;
 
   const finish = (endedBy: RunAgentResult["endedBy"], error?: RewireError): RunAgentResult => ({
     messages,
@@ -153,9 +205,13 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
   const cleared = new Map<number, string>();
   let window = DEFAULT_CONTEXT_WINDOW;
   let windowReads = 0;
-  // The fastest reading speed this run has shown at least (#46): input tokens over a whole call's
-  // time, which also covers writing the reply, so it never overstates how fast the model reads.
+  // The fastest reading speed this run has shown at least (#46): tokens the model had to read
+  // (`uncachedRead`) over the time to its first output when the call streamed (every Ollama
+  // call), else over the whole call (which includes writing, so it can only understate).
   let readRate: number | undefined;
+  // The previous call's prompt tokens, and whether this request only appended to that prompt.
+  let prevInput: number | undefined;
+  let appendOnly = false;
   const readWindow = async (): Promise<void> => {
     windowReads++;
     try {
@@ -194,6 +250,7 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
           ...(readable !== undefined && readable < limit ? { readable } : {}),
         });
         sent = fit.messages;
+        appendOnly = fit.newly === 0;
         estimated = budget.estimator.estimate(opts.system, sent, specs);
         if (fit.newly > 0) {
           opts.emit({
@@ -211,18 +268,35 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
       }
     }
 
+    // Turns running out (option `wrapUp`): a note after everything else, never stored, so the
+    // stored history (and the prompt prefix a server caches) stays as it was.
+    const left = opts.maxTurns - turns;
+    const lastTurn = opts.wrapUp === true && left === 1;
+    if (opts.wrapUp === true && left <= WRAP_UP_TURNS) {
+      sent = [...sent, { role: "user", content: wrapUpNote(left) }];
+    }
+
     let res: ChatResponse;
     turns++;
     const started = Date.now();
+    let firstChunkAt: number | undefined;
     try {
       res = await provider.chat({
         model: opts.model,
         system: opts.system,
         messages: sent,
         tools: specs,
-        maxTokens: opts.maxTokens ?? 8192,
+        ...(lastTurn && specs.length > 0 ? { toolChoice: "none" as const } : {}),
+        maxTokens,
         ...(signal ? { signal } : {}),
         ...(opts.onText ? { onDelta: opts.onText } : {}),
+        ...(budget?.replyTimeoutMs !== undefined
+          ? {
+              onFirstChunk: () => {
+                firstChunkAt ??= Date.now();
+              },
+            }
+          : {}),
       });
     } catch (e) {
       if (signal?.aborted || (e instanceof RewireError && e.code === "provider_aborted")) {
@@ -232,11 +306,12 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
     }
     if (signal?.aborted) return finish("aborted");
     if (budget) {
-      const secs = (Date.now() - started) / 1000;
-      const read = res.usage.inputTokens;
-      if (Number.isFinite(read) && read >= MIN_RATE_SAMPLE && secs > 0) {
+      const secs = ((firstChunkAt ?? Date.now()) - started) / 1000;
+      const read = uncachedRead(res.usage, prevInput, appendOnly, history.length === 0);
+      if (read !== undefined && Number.isFinite(read) && read >= MIN_RATE_SAMPLE && secs > 0) {
         readRate = Math.max(readRate ?? 0, read / secs);
       }
+      prevInput = res.usage.inputTokens;
       if (estimated !== undefined) {
         try {
           budget.estimator.observe?.(estimated, res.usage.inputTokens);
@@ -271,7 +346,25 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
       content: text === "" && toolCalls.length === 0 ? NO_TEXT : text,
     };
     if (toolCalls.length > 0) assistant.toolCalls = toolCalls.map((c) => storedCall(c, tools));
+    // Opaque to everything but the provider that wrote them (Anthropic thinking blocks, which
+    // must go back with a tool-using turn while thinking is on).
+    if (res.message.reasoningBlocks && res.message.reasoningBlocks.length > 0) {
+      assistant.reasoningBlocks = res.message.reasoningBlocks;
+    }
     messages.push(assistant);
+
+    if (lastTurn) {
+      // The summary turn: nothing more runs. Calls sent anyway get results so the history stays
+      // valid for a caller that continues from it.
+      for (const call of toolCalls) {
+        messages.push({
+          role: "tool",
+          content: `Tool call "${call.name}" was not executed: the run is out of turns.`,
+          toolCallId: call.id,
+        });
+      }
+      return finish("max_turns");
+    }
 
     if (toolCalls.length > 0) {
       for (const call of toolCalls) {
@@ -284,6 +377,11 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
         } else if (res.stopReason === "length") {
           result = {
             content: `Tool call "${call.name}" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.`,
+            isError: true,
+          };
+        } else if (call.invalid !== undefined) {
+          result = {
+            content: `Tool call "${call.name}" was not executed: ${call.invalid}. Re-issue it with arguments that are one complete JSON object matching the tool's schema; split very large content into smaller calls.`,
             isError: true,
           };
         } else {
@@ -317,6 +415,20 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
           summary: `${call.name} ${shown.slice(0, 200)}`,
         });
       }
+      // Malformed arguments go back to the model (above); a model that sends nothing else turn
+      // after turn is not going to recover, so the stage fails as it did before, just later.
+      if (toolCalls.every((c) => c.invalid !== undefined)) {
+        invalidTurns++;
+        if (invalidTurns >= MAX_INVALID_ARG_TURNS) {
+          return finish(
+            "error",
+            new RewireError(
+              "provider_bad_tool_args",
+              `the model sent only tool calls with invalid arguments for ${invalidTurns} turns in a row`,
+            ),
+          );
+        }
+      } else invalidTurns = 0;
       continue;
     }
 
@@ -324,6 +436,17 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
       messages.push({ role: "user", content: NO_CALL_NUDGE });
       continue;
     }
+
+    // A reply cut off at the output cap with no tool call is not the model finishing: usually a
+    // reasoning model spent the whole cap thinking, or tried to write a whole file in one reply.
+    // A stage with its own finishTurn hook decides about truncation itself (the implementer).
+    if (res.stopReason === "length" && !hooks?.finishTurn) {
+      if (lengthStops < MAX_LENGTH_CONTINUES) {
+        lengthStops++;
+        messages.push({ role: "user", content: lengthNudge() });
+        continue;
+      }
+    } else lengthStops = 0;
 
     if (hooks?.finishTurn) {
       let decision: Awaited<ReturnType<NonNullable<typeof hooks.finishTurn>>>;

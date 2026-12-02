@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { RewireError } from "@rewire/core";
 import OpenAI from "openai";
 import { providerError, streamCallbackFailed } from "./errors.js";
@@ -23,6 +24,16 @@ export type OpenAIParamOptions = {
    * (https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx).
    */
   maxTokensField?: "max_completion_tokens" | "max_tokens";
+  /**
+   * `toolChoice: "none"` sends no tools instead of `tool_choice: "none"` (Ollama, whose
+   * OpenAI-compatible docs do not list `tool_choice`).
+   */
+  dropToolsForNone?: boolean;
+  /**
+   * The `reasoning_effort` field: a value to send, null for none, undefined for the default
+   * mapping of `ChatRequest.reasoning` (its level; `off` sends nothing).
+   */
+  reasoningEffort?: string | null;
 };
 
 export function toOpenAIParams(req: ChatRequest, opts: OpenAIParamOptions = {}) {
@@ -56,14 +67,24 @@ export function toOpenAIParams(req: ChatRequest, opts: OpenAIParamOptions = {}) 
       type: "function";
       function: { name: string; description: string; parameters: Record<string, unknown> };
     }[];
+    tool_choice?: "none";
+    reasoning_effort?: string;
   } = { model: req.model, messages };
   if (opts.maxTokensField === "max_tokens") params.max_tokens = req.maxTokens;
   else params.max_completion_tokens = req.maxTokens;
-  if (req.tools && req.tools.length > 0) {
+  const effort =
+    opts.reasoningEffort !== undefined
+      ? opts.reasoningEffort
+      : req.reasoning !== undefined && req.reasoning !== "off"
+        ? req.reasoning
+        : null;
+  if (effort !== null) params.reasoning_effort = effort;
+  if (req.tools && req.tools.length > 0 && !(req.toolChoice === "none" && opts.dropToolsForNone)) {
     params.tools = req.tools.map((t) => ({
       type: "function" as const,
       function: { name: t.name, description: t.description, parameters: t.inputSchema },
     }));
+    if (req.toolChoice === "none") params.tool_choice = "none";
   }
   return params;
 }
@@ -81,6 +102,13 @@ export function mapOpenAIFinishReason(r: string | null | undefined): StopReason 
   }
 }
 
+/** `prompt_tokens` counts the whole prompt; `cached_tokens` the part read from the prompt cache. */
+type OUsage = {
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  prompt_tokens_details?: { cached_tokens?: number | null } | null;
+};
+
 type OResponse = {
   choices: ReadonlyArray<{
     finish_reason?: string | null;
@@ -93,41 +121,62 @@ type OResponse = {
       }> | null;
     };
   }>;
-  usage?: { prompt_tokens?: number | null; completion_tokens?: number | null } | null;
+  usage?: OUsage | null;
 };
 
-function parseArgs(raw: unknown, name: string, provider: string): Record<string, unknown> {
+/**
+ * The call's arguments, or why they are unusable. Invalid JSON (often arguments cut off at the
+ * output limit) is not a provider failure: the agent loop tells the model, which re-issues the call.
+ */
+function parseArgs(
+  raw: unknown,
+): { args: Record<string, unknown> } | { args: Record<string, never>; invalid: string } {
+  const text = typeof raw === "string" ? raw : "";
   let parsed: unknown;
   try {
-    parsed = JSON.parse(typeof raw === "string" ? raw : "");
-  } catch {
-    throw new RewireError(
-      "provider_bad_tool_args",
-      `${provider} tool call "${name}" has invalid JSON arguments`,
-    );
+    parsed = JSON.parse(text);
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    return { args: {}, invalid: `the arguments are not valid JSON (${why.slice(0, 200)})` };
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new RewireError(
-      "provider_bad_tool_args",
-      `${provider} tool call "${name}" arguments are not an object`,
-    );
+    return { args: {}, invalid: "the arguments are not a JSON object" };
   }
-  return parsed as Record<string, unknown>;
+  return { args: parsed as Record<string, unknown> };
+}
+
+/**
+ * A stable id for a tool call the server sent without one: derived from the call's position,
+ * name and raw arguments, so the same reply always gets the same id (a resent prompt keeps its
+ * prefix) and two calls of one reply never share one. Tool results must name their call, so an
+ * empty id would make the next request fail (`provider_bad_request`).
+ */
+export function syntheticToolCallId(index: number, name: string, rawArguments: string): string {
+  const h = createHash("sha256").update(`${index}\0${name}\0${rawArguments}`).digest("hex");
+  return `call_rw${index}_${h.slice(0, 16)}`;
 }
 
 export function fromOpenAIResponse(resp: OResponse, provider = "openai"): ChatResponse {
+  const cached = resp.usage?.prompt_tokens_details?.cached_tokens;
   const choice = resp.choices[0];
   if (!choice)
     throw new RewireError("provider_bad_response", `${provider} response has no choices`);
   const toolCalls: ToolCall[] = [];
-  for (const c of choice.message.tool_calls ?? []) {
+  const seen = new Set<string>();
+  for (const [i, c] of (choice.message.tool_calls ?? []).entries()) {
     if (!c.function) {
       throw new RewireError("provider_bad_response", `${provider} tool call has no function`);
     }
+    const raw = typeof c.function.arguments === "string" ? c.function.arguments : "";
+    let id = typeof c.id === "string" ? c.id.trim() : "";
+    if (id === "" || seen.has(id)) id = syntheticToolCallId(i, c.function.name, raw);
+    seen.add(id);
+    const parsed = parseArgs(c.function.arguments);
     toolCalls.push({
-      id: c.id,
+      id,
       name: c.function.name,
-      arguments: parseArgs(c.function.arguments, c.function.name, provider),
+      arguments: parsed.args,
+      ...("invalid" in parsed ? { invalid: parsed.invalid } : {}),
     });
   }
   return {
@@ -136,6 +185,7 @@ export function fromOpenAIResponse(resp: OResponse, provider = "openai"): ChatRe
     usage: {
       inputTokens: resp.usage?.prompt_tokens ?? 0,
       outputTokens: resp.usage?.completion_tokens ?? 0,
+      ...(typeof cached === "number" ? { cachedInputTokens: cached } : {}),
     },
   };
 }
@@ -154,7 +204,7 @@ type OChunk = {
       }> | null;
     } | null;
   }> | null;
-  usage?: { prompt_tokens?: number | null; completion_tokens?: number | null } | null;
+  usage?: OUsage | null;
 };
 
 /** Streaming params: the non-streamed params plus `stream` and a final usage chunk. */

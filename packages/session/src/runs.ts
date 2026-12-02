@@ -9,6 +9,7 @@ import {
 } from "@rewire/core";
 import {
   type Checkpoint,
+  type OutputConfig,
   type PipelineSeams,
   type PlanInput,
   type RoleRouting,
@@ -52,6 +53,8 @@ export type RunControllerOptions = {
   repo: string;
   routing: RoleRouting;
   providers: (ref: ModelRef) => Provider;
+  /** Passed to the pipeline as `output` (models.toml `[output]`). */
+  output?: OutputConfig;
   /** Passed to the pipeline as `ollamaTimeout` (its preflight smoke test). */
   ollamaTimeout?: OllamaTimeout;
   policy: Policy;
@@ -251,6 +254,7 @@ export class RunController {
       ...(this.opts.web ? { web: this.opts.web } : {}),
       ...(this.opts.faux ? { faux: true } : {}),
       ...(this.opts.ollamaTimeout ? { ollamaTimeout: this.opts.ollamaTimeout } : {}),
+      ...(this.opts.output ? { output: this.opts.output } : {}),
       ...(this.opts.seams ? { seams: this.opts.seams } : {}),
     };
     const pipeline = this.opts.pipeline ?? runPipeline;

@@ -5,6 +5,7 @@ export * from "./failure-report.js";
 export * from "./fix-loop.js";
 export * from "./frozen.js";
 export * from "./orchestrator.js";
+export * from "./output.js";
 export * from "./plan.js";
 export * from "./report.js";
 export * from "./resume.js";

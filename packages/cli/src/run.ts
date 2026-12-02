@@ -16,6 +16,7 @@ import { loadMemory, memoryPaths, renderNotes } from "@rewire/memory";
 import {
   abandonedLines,
   defaultCompactionConfig,
+  defaultOutputConfig,
   defaultWebConfig,
   loadModelsFile,
   loadResumable,
@@ -169,6 +170,7 @@ export async function resolveModels(
       overrides: {},
       compaction: defaultCompactionConfig(),
       web: defaultWebConfig(),
+      output: defaultOutputConfig(),
     };
   }
   if (modelsPath !== undefined) return loadModelsFile(resolve(cwd, modelsPath));
@@ -179,6 +181,7 @@ export async function resolveModels(
     overrides: {},
     compaction: defaultCompactionConfig(),
     web: defaultWebConfig(),
+    output: defaultOutputConfig(),
   };
 }
 
@@ -412,6 +415,7 @@ export async function runCommand(
     repo,
     routing,
     providers,
+    output: models.output,
     ...ollamaTimeoutOption(
       ROLES.map((r) => routing[r]),
       io.env,

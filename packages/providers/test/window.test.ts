@@ -155,6 +155,30 @@ describe("contextWindow: ollama", () => {
     });
   });
 
+  test("not loaded: OLLAMA_CONTEXT_LENGTH in this process caps the trained maximum (runtime context)", async () => {
+    // An MLX runner logs context_length=262144 projected_context_length=65536: it runs at the
+    // server's OLLAMA_CONTEXT_LENGTH, which /api/ps reports once the model is loaded.
+    routes["/api/show"] = ok({ model_info: { "qwen3.context_length": 262144 } });
+    const env = { OLLAMA_CONTEXT_LENGTH: "65536" };
+    await expect(contextWindow(tiny, { baseUrl: base, env })).resolves.toMatchObject({
+      window: 65536,
+      source: "model",
+      provisional: true,
+    });
+    for (const bad of ["", "abc", "-1", "0"]) {
+      await expect(
+        contextWindow(tiny, { baseUrl: base, env: { OLLAMA_CONTEXT_LENGTH: bad } }),
+      ).resolves.toMatchObject({ window: 131072 });
+    }
+    routes["/api/ps"] = ok({
+      models: [{ name: "tiny:1b", digest: "sha256:ps", context_length: 65536 }],
+    });
+    await expect(contextWindow(tiny, { baseUrl: base, env: {} })).resolves.toMatchObject({
+      window: 65536,
+      source: "loaded",
+    });
+  });
+
   test("a loaded window is not capped", async () => {
     routes["/api/ps"] = ok({
       models: [{ name: "tiny:1b", digest: "sha256:ps", context_length: 262144 }],

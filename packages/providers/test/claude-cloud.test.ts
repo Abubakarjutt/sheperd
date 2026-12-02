@@ -84,7 +84,7 @@ const req = (model: string): ChatRequest => ({
   maxTokens: 9,
   tools: [{ name: "t", description: "d", inputSchema: { type: "object" } }],
 });
-const wire = (r: ChatRequest) => JSON.parse(JSON.stringify(toAnthropicParams(r)));
+const wire = (r: ChatRequest) => JSON.parse(JSON.stringify(toAnthropicParams(r, { cache: true })));
 
 async function both(provider: ClaudeCloudProvider, r: ChatRequest) {
   const plain = await provider.chat(r);
