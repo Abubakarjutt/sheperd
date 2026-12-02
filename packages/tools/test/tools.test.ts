@@ -176,9 +176,27 @@ test("bash timeout reports timed out", async () => {
 
 test("bash background process is reported, not success", async () => {
   const { t } = await setup();
-  const r = await t("bash").execute({ command: "sleep 30 &" });
+  const r = await t("bash").execute({ command: "echo before-escape; sleep 30 &" });
   expect(r.isError).toBe(true);
   expect(r.content).toMatch(/background/i);
+  // The command's own output is kept (#9).
+  expect(r.content).toContain("before-escape");
+});
+
+test("bash honours the run's abort: the command is killed, not waited for", async () => {
+  const { root, t } = await setup();
+  const ac = new AbortController();
+  const started = Date.now();
+  setTimeout(() => ac.abort(), 1500);
+  const r = await t("bash").execute(
+    { command: "sleep 20; echo late > late.txt", timeoutMs: 60000 },
+    ac.signal,
+  );
+  expect(r.isError).toBe(true);
+  expect(r.content).toContain("aborted");
+  expect(Date.now() - started).toBeLessThan(10000);
+  await new Promise((res) => setTimeout(res, 300));
+  expect(existsSync(join(root, "late.txt"))).toBe(false);
 });
 
 test("read: offsets, cap, and truncation notice", async () => {

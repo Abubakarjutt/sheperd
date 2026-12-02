@@ -116,12 +116,17 @@ test.skipIf(!mac)(
       pyfile,
       `import os,time\nif os.fork()==0:\n    os.setsid()\n    open(${JSON.stringify(pidfile)},"w").write(str(os.getpid()))\n    time.sleep(30)\n    os._exit(0)\n`,
     );
-    await expect(
-      c.exec(["sh", "-c", `python3 ${pyfile} & sleep 1; yes | head -c 5000000`], {
+    // The capped run comes back with head + tail (#9), or as an escape for the detached child.
+    const r = await c
+      .exec(["sh", "-c", `python3 ${pyfile} & sleep 1; yes | head -c 5000000`], {
         timeoutMs: 20000,
         cwd: root,
-      }),
-    ).rejects.toMatchObject({ code: "sandbox_unavailable" });
+      })
+      .catch((e: unknown) => e);
+    expect(
+      (r as { outputCapped?: boolean }).outputCapped === true ||
+        (r as { code?: string }).code === "sandbox_escape",
+    ).toBe(true);
     const pid = Number(readFileSync(pidfile, "utf8"));
     await new Promise((r) => setTimeout(r, 300));
     let alive = true;
@@ -134,6 +139,14 @@ test.skipIf(!mac)(
     expect(alive).toBe(false);
   },
 );
+
+test("a command's own exit 124 and 120 come back as plain exit codes", async () => {
+  const { root, c } = setup("chat");
+  const r124 = await c.exec(["sh", "-c", "echo hi; exit 124"], { timeoutMs: 10000, cwd: root });
+  expect(r124).toMatchObject({ exitCode: 124, timedOut: false, stdout: "hi\n" });
+  const r120 = await c.exec(["sh", "-c", "echo hi; exit 120"], { timeoutMs: 10000, cwd: root });
+  expect(r120).toMatchObject({ exitCode: 120, stdout: "hi\n" });
+});
 
 test("chat profile: exec cannot write the root but can write scratch", async () => {
   const { root, scratch, c } = setup("chat");
