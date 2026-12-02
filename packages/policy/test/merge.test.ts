@@ -6,6 +6,11 @@ describe("mergeTightenOnly", () => {
     expect(
       mergeTightenOnly(DEFAULT_POLICY, { gates: [...DEFAULT_POLICY.gates, "custom"] }).gates,
     ).toContain("custom"));
+  test("later layers still may not raise gateTimeoutMs above the base", () => {
+    const repo = { ...DEFAULT_POLICY, gateTimeoutMs: 1_200_000 };
+    expect(() => mergeTightenOnly(repo, { gateTimeoutMs: 1_500_000 })).toThrow(/gateTimeoutMs/);
+    expect(mergeTightenOnly(repo, { gateTimeoutMs: 600_000 }).gateTimeoutMs).toBe(600_000);
+  });
   test("overlay removing a gate throws policy_loosening", () =>
     expect(() => mergeTightenOnly(DEFAULT_POLICY, { gates: ["tsc"] })).toThrow(/gates/));
   // R39: findings below the threshold are dropped, so a higher threshold keeps fewer findings.

@@ -66,6 +66,18 @@ test("numeric guards: non-positive, non-integer and out-of-range values are poli
     });
   }
 });
+test("the repo layer may raise gateTimeoutMs up to the 30-minute cap", async () => {
+  expect((await loadPolicy(await repoWith("gateTimeoutMs = 1200000"))).gateTimeoutMs).toBe(
+    1_200_000,
+  );
+  expect((await loadPolicy(await repoWith("gateTimeoutMs = 1800000"))).gateTimeoutMs).toBe(
+    1_800_000,
+  );
+  expect((await loadPolicy(await repoWith("gateTimeoutMs = 60000"))).gateTimeoutMs).toBe(60_000);
+  await expect(loadPolicy(await repoWith("gateTimeoutMs = 1800001"))).rejects.toMatchObject({
+    code: "policy_loosening",
+  });
+});
 test("unknown key is rejected with policy_invalid", async () => {
   await expect(loadPolicy(await repoWith("maxFixRound = 3"))).rejects.toMatchObject({
     code: "policy_invalid",

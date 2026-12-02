@@ -8,6 +8,26 @@ export type PolicyOverlay = Partial<Omit<Policy, "web">> & { web?: Partial<WebPo
 const ARRAY_FIELDS = ["testGlobs", "protectedGlobs", "credentialDenyGlobs", "gates"] as const;
 const LOWER_ONLY = ["maxFixRounds", "noProgressRounds", "gateTimeoutMs"] as const;
 
+/**
+ * The highest gate timeout any layer may set. The built-in default (300 s) is too low for a large
+ * project's test suite, so the repo's own `.rewire/policy.toml` may raise it up to this cap
+ * (`withRepoGateTimeout`); every later layer may only lower it. A gate that runs out of time is
+ * an `error`, never a pass, so a longer timeout does not loosen verification.
+ */
+export const GATE_TIMEOUT_MAX_MS = 1_800_000;
+
+/**
+ * The repo layer's gate timeout: any positive value up to `GATE_TIMEOUT_MAX_MS`, raising the
+ * built-in default included. Above the cap is `policy_loosening`.
+ */
+export function withRepoGateTimeout(base: Policy, gateTimeoutMs: number): Policy {
+  if (!(gateTimeoutMs > 0))
+    throw loosening("gateTimeoutMs", `must be positive (got ${gateTimeoutMs})`);
+  if (gateTimeoutMs > GATE_TIMEOUT_MAX_MS)
+    throw loosening("gateTimeoutMs", `may not be raised above ${GATE_TIMEOUT_MAX_MS} (30 minutes)`);
+  return { ...structuredClone(base), gateTimeoutMs };
+}
+
 function loosening(field: string, why: string): RewireError {
   return new RewireError("policy_loosening", `policy_loosening: ${field} ${why}`);
 }
