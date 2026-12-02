@@ -1011,6 +1011,7 @@ read the plan report.
 
 ```sh
 rewire                                     # interactive session (on a TTY)
+rewire --version                           # the installed version (also the first line of rewire doctor)
 rewire chat [--repo <path>] [--models <file>]
 rewire run "add a --json flag to the export command" [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory] [--no-publish]
 rewire run --task-file task.md [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory]

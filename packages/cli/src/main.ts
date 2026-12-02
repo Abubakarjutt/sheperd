@@ -20,6 +20,7 @@ import { xdgDirs } from "./xdg.js";
 
 const USAGE = `usage:
   rewire                      (on a terminal: the interactive session)
+  rewire --version
   rewire chat [--repo <path>] [--models <file>]
   rewire run <task> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory] [--no-publish]
   rewire run --task-file <path> [--repo <path>] [--models <file>] [--headless] [--no-web] [--no-memory] [--no-publish]
@@ -37,6 +38,11 @@ const USAGE = `usage:
   rewire calibrate <provider:model> [--max <tokens>] [--yes] [--models <file>] [--fresh]
 `;
 
+/** `rewire 0.1.0-beta.8`, or, run from a source checkout, `rewire (source checkout)`. */
+export function versionLine(version: string | undefined = BUNDLE_VERSION): string {
+  return version === undefined ? "rewire (source checkout)" : `rewire ${version}`;
+}
+
 async function drain(): Promise<void> {
   await new Promise<void>((r) => process.stdout.write("", () => r()));
   await new Promise<void>((r) => process.stderr.write("", () => r()));
@@ -50,6 +56,10 @@ async function main(argv: string[]): Promise<number> {
   }
   const [command, ...rest] = argv;
   if (command === undefined && isInteractive(process)) return await chat([]);
+  if (command === "--version" || command === "-v" || command === "version") {
+    process.stdout.write(`${versionLine()}\n`);
+    return 0;
+  }
   if (command === undefined || command === "--help" || command === "-h" || command === "help") {
     process.stdout.write(USAGE);
     return command === undefined ? 1 : 0;

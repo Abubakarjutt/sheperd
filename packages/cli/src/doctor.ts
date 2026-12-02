@@ -1,7 +1,7 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 import type { Writable } from "node:stream";
-import { RewireError } from "@rewire/core";
+import { BUNDLE_VERSION, RewireError } from "@rewire/core";
 import { INSTALL_HINTS } from "@rewire/gates";
 import { defaultWebConfig, loadModelsFile, type WebConfig } from "@rewire/pipeline";
 import { DEFAULT_POLICY, loadPolicy, type Policy } from "@rewire/policy";
@@ -87,6 +87,8 @@ export async function runDoctor(
     failed = true;
     io.stdout.write(`✗ ${name} — ${why}${hint ? ` — ${hint}` : ""}\n`);
   };
+  // Which rewire this is, first: an installed bundle's version, or a source checkout.
+  ok("rewire", BUNDLE_VERSION ?? "(source checkout)");
 
   // The exact lookup a run uses (I1): doctor never accepts a binary the run cannot find.
   let sandboxBin: string | undefined;

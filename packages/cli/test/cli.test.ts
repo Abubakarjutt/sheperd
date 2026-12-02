@@ -507,6 +507,14 @@ describe("process", () => {
     expect(r.stdout).toContain("rewire chat");
   });
 
+  test("--version, -v and version print the version; a source checkout says so", async () => {
+    for (const flag of ["--version", "-v", "version"]) {
+      const r = await exec([flag], cleanEnv());
+      expect(r.code).toBe(0);
+      expect(r.stdout.trim()).toBe("rewire (source checkout)");
+    }
+  });
+
   test("rewire chat without a TTY exits 1 with tui_requires_tty", async () => {
     const r = await exec(["chat"], cleanEnv());
     expect(r.code).toBe(1);
