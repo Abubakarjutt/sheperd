@@ -12,6 +12,7 @@ import { effectivePlatform, isSupported, PLATFORM_MESSAGE } from "./platform.js"
 import { PUBLISH_USAGE, parsePublishArgs, publishCommand, publishStorePath } from "./publish.js";
 import { REPORT_USAGE, reportCommand } from "./report-command.js";
 import { formatError, runCommand } from "./run.js";
+import { RUNS_USAGE, runsCommand } from "./runs-command.js";
 import { oneLine } from "./sanitize.js";
 import { installSigint, onProcessSigint } from "./sigint.js";
 import { SKILLS_USAGE, skillsCommand } from "./skills-command.js";
@@ -28,6 +29,7 @@ const USAGE = `usage:
   rewire doctor [--models <file>] [--repo <path>]
   rewire index [--repo <path>] [--rebuild]
   rewire report <run-id> [--repo <path>]
+  rewire runs [--repo <path>]   |   rewire diff <run-id>   |   rewire merge <run-id>   [--repo <path>]
   rewire publish [status|push|pr|off|<run-id>] [--remote <name>] [--base <branch>] [--draft] [--auto-merge] [--repo <path>]
   rewire skills [list|search <words>|on <name>|off <name>|install <source>] [--repo <path>]
   rewire memory [show|trust|remember [--global] <note>|forget <id>] [--repo <path>]
@@ -56,6 +58,9 @@ async function main(argv: string[]): Promise<number> {
   if (command === "calibrate") return await calibrate(rest);
   if (command === "index") return await index(rest);
   if (command === "report") return await report(rest);
+  if (command === "runs" || command === "diff" || command === "merge") {
+    return await runs(command, rest);
+  }
   if (command === "skills") return await skills(rest);
   if (command === "memory") return await memory(rest);
   if (command === "publish") return await publish(rest);
@@ -215,6 +220,39 @@ async function report(args: string[]): Promise<number> {
     }
     return await reportCommand(
       { runId, repo: values.repo },
+      {
+        stdout: process.stdout,
+        stdin: process.stdin,
+        cwd: process.cwd(),
+        interactive: isInteractive(process),
+      },
+    );
+  } catch (e) {
+    process.stderr.write(`${formatError(e)}\n`);
+    return 1;
+  }
+}
+
+/** `rewire runs`, `rewire diff <run-id>`, `rewire merge <run-id>` (merge asks first). */
+async function runs(command: "runs" | "diff" | "merge", args: string[]): Promise<number> {
+  try {
+    const { values, positionals } = parseArgs({
+      args,
+      allowPositionals: true,
+      options: { repo: { type: "string" }, help: { type: "boolean", short: "h", default: false } },
+    });
+    if (values.help === true) {
+      process.stdout.write(RUNS_USAGE);
+      return 0;
+    }
+    const [runId, ...extra] = positionals;
+    const wantsId = command !== "runs";
+    if (extra.length > 0 || (wantsId ? runId === undefined : runId !== undefined)) {
+      process.stderr.write(RUNS_USAGE);
+      return 1;
+    }
+    return await runsCommand(
+      { command, repo: values.repo, ...(runId !== undefined ? { runId } : {}) },
       {
         stdout: process.stdout,
         stdin: process.stdin,
