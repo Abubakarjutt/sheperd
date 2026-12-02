@@ -149,11 +149,28 @@ fn exec_cannot_write_case_variant_of_denied_dir() {
 fn exec_creates_missing_deny_dir_and_denies_it() {
     let f = Fixture::with(|p| p["writeDeny"] = json!(["spec/**"]));
     assert!(!f.root.join("spec").exists());
-    let a = f.sh("mkdir -p Spec; echo x > Spec/a.ts; echo y > spec/b.ts");
+    let a = f.sh("test -d spec || exit 9; mkdir -p Spec; echo x > Spec/a.ts; echo y > spec/b.ts");
     assert_ne!(code(&a), 0);
-    assert!(f.root.join("spec").is_dir(), "deny dir must be created");
+    assert_ne!(code(&a), 9, "deny dir must exist while the command runs");
     assert!(!f.root.join("spec/a.ts").exists());
     assert!(!f.root.join("spec/b.ts").exists());
+    // ...and is gone afterwards: no phantom dirs in the worktree.
+    assert!(
+        !f.root.join("spec").exists(),
+        "created deny dir left behind"
+    );
+}
+
+/// Deny dirs nested under missing parents are removed with those parents,
+/// and an existing deny dir (or one with content) is never removed.
+#[test]
+fn exec_removes_only_the_deny_dirs_it_created() {
+    let f = Fixture::with(|p| p["writeDeny"] = json!(["a/b/tests/**", "tests/**", ".github/**"]));
+    let a = f.sh("test -d a/b/tests && test -d .github");
+    assert_eq!(code(&a), 0, "{}", stderr(&a));
+    assert!(!f.root.join("a").exists());
+    assert!(!f.root.join(".github").exists());
+    assert!(f.root.join("tests/existing.test.ts").exists());
 }
 
 #[test]
@@ -1069,4 +1086,94 @@ fn exec_command_leads_its_own_session() {
         String::from_utf8_lossy(&a.get_output().stdout).trim(),
         "True"
     );
+}
+
+/// Run exec with `--status-fd 3` pointing at a temp file; returns (exit code, verdict JSON, stdout).
+fn exec_with_status(f: &Fixture, extra: &[&str], script: &str) -> (i32, Value, String) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let _g = FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let status_path = f.base.join("status.json");
+    let file = fs::File::create(&status_path).unwrap();
+    let raw = file.as_raw_fd();
+    let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin("rewire-sandbox"));
+    c.current_dir(&f.root)
+        .args(["exec", "--profile"])
+        .arg(&f.profile)
+        .args(["--status-fd", "3"])
+        .args(extra)
+        .args(["--", "sh", "-c", script]);
+    // SAFETY: dup2 is async-signal-safe.
+    unsafe {
+        c.pre_exec(move || {
+            // Through dup(): when `raw` is already 3, dup2(3, 3) would keep
+            // its close-on-exec flag.
+            let t = dup(raw);
+            if t < 0 || dup2(t, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = c.output().unwrap();
+    drop(file);
+    let text = fs::read_to_string(&status_path).unwrap();
+    let v: Value = serde_json::from_str(text.trim()).unwrap_or(Value::Null);
+    (
+        out.status.code().unwrap_or(-1),
+        v,
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+extern "C" {
+    fn dup(old: i32) -> i32;
+    fn dup2(old: i32, new: i32) -> i32;
+}
+
+/// The verdict line tells the command's own 124/120/127 apart from the
+/// sandbox's timeout, escape and not-found.
+#[test]
+fn exec_status_fd_reports_the_binarys_own_verdict() {
+    let f = Fixture::new();
+    let (c, v, out) = exec_with_status(&f, &[], "echo hi; exit 124");
+    assert_eq!(c, TIMEOUT);
+    assert_eq!(v, json!({"verdict": "exit", "code": 124}));
+    assert_eq!(out, "hi\n");
+    let (c, v, _) = exec_with_status(&f, &["--timeout-ms", "200"], "sleep 10");
+    assert_eq!(c, TIMEOUT);
+    assert_eq!(v, json!({"verdict": "timeout"}));
+    let (c, v, _) = exec_with_status(&f, &[], "exit 127");
+    assert_eq!(c, NOT_FOUND);
+    assert_eq!(v["verdict"], "exit");
+    let (c, v, _) = exec_with_status(&f, &[], "sleep 30 & echo started");
+    assert_eq!(c, INTERNAL);
+    if cfg!(target_os = "macos") {
+        assert_eq!(v["verdict"], "escaped", "{v}");
+        let (c, v, _) = exec_with_status(&f, &[], "exit 120");
+        assert_eq!(c, INTERNAL);
+        assert_eq!(v, json!({"verdict": "exit", "code": 120}));
+    } else {
+        assert_eq!(v, json!({"verdict": "exit", "code": 120, "reaper": true}));
+    }
+}
+
+/// The status fd is close-on-exec: the command cannot forge a verdict.
+#[test]
+fn exec_status_fd_is_not_inherited() {
+    let f = Fixture::new();
+    let (c, v, _) = exec_with_status(
+        &f,
+        &[],
+        "echo '{\"verdict\":\"exit\",\"code\":0}' >&3 && exit 0; exit 5",
+    );
+    assert_eq!(c, 5, "the command wrote to the status fd");
+    assert_eq!(v, json!({"verdict": "exit", "code": 5}));
+}
+
+#[test]
+fn exec_status_fd_below_3_is_refused() {
+    let f = Fixture::new();
+    let a = f.exec(&["--status-fd", "1"], &["true"]).assert();
+    assert_eq!(code(&a), INTERNAL);
 }

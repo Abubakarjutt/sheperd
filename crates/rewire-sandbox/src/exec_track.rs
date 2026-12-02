@@ -494,7 +494,9 @@ impl Tracker {
     /// "Gone" needs the same quiet criterion as [`Self::kill_until_quiet`]
     /// (many back-to-back empty sweeps spanning [`QUIET_TIME`], then a
     /// validated one): a fast fork chain can slip past a single sweep.
-    pub fn settle(&mut self, grace: Duration) -> Result<()> {
+    /// `Ok(true)` when quiet was validated (nothing left to kill);
+    /// `Ok(false)` when the grace ran out with processes still found.
+    pub fn settle(&mut self, grace: Duration) -> Result<bool> {
         let deadline = Instant::now() + grace;
         let mut empty = 0;
         let mut last_find = Instant::now();
@@ -502,7 +504,7 @@ impl Tracker {
             let validate = empty >= QUIET_SWEEPS && last_find.elapsed() >= QUIET_TIME;
             if self.survivors(!validate)?.is_empty() {
                 if validate {
-                    return Ok(());
+                    return Ok(true);
                 }
                 empty += 1;
             } else {
@@ -511,7 +513,7 @@ impl Tracker {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Sweep and SIGKILL until [`QUIET_SWEEPS`] consecutive sweeps (the
