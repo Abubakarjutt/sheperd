@@ -2,7 +2,7 @@ import type { AgentTool } from "@rewire/loop";
 import type { Policy } from "@rewire/policy";
 import type { SandboxClient, StageName } from "@rewire/sandbox";
 import { bashTool } from "./bash.js";
-import { type CodeAccess, createCodeTools } from "./code.js";
+import { type CodeAccess, createCodeTools, markIndexDirty } from "./code.js";
 import { editTool } from "./edit.js";
 import { findTool } from "./find.js";
 import { grepTool } from "./grep.js";
@@ -11,6 +11,9 @@ import { resolveRg } from "./util.js";
 import { writeTool } from "./write.js";
 
 export type ToolName = "read" | "write" | "edit" | "bash" | "grep" | "find";
+
+/** The tools that can change files under the root. */
+const WRITERS: ReadonlySet<ToolName> = new Set(["write", "edit", "bash"]);
 
 export type ToolsOptions = {
   policy: Policy;
@@ -42,17 +45,39 @@ export function createTools(client: SandboxClient, opts: ToolsOptions): AgentToo
   const base = (Object.keys(all) as ToolName[])
     .filter((n) => opts.allow.includes(n))
     .map((n) => all[n]());
-  return opts.code ? [...base, ...createCodeTools(client, rg, opts.code)] : base;
+  if (!opts.code) return base;
+  // New tools (a new stage): the root may have changed since; and every call that can write
+  // marks the index dirty, before and after it runs (#12).
+  const index = opts.code.index;
+  markIndexDirty(index);
+  const marked = base.map((t): AgentTool => {
+    if (!WRITERS.has(t.spec.name as ToolName)) return t;
+    return {
+      ...t,
+      async execute(args, signal) {
+        markIndexDirty(index);
+        try {
+          return await t.execute(args, signal);
+        } finally {
+          markIndexDirty(index);
+        }
+      },
+    };
+  });
+  return [...marked, ...createCodeTools(client, rg, opts.code)];
 }
 
 export type { CodeIndex } from "@rewire/index";
 export {
+  CLEAN_TTL_MS,
   CODE_NOTICE,
   CODE_RESULT_MAX_BYTES,
   CODE_TOOL_NAMES,
   type CodeAccess,
   type CodeToolName,
   createCodeTools,
+  markIndexDirty,
+  refreshIndex,
   SHARED_MAX,
   sharedCodeIndex,
   TEST_WRITER_CODE_NOTICE,

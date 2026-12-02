@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { langForPath } from "@rewire/index";
 import type { AgentTool, ToolResult } from "@rewire/loop";
 import type { SandboxClient } from "@rewire/sandbox";
-import { type CodeAccess, cleanCode, outlineText, tokensSaved } from "./code.js";
+import { type CodeAccess, cleanCode, outlineText, refreshIndex, tokensSaved } from "./code.js";
 import { errorResult, fail, intArg, ok, strArg, type ToolContext } from "./util.js";
 
 export const READ_LINE_CAP = 2000;
@@ -45,7 +45,7 @@ async function outlineFirst(
   signal: AbortSignal | undefined,
 ): Promise<ToolResult | undefined> {
   try {
-    await code.index.refresh(signal);
+    await refreshIndex(code.index, signal);
   } catch {
     return undefined;
   }
