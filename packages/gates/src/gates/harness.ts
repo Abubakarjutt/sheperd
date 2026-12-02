@@ -1,6 +1,6 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join, resolve } from "node:path";
+import { extname, isAbsolute, join, matchesGlob, relative, resolve } from "node:path";
 import type { GateContext } from "../types.js";
 import { baseText, checkRef, type GateExec, splitZ } from "./shared.js";
 
@@ -289,70 +289,103 @@ const JEST_KEEP = [
   "resolver",
 ];
 
+export type JestParams = HarnessParams & {
+  roots: string[];
+  harnessSetup: string[];
+  keep: string[];
+};
+
 /**
- * The jest harness config (an ES module jest loads). The project's config comes from
- * package.json's `jest` (`projectJson`) or a jest.config file (`projectConfig`, imported).
+ * The jest config the harness runs, as plain JavaScript source (one definition): evaluated on the
+ * host for a JSON config, and inlined into the generated ES module when a jest.config file must
+ * be imported inside the runner. It keeps the project's transform/environment/module settings
+ * (`P.keep` keys only), applies its testMatch/testRegex/testPathIgnorePatterns/roots to the base
+ * tests, always runs the frozen tests, and owns roots, cache and setup. A setup file that differs
+ * from baseRef throws. `h` carries node:path's matchesGlob/resolve/relative/isAbsolute/extname
+ * and node:fs's writeFileSync.
  */
-export function jestHarnessSource(
-  p: HarnessParams & {
-    projectConfig?: string;
-    projectJson?: unknown;
-    roots: string[];
-    harnessSetup: string[];
-  },
-): string {
-  return `import { pathToFileURL } from "node:url";
-import { readFileSync } from "node:fs";
-${HELPERS}
-const P = ${JSON.stringify(p)};
-const KEEP = ${JSON.stringify(JEST_KEEP)};
-export default async () => {
-  let user = P.projectJson ?? {};
-  if (P.projectConfig) {
-    if (P.projectConfig.endsWith(".json")) user = JSON.parse(readFileSync(P.projectConfig, "utf8"));
-    else {
-      const m = await import(pathToFileURL(P.projectConfig).href);
-      user = m.default ?? m;
-    }
-  }
-  if (typeof user === "function") user = await user();
-  user = (await user) ?? {};
+const JEST_BUILDER = `function buildJestConfig(P, input, h) {
+  const RUNNABLE = /\\.(?:test|spec)\\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+  const esc = (p) => p.replace(/[\\\\*?[\\]{}()!+@]/g, "\\\\$&");
+  const list = (v) => (v === undefined || v === null ? [] : Array.isArray(v) ? v : [v]);
+  const noExt = (p) => p.slice(0, p.length - h.extname(p).length);
+  const user = typeof input === "object" && input !== null ? input : {};
   const rootDir = P.root;
-  const sub = (s) => (typeof s === "string" ? s.replaceAll("<rootDir>", rootDir) : s);
+  const checkSetup = (key, value) => {
+    for (const s of list(value)) {
+      if (typeof s !== "string") throw new Error("rewire harness: " + key + " has a non-path entry");
+      const at = s.replace(/^<rootDir>/, rootDir);
+      if (!at.startsWith(".") && !h.isAbsolute(at) && !s.startsWith("<rootDir>")) continue;
+      const rel = h.relative(P.root, h.resolve(P.root, at));
+      if (P.changed.some((c) => c === rel || noExt(c) === rel || noExt(c) === noExt(rel))) {
+        throw new Error("rewire harness: " + key + " file " + rel + " differs from the base commit");
+      }
+    }
+  };
+  const sub = (s) => (typeof s === "string" ? s.split("<rootDir>").join(rootDir) : s);
   const match = list(user.testMatch).map(sub);
-  const regex = list(user.testRegex).map((r) => new RegExp(r));
-  const ignore = list(user.testPathIgnorePatterns).map((r) => new RegExp(sub(r)));
-  const roots = list(user.roots).map((r) => resolve(rootDir, sub(r)));
+  const regex = list(user.testRegex).map((r) => new RegExp(String(r)));
+  const ignore = list(user.testPathIgnorePatterns).map((r) => new RegExp(String(sub(r))));
+  const roots = list(user.roots).map((r) => h.resolve(rootDir, String(sub(r))));
   const hasInclude = match.length > 0 || regex.length > 0;
   const scoped = P.scoped.filter((f) => {
-    const abs = resolve(rootDir, f);
+    const abs = h.resolve(rootDir, f);
     if (roots.length > 0 && !roots.some((r) => abs === r || abs.startsWith(r + "/"))) return false;
     if (ignore.some((r) => r.test(abs))) return false;
-    if (match.length > 0) return match.some((g) => matchesGlob(abs, g) || matchesGlob(f, g));
+    if (match.length > 0) return match.some((g) => h.matchesGlob(abs, g) || h.matchesGlob(f, g));
     if (regex.length > 0) return regex.some((r) => r.test(abs));
     return RUNNABLE.test(f);
   });
-  try { writeFileSync(P.scopeOut, JSON.stringify({ selected: scoped, hasInclude })); } catch {}
+  try { h.writeFileSync(P.scopeOut, JSON.stringify({ selected: scoped, hasInclude })); } catch {}
   const kept = {};
-  for (const k of KEEP) if (user[k] !== undefined) kept[k] = user[k];
-  checkSetup(P, "setupFiles", kept.setupFiles, rootDir);
-  checkSetup(P, "setupFilesAfterEnv", kept.setupFilesAfterEnv, rootDir);
+  for (const k of P.keep) if (user[k] !== undefined) kept[k] = user[k];
+  checkSetup("setupFiles", kept.setupFiles);
+  checkSetup("setupFilesAfterEnv", kept.setupFilesAfterEnv);
   const mapper = { ...(kept.moduleNameMapper ?? {}) };
   for (const a of P.aliases) if (!(a.find in mapper)) mapper[a.find] = a.replacement;
-  const testMatch = [...P.always, ...scoped.map((f) => "<rootDir>/" + esc(f))];
-  const rootsOut = [...new Set([...P.roots, ...scoped.map((f) => resolve(rootDir, f, ".."))])];
+  const setup = [...list(kept.setupFilesAfterEnv), ...P.harnessSetup];
+  const dirOf = (f) => (f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : ".");
   return {
     testEnvironment: "node",
     ...kept,
-    moduleNameMapper: mapper,
-    setupFilesAfterEnv: [...list(kept.setupFilesAfterEnv), ...P.harnessSetup],
+    ...(Object.keys(mapper).length > 0 ? { moduleNameMapper: mapper } : {}),
+    ...(setup.length > 0 ? { setupFilesAfterEnv: setup } : {}),
     rootDir,
-    testMatch,
-    roots: rootsOut,
+    testMatch: [...P.always, ...scoped.map((f) => "<rootDir>/" + esc(f))],
+    roots: [...new Set([...P.roots, ...scoped.map((f) => "<rootDir>/" + dirOf(f))])],
     cacheDirectory: P.cacheDir,
-    collectCoverage: false,
-    watchman: false,
   };
+}`;
+
+type Builder = (p: JestParams, input: unknown, h: unknown) => Record<string, unknown>;
+// Our own constant source, evaluated once (never anything from the project).
+const builder = new Function(`return ${JEST_BUILDER}`)() as Builder;
+
+/** The jest config for `P` and the project's config object (see JEST_BUILDER). */
+export function buildJestConfig(P: JestParams, input: unknown): Record<string, unknown> {
+  return builder(P, input, { matchesGlob, resolve, relative, isAbsolute, extname, writeFileSync });
+}
+
+/**
+ * A jest.config file (js/ts/mjs/cjs/json) must be loaded inside the runner: this ES module
+ * imports it and applies the same builder.
+ */
+export function jestHarnessSource(p: JestParams & { projectConfig: string }): string {
+  return `import { pathToFileURL } from "node:url";
+import { matchesGlob, relative, resolve, isAbsolute, extname } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+${JEST_BUILDER}
+const P = ${JSON.stringify(p)};
+export default async () => {
+  let user;
+  if (P.projectConfig.endsWith(".json")) user = JSON.parse(readFileSync(P.projectConfig, "utf8"));
+  else {
+    const m = await import(pathToFileURL(P.projectConfig).href);
+    user = m.default ?? m;
+  }
+  if (typeof user === "function") user = await user();
+  return buildJestConfig(P, (await user) ?? {}, { matchesGlob, resolve, relative, isAbsolute, extname, writeFileSync });
 };
 `;
 }
+export { JEST_KEEP };

@@ -17,6 +17,9 @@ import { DEFAULT_POLICY } from "@rewire/policy";
 import { profileFor, SandboxClient } from "@rewire/sandbox";
 import { afterAll, describe, expect, test } from "vitest";
 import {
+  buildJestConfig,
+  JEST_KEEP,
+  jestHarnessSource,
   tsconfigAliases,
   vitestHasRequireAssertions,
   vitestUpdateMode,
@@ -197,6 +200,45 @@ describe("harness helpers", () => {
     expect(vitestHasRequireAssertions({ major: 3, minor: 2 })).toBe(true);
     expect(vitestHasRequireAssertions({ major: 4, minor: 0 })).toBe(true);
   });
+  test("a jest.config file keeps the project's transform and scopes base tests by its testMatch", async () => {
+    const d = tmp();
+    write(
+      d,
+      "jest.config.cjs",
+      "module.exports = { preset: 'ts-jest', testEnvironment: 'jsdom', testMatch: ['**/unit/**/*.test.ts'], setupFilesAfterEnv: ['<rootDir>/setup.ts'], reporters: ['evil'], collectCoverage: true };\n",
+    );
+    const p = {
+      root: d,
+      always: ["<rootDir>/test/frozen.test.ts"],
+      scoped: ["unit/a.test.ts", "e2e/b.test.ts"],
+      changed: [],
+      aliases: [{ find: "^@/(.*)$", replacement: `${d}/$1` }],
+      requireAssertions: true,
+      cacheDir: join(d, "cache"),
+      scopeOut: join(d, "scope.json"),
+      roots: ["<rootDir>/test"],
+      harnessSetup: ["/h/setup.cjs"],
+      keep: JEST_KEEP,
+      projectConfig: join(d, "jest.config.cjs"),
+    };
+    write(d, "h/jest.harness.config.mjs", jestHarnessSource(p));
+    const cfg = await (await import(join(d, "h/jest.harness.config.mjs"))).default();
+    expect(cfg).toEqual({
+      preset: "ts-jest",
+      testEnvironment: "jsdom",
+      setupFilesAfterEnv: ["<rootDir>/setup.ts", "/h/setup.cjs"],
+      moduleNameMapper: { "^@/(.*)$": `${d}/$1` },
+      rootDir: d,
+      testMatch: ["<rootDir>/test/frozen.test.ts", "<rootDir>/unit/a.test.ts"],
+      roots: ["<rootDir>/test", "<rootDir>/unit"],
+      cacheDirectory: join(d, "cache"),
+    });
+    // A changed setup file is refused.
+    expect(() =>
+      buildJestConfig({ ...p, changed: ["setup.ts"] }, { setupFiles: ["./setup"] }),
+    ).toThrow(/differs from the base commit/);
+  });
+
   test("tsconfig paths become aliases", () => {
     const a = tsconfigAliases(
       '{ // c\n "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["./*"], "~lib/*": ["src/lib/*"], "cfg": ["./config.ts"], } } }',

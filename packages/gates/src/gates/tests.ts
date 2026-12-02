@@ -16,8 +16,10 @@ import { newEntries } from "../findings.js";
 import type { Gate, GateBaseline, GateContext, GateOutput } from "../types.js";
 import {
   baseAliases,
+  buildJestConfig,
   changedPaths,
   JEST_CONFIGS,
+  JEST_KEEP,
   jestHarnessSource,
   projectConfigFile,
   VITEST_CONFIGS,
@@ -383,7 +385,7 @@ export async function runTestFiles(
     } else {
       // jest: the project's transform/environment/setup settings (package.json `jest` or a
       // jest.config file at baseRef, unchanged), harness-owned file list and roots.
-      const cfg = join(gateDir, "jest.harness.config.mjs");
+
       const testMatch = runFiles.map((f) => `<rootDir>/${escapeGlob(f)}`);
       // roots = the (frozen) directories of the run files, so jest's automatic `__mocks__`
       // substitution cannot pick up implementer-written mocks from elsewhere.
@@ -411,18 +413,32 @@ export async function runTestFiles(
           projectJson = undefined;
         }
       }
-      await writeFile(
-        cfg,
-        jestHarnessSource({
-          ...common,
-          always: testMatch,
-          roots,
-          harnessSetup,
-          cacheDir: join(gateDir, "jest-cache"),
-          ...(pc.file ? { projectConfig: join(root, pc.file) } : {}),
-          ...(projectJson !== undefined ? { projectJson } : {}),
-        }),
-      );
+      const jp = {
+        ...common,
+        always: testMatch,
+        roots,
+        harnessSetup,
+        keep: JEST_KEEP,
+        cacheDir: join(gateDir, "jest-cache"),
+      };
+      let cfg: string;
+      if (pc.file) {
+        // A jest.config file is loaded (imported) inside the runner, by a generated module.
+        cfg = join(gateDir, "jest.harness.config.mjs");
+        await writeFile(cfg, jestHarnessSource({ ...jp, projectConfig: join(root, pc.file) }));
+      } else {
+        // package.json `jest` (or none): the whole config is decided here, as plain JSON.
+        cfg = join(gateDir, "jest.harness.config.json");
+        let built: Record<string, unknown>;
+        try {
+          built = buildJestConfig(jp, projectJson ?? {});
+        } catch (e) {
+          throw new TestRunError(
+            `tests not run: ${(e instanceof Error ? e.message : String(e)).replace(/^rewire harness: /, "")}`,
+          );
+        }
+        await writeFile(cfg, JSON.stringify(built));
+      }
       argv.push(`--config=${cfg}`, "--ci");
     }
     const r = await g.exec(argv);

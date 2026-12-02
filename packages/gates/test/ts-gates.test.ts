@@ -912,7 +912,7 @@ describe("fix round 2", () => {
     expect(readdirSync(ctx.scratch).filter((f) => f.startsWith("gate-"))).toEqual([]);
   });
 
-  test("a project needing its own vitest config gets the harness-config hint (R18)", async () => {
+  test("the project's own vitest config (an alias) is loaded by the harness (R18)", async () => {
     const { root, ctx } = await makeRepo();
     write(root, "vitest.config.mjs", "export default { test: { alias: { '@lib': './src' } } };\n");
     git(root, "add", "-A");
@@ -926,8 +926,8 @@ test("AC-2: doubles", () => { expect(2).toBe(2); });
 `,
     );
     const r = await testsGate.run({ ...ctx, manifest });
-    expect(r.status).toBe("fail");
-    expect(r.summary).toMatch(/harness-owned config; project-specific vitest\/jest config/);
+    expect(r.summary).toMatch(/test\(s\) passed/);
+    expect(r.status).toBe("pass");
   });
 
   test("jest runs with a harness-owned config and explicit runnable paths (S23)", async () => {
@@ -962,7 +962,10 @@ test("AC-2: doubles", () => { expect(2).toBe(2); });
     expect(cfg.testMatch.join(" ")).toContain("ac.test.ts");
     expect(cfg.testMatch.join(" ")).toContain("math.test.ts");
     expect(cfg.testMatch.join(" ")).not.toContain("helpers.ts");
-    for (const k of ["setupFiles", "setupFilesAfterEnv", "globalSetup", "reporters", "transform"]) {
+    // The only setup file is the harness's own assertion rule (the gate requires assertions).
+    expect(cfg.setupFilesAfterEnv).toHaveLength(1);
+    expect(cfg.setupFilesAfterEnv[0].startsWith(ctx.scratch)).toBe(true);
+    for (const k of ["setupFiles", "globalSetup", "reporters", "transform"]) {
       expect(cfg).not.toHaveProperty(k);
     }
   });
