@@ -103,7 +103,7 @@ import { retrying } from "./retry.js";
 import { ROLES, type Role, type RoleRouting } from "./routing.js";
 import { endRunSkills } from "./skills.js";
 import { runImplementerStage } from "./stages/implementer.js";
-import { runSpecStage } from "./stages/spec.js";
+import { runSpecStage, type SpecSession } from "./stages/spec.js";
 import { PreserveFailsNowError, runTestWriterStage } from "./stages/test-writer.js";
 import { pruneIgnored, snapshotTree, stageAll } from "./tree-guard.js";
 
@@ -143,7 +143,12 @@ export type RunPipelineInput = {
    */
   ollamaTimeout?: OllamaTimeout;
   policy: Policy;
-  ask: (questions: string[]) => Promise<string[] | null>;
+  /**
+   * Answers to the spec stage's open questions, one per question, or null when no human is
+   * there (the stage then decides what has a default and records it as an assumption).
+   * `context` is a digest of the spec's exploration, for a caller that rules on them itself.
+   */
+  ask: (questions: string[], context?: string) => Promise<string[] | null>;
   emit: (e: RunEvent) => void;
   signal?: AbortSignal;
   seams?: PipelineSeams;
@@ -635,10 +640,62 @@ function toEscalation(e: unknown, ctx: Ctx): Escalation | undefined {
         question: `Is ${ids} mislabelled (new or corrected behaviour, so a change criterion), or is its test wrong? Re-run with the task saying which behaviour is broken today.`,
       });
     }
-    default:
-      return new Escalation("stage_error", [], [detail]);
+    default: {
+      // Known harness codes get fixed, accurate text: a model's guess about them misleads (a
+      // live run once asked the user for an import path after a red-check failure).
+      const preset = KNOWN_CODES[e.code]?.(e, frozen(ctx));
+      return new Escalation("stage_error", [], [detail], preset);
+    }
   }
 }
+
+/** The run's tests are frozen (a manifest and the freeze happened): it can be continued. */
+const frozen = (ctx: Ctx): boolean =>
+  ctx.st.manifest !== undefined &&
+  !["spec", "test-writer", "preflight", "worktree", "resume", "freeze"].includes(ctx.st.stage);
+
+const CONTINUE_TW =
+  "Answer with /continue: the run resumes at the test writer with its approved contract and your answer as a requirement for the tests.";
+
+/** Fixed hypothesis and question per harness error code. */
+const KNOWN_CODES: Record<
+  string,
+  (e: RewireError, frozen: boolean) => { hypothesis: string; question: string }
+> = {
+  run_not_resumable: (e) => ({
+    hypothesis: `The run to continue cannot be resumed: ${errClip(e)}.`,
+    question: "Start a new run with the task, with your answer written into it?",
+  }),
+  red_check_failed: () => ({
+    hypothesis:
+      "The test writer could not, in two attempts, write tests that fail now with an assertion error for every change criterion and pass now for every preserve criterion (the problems are in the details).",
+    question: `Which public function, command or output shows each failing criterion, so a test can observe it? ${CONTINUE_TW}`,
+  }),
+  criteria_uncovered: (e) => ({
+    hypothesis: `The test writer wrote no test for ${errClip(e)}, even after being told so once.`,
+    question: `How can ${errClip(e)} be observed from the outside by a test? ${CONTINUE_TW}`,
+  }),
+  unknown_criterion: (e) => ({
+    hypothesis: `The test writer titled tests with criterion ids the contract does not have (${errClip(e)}), even after being told so once.`,
+    question: `Re-run the task, or continue with /continue to let the test writer try again with your note?`,
+  }),
+  task_items_uncovered: (e) => ({
+    hypothesis: `The spec stage's contract does not cover every item of the task: ${errClip(e)}.`,
+    question:
+      "What does each uncovered item mean (or should it be dropped)? Re-run the task with that written into it.",
+  }),
+  criterion_untestable: (e) => ({
+    hypothesis: `The contract states criteria as verified by tests that no test can assert as worded: ${errClip(e)}.`,
+    question:
+      "What observable behaviour should each of those criteria have (or is it checked by the type checker or by review)? Re-run the task with that written into it.",
+  }),
+  contract_without_change: () => ({
+    hypothesis:
+      "The spec stage found nothing new to build: no criterion states behaviour that is missing or wrong today, so no test could fail before the change.",
+    question:
+      "Which behaviour is missing or broken today? Re-run the task saying so (refactor-only tasks are not supported).",
+  }),
+};
 
 const Hypothesis = z.object({ hypothesis: z.string().min(1), question: z.string().min(1) });
 
@@ -655,7 +712,11 @@ async function finishEscalation(esc: Escalation, ctx: Ctx): Promise<EscalationRe
   if (hq === undefined && esc.reason === "interrupted") {
     hq = {
       hypothesis: "The run was interrupted before it finished.",
-      question: "Resume by re-running the task, or inspect the kept worktree?",
+      question: frozen(ctx)
+        ? "Continue it with /continue (it resumes from its frozen tests), or inspect the kept worktree?"
+        : ctx.st.contract !== undefined && !["spec", "preflight", "worktree"].includes(ctx.st.stage)
+          ? "Continue it with /continue (it resumes at the test writer with its approved contract), or inspect the kept worktree?"
+          : "Re-run the task (or /continue with an answer, which re-runs it with your answer), or inspect the kept worktree?",
     };
   }
   hq ??= await hypothesize(esc, ctx);
@@ -961,7 +1022,13 @@ async function execute(ctx: Ctx): Promise<void> {
   checkAbort(ctx);
 
   st.stage = "worktree";
-  const wt = await createWorktree(repo, runId, prior?.frozenCommit ?? input.base);
+  // A resumed run starts at the old run's frozen tests, or at its base when they were never
+  // frozen (it resumes at the test writer).
+  const wt = await createWorktree(
+    repo,
+    runId,
+    prior ? (prior.frozenCommit ?? prior.base) : input.base,
+  );
   st.worktree = wt.path;
   st.branch = wt.branch;
   const worktree = wt.path;
@@ -988,7 +1055,50 @@ async function execute(ctx: Ctx): Promise<void> {
   let feedback: string | undefined;
   // A resumed run's answer goes to the implementer in every round, before that round's fixes.
   let resumeNote: string | undefined;
-  if (prior) {
+  /** The spec stage and the contract checkpoint (with its revisions). */
+  const specStage = async (): Promise<Contract> => {
+    const notes: string[] = [];
+    // The spec conversation: a revision recompiles in it instead of exploring again.
+    const session: SpecSession = {};
+    for (;;) {
+      st.stage = "spec";
+      const compiled = await runSpecStage({
+        context: stageContext(routing.spec, input.ollamaTimeout?.ms),
+        task: input.task,
+        worktree,
+        model: routing.spec,
+        provider: ctx.providerFor("spec"),
+        ask: input.ask,
+        emit: log.emit,
+        runId,
+        policy,
+        session,
+        ...(notes.length > 0 ? { reviewerNotes: [...notes] } : {}),
+        ...(input.skills ? { skills: input.skills } : {}),
+        ...(input.agentsNotes ? { agentsNotes: input.agentsNotes } : {}),
+        ...(input.web ? { web: input.web } : {}),
+        ...codeFor("spec"),
+        ...sig,
+        ...clientFactory,
+      });
+      st.contract = compiled;
+      await writeFile(join(ctx.runDir, "contract.json"), redact(JSON.stringify(compiled, null, 2)));
+      checkAbort(ctx);
+      if (!checkpointOn(ctx, "contract")) return compiled;
+      const d = await awaitCheckpoint(ctx, { kind: "contract", contract: compiled });
+      if (d.action === "revise" && notes.length >= MAX_REVISIONS) {
+        // A revise past the limit is treated as stop, and recorded as what happens.
+        recordCheckpoint(ctx, "contract", { action: "stop", note: d.note });
+        throw stoppedByUser("contract", d.note, `revision limit of ${MAX_REVISIONS} reached`);
+      }
+      recordCheckpoint(ctx, "contract", d);
+      if (d.action === "approve") return compiled;
+      if (d.action === "stop") throw stoppedByUser("contract", d.note);
+      notes.push(d.note);
+      st.tried.push(`contract checkpoint: revision ${notes.length} requested`);
+    }
+  };
+  if (prior?.manifest !== undefined && prior.frozenCommit !== undefined) {
     st.stage = "resume";
     contract = prior.contract;
     manifest = prior.manifest;
@@ -1019,48 +1129,36 @@ async function execute(ctx: Ctx): Promise<void> {
     st.tried.push(`resumed run ${prior.runId} (${prior.reason}) with the user's answer`);
     resumeNote = resumeFeedback(prior, (input.resume as { answer: string }).answer);
   } else {
-    const notes: string[] = [];
-    for (;;) {
-      st.stage = "spec";
-      contract = await runSpecStage({
-        context: stageContext(routing.spec, input.ollamaTimeout?.ms),
-        task: input.task,
-        worktree,
-        model: routing.spec,
-        provider: ctx.providerFor("spec"),
-        ask: input.ask,
-        emit: log.emit,
-        runId,
-        policy,
-        ...(notes.length > 0 ? { reviewerNotes: [...notes] } : {}),
-        ...(input.skills ? { skills: input.skills } : {}),
-        ...(input.agentsNotes ? { agentsNotes: input.agentsNotes } : {}),
-        ...(input.web ? { web: input.web } : {}),
-        ...codeFor("spec"),
-        ...sig,
-        ...clientFactory,
-      });
+    // A resumed run whose contract was approved but whose tests were never frozen starts at the
+    // test writer with that contract and the user's answer: the approved spec work is kept.
+    let testNote: string | undefined;
+    if (prior) {
+      st.stage = "resume";
+      contract = prior.contract;
       st.contract = contract;
       await writeFile(join(ctx.runDir, "contract.json"), redact(JSON.stringify(contract, null, 2)));
-      checkAbort(ctx);
-      if (!checkpointOn(ctx, "contract")) break;
-      const d = await awaitCheckpoint(ctx, { kind: "contract", contract });
-      if (d.action === "revise" && notes.length >= MAX_REVISIONS) {
-        // A revise past the limit is treated as stop, and recorded as what happens.
-        recordCheckpoint(ctx, "contract", { action: "stop", note: d.note });
-        throw stoppedByUser("contract", d.note, `revision limit of ${MAX_REVISIONS} reached`);
-      }
-      recordCheckpoint(ctx, "contract", d);
-      if (d.action === "approve") break;
-      if (d.action === "stop") throw stoppedByUser("contract", d.note);
-      notes.push(d.note);
-      st.tried.push(`contract checkpoint: revision ${notes.length} requested`);
+      log.emit({
+        type: "run_resumed",
+        runId,
+        ts: new Date().toISOString(),
+        from: prior.runId,
+        reason: prior.reason,
+      });
+      st.tried.push(
+        `resumed run ${prior.runId} (${prior.reason}) at the test writer, with its approved contract and the user's answer`,
+      );
+      resumeNote = resumeFeedback(prior, (input.resume as { answer: string }).answer);
+      testNote = resumeNote;
+    } else {
+      contract = await specStage();
     }
 
     st.stage = "test-writer";
     manifest = await runTestWriterStage({
       context: stageContext(routing["test-writer"], input.ollamaTimeout?.ms),
       contract,
+      task: input.task,
+      ...(testNote !== undefined ? { userNote: testNote } : {}),
       worktree,
       baseRef: head,
       model: routing["test-writer"],
@@ -1077,7 +1175,6 @@ async function execute(ctx: Ctx): Promise<void> {
       ...clientFactory,
     });
     st.manifest = manifest;
-    await writeFile(join(ctx.runDir, "manifest.json"), redact(JSON.stringify(manifest, null, 2)));
     checkAbort(ctx);
     if (checkpointOn(ctx, "tests")) {
       const files = await frozenFiles(worktree, manifest);
@@ -1104,6 +1201,10 @@ async function execute(ctx: Ctx): Promise<void> {
       sig,
     );
     frozenCommit = (await trustedGitOk(worktree, ["rev-parse", "HEAD"], sig)).trim();
+    // Written only now: manifest.json in a run dir means its tests are frozen (a stop at the
+    // tests checkpoint leaves none, so that run resumes at the test writer, not at a freeze
+    // that never happened).
+    await writeFile(join(ctx.runDir, "manifest.json"), redact(JSON.stringify(manifest, null, 2)));
   }
 
   const controller = new FixLoopController(policy);
@@ -1113,6 +1214,7 @@ async function execute(ctx: Ctx): Promise<void> {
     const impl = await runImplementerStage({
       context: stageContext(routing.implementer, input.ollamaTimeout?.ms),
       contract,
+      task: input.task,
       manifest,
       worktree,
       baseRef: head,
@@ -1139,6 +1241,14 @@ async function execute(ctx: Ctx): Promise<void> {
     if (impl.endedBy === "dispute" && impl.dispute) {
       const { criterion, reason } = impl.dispute;
       throw new Escalation("dispute", [], [`${criterion}: ${reason}`]);
+    }
+    if (impl.endedBy === "need_dep" && impl.needDep) {
+      // Dependencies are not harness-mediated: the user adds it (or says how to do without).
+      const { name, reason } = impl.needDep;
+      throw new Escalation("dispute", [], [`needs dependency ${name}: ${reason}`], {
+        hypothesis: `The implementer says the change needs the package ${name}, which it cannot install (no network in the sandbox): ${reason}`,
+        question: `Add ${name} to the repository yourself (install it and commit the manifest and lockfile), then /continue; or answer with /continue how to do it without ${name}?`,
+      });
     }
 
     st.stage = "gates";
@@ -1176,9 +1286,15 @@ async function execute(ctx: Ctx): Promise<void> {
       continue;
     }
     st.stage = "replan";
-    st.nm = await resetToFrozen(repo, worktree, frozenCommit, sig);
-    st.tried.push(`replan after round ${round}: worktree reset to the frozen-tests commit`);
-    feedback = `Previous approach failed:\n${decision.history}\nTake a different approach.`;
+    if (decision.reset) {
+      st.nm = await resetToFrozen(repo, worktree, frozenCommit, sig);
+      st.tried.push(`replan after round ${round}: worktree reset to the frozen-tests commit`);
+      feedback = `Previous approach failed:\n${decision.history}\nThe worktree was reset to the frozen tests. Take a different approach.`;
+    } else {
+      // The current round is the best so far: its work is kept, and the approach changes.
+      st.tried.push(`replan after round ${round}: best work so far kept, new budget`);
+      feedback = `Progress has stalled:\n${decision.history}\nYour current changes are kept (they are the best so far). Take a different approach to what still fails:\n${decision.feedback}`;
+    }
   }
 
   checkAbort(ctx);
@@ -1570,6 +1686,17 @@ export async function reviewRange(o: {
 }): Promise<{ blocking: Finding[]; escalationReasons: string[] }> {
   const repo = await realpath(o.repo);
   const factory = o.seams?.clientFactory;
+  // A review a dead process left behind would make `worktree add` fail on every plan resume.
+  const stale = join(repo, ".rewire", "worktrees", `${o.runId}-review`);
+  if (
+    await lstat(stale).then(
+      () => true,
+      () => false,
+    )
+  ) {
+    await removeWorktree(repo, stale).catch(() => rm(stale, { recursive: true, force: true }));
+    await trustedGit(repo, ["worktree", "prune"]);
+  }
   const wt = await createDetachedWorktree(repo, `${o.runId}-review`, o.head);
   try {
     const { data, blocking } = await reviewDiff(

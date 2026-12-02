@@ -36,6 +36,28 @@ function alive(pid: number): boolean {
   }
 }
 
+/**
+ * True when the process recorded in `dir/process.json` is gone (this host, pid no longer
+ * alive), or, with no such file, when `fallback` has been silent for `STALE_MS`. False when it
+ * may still be running or runs on another host. Never throws.
+ */
+export async function processGone(dir: string, fallback: string): Promise<boolean> {
+  try {
+    const p = JSON.parse(await readFile(join(dir, PROCESS_FILE), "utf8")) as {
+      pid?: unknown;
+      host?: unknown;
+    };
+    if (p.host !== hostname() || typeof p.pid !== "number") return false;
+    return !alive(p.pid);
+  } catch {
+    try {
+      return Date.now() - (await stat(fallback)).mtimeMs > STALE_MS;
+    } catch {
+      return false;
+    }
+  }
+}
+
 /** Finds, marks and returns the repo's abandoned runs. Never throws. */
 export async function markAbandonedRuns(repo: string): Promise<AbandonedRun[]> {
   const runs = join(repo, ".rewire", "runs");

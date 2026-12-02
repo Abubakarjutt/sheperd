@@ -16,6 +16,7 @@ import {
 import { structured } from "@rewire/providers";
 import { assertCleanRepo, trustedGitOk } from "@rewire/sandbox";
 import { z } from "zod";
+import { processGone, writeRunProcess } from "./abandoned.js";
 import type { EscalationReport } from "./fix-loop.js";
 import {
   type RunOutcome,
@@ -121,8 +122,34 @@ async function loadState(repo: string, planId: string): Promise<PlanState> {
       "start the plan again",
     );
   }
-  const st = JSON.parse(raw) as PlanState;
-  Plan.parse(st.plan);
+  let st: PlanState;
+  try {
+    st = JSON.parse(raw) as PlanState;
+    Plan.parse(st.plan);
+  } catch {
+    throw new RewireError("plan_not_resumable", `plan ${planId}'s saved state does not parse`);
+  }
+  if (
+    st.status === "running" &&
+    (await processGone(planDir(repo, planId), join(planDir(repo, planId), "state.json")))
+  ) {
+    // Its process died mid-plan (a forced quit, a crash): it stopped where it was.
+    const at = st.tasks.findIndex((t) => t.status !== "verified");
+    const task = at === -1 ? undefined : st.tasks[at];
+    st.status = "escalated";
+    st.stopped =
+      at === -1
+        ? {
+            at: "review",
+            runId:
+              st.review.fixTask !== undefined
+                ? (st.review.rounds.at(-1)?.runId ?? st.planId)
+                : st.planId,
+            question: "",
+            reason: "interrupted",
+          }
+        : { at, runId: task?.runId ?? "", question: "", reason: "interrupted" };
+  }
   if (st.status !== "escalated" || st.stopped === undefined) {
     throw new RewireError(
       "plan_not_resumable",
@@ -201,8 +228,8 @@ function rulingAsk(
   st: PlanState,
   index: number,
   emit: (e: RunEvent) => void,
-): (questions: string[]) => Promise<string[] | null> {
-  return async (questions) => {
+): (questions: string[], context?: string) => Promise<string[] | null> {
+  return async (questions, context) => {
     const provider = retrying(input.providers(input.routing.spec), {
       ...(input.seams?.retryDelays ? { delays: input.seams.retryDelays } : {}),
     });
@@ -216,6 +243,12 @@ function rulingAsk(
             content: [
               "# The plan",
               fenceUntrusted("untrusted_plan", renderPlan(st.plan)),
+              ...(context
+                ? [
+                    `# What task ${index + 1}'s spec stage found in the repository (its exploration)`,
+                    context,
+                  ]
+                : []),
               `# Open questions of task ${index + 1}, in order`,
               fenceUntrusted(
                 "untrusted_open_questions",
@@ -257,22 +290,34 @@ function rulingAsk(
   };
 }
 
-/** Every verified task's contract together: the whole-branch review's contract. */
+/** What the reviewers are told about criteria of different tasks. */
+const LATER_WINS =
+  "The contract's criteria are listed by task (T1-… first). A later task may change what an earlier task built: where a later task's criterion contradicts an earlier one (an earlier `preserve` criterion included), the later task wins and the earlier criterion is superseded, not violated.";
+
+/**
+ * Every verified task's contract together, in task order: the whole-branch review's contract.
+ * Throws when a task's contract cannot be read: reviewing without it would silently drop its
+ * criteria.
+ */
 async function combinedContract(repo: string, st: PlanState): Promise<Contract> {
   const criteria: Contract["criteria"] = [];
   const nonGoals = new Set<string>();
   const areas = new Set<string>();
   for (const [i, t] of st.tasks.entries()) {
     if (t.runId === undefined) continue;
+    let c: Contract;
     try {
       const raw = await readFile(join(repo, ".rewire", "runs", t.runId, "contract.json"), "utf8");
-      const c = Contract.parse(JSON.parse(raw));
-      for (const k of c.criteria) criteria.push({ ...k, id: `T${i + 1}-${k.id}` });
-      for (const g of c.nonGoals) nonGoals.add(g);
-      for (const a of c.affectedAreas) areas.add(a);
+      c = Contract.parse(JSON.parse(raw));
     } catch {
-      // A task whose contract cannot be read adds no criteria; its title still names it.
+      throw new RewireError(
+        "plan_contract_unreadable",
+        `task ${i + 1}'s contract (run ${t.runId}) cannot be read`,
+      );
     }
+    for (const k of c.criteria) criteria.push({ ...k, id: `T${i + 1}-${k.id}` });
+    for (const g of c.nonGoals) nonGoals.add(g);
+    for (const a of c.affectedAreas) areas.add(a);
   }
   if (criteria.length === 0) {
     criteria.push({ id: "P-1", kind: "change", statement: st.plan.title });
@@ -388,6 +433,7 @@ async function runPlanImpl(input: PlanInput): Promise<RunOutcome> {
   }
   const dir = planDir(repo, st.planId);
   const reportPath = join(dir, "report.md");
+  await writeRunProcess(dir);
   const from = st.stopped?.at === "review" ? st.tasks.length : (st.stopped?.at ?? 0);
   addLogContext({ planId: st.planId });
   emit({
@@ -488,14 +534,21 @@ async function runPlanImpl(input: PlanInput): Promise<RunOutcome> {
   // the review itself (findings left, or an incomplete review) reviews again, with one more fix run.
   let fixTask: string | undefined;
   let extraFixes = 0;
+  // The user's answer to a stop of the review itself: a ruling for the fix run and the reviewers.
+  let ruling: string | undefined;
   if (st.stopped?.at === "review") {
     if (st.stopped.runId !== st.planId) fixTask = st.review.fixTask;
     else {
       st.stopped = undefined;
+      ruling = answer;
       answer = undefined;
       extraFixes = 1;
     }
   }
+  const rulingText = (): string =>
+    ruling === undefined
+      ? ""
+      : `\n\n## The user's ruling on the earlier review (a requirement)\n${fenceUntrusted("untrusted_user_note", ruling)}`;
   for (;;) {
     if (fixTask !== undefined) {
       st.review.fixTask = fixTask;
@@ -514,12 +567,28 @@ async function runPlanImpl(input: PlanInput): Promise<RunOutcome> {
       await pushProgress(st.branch);
       fixTask = undefined;
     }
+    let contract: Contract;
+    try {
+      contract = await combinedContract(repo, st);
+    } catch (e) {
+      return stop(
+        reviewStop(st, reportPath, {
+          reason: "stage_error",
+          tried: [],
+          unresolved: [],
+          hypothesis: `The whole-branch review cannot run: ${e instanceof Error ? e.message : String(e)}.`,
+          question:
+            "Restore the task's contract.json (or re-run that task), then continue the plan?",
+        }),
+        "review",
+      );
+    }
     const r = await (input.review ?? reviewRange)({
       repo,
       base: st.base,
       head: st.head,
-      contract: await combinedContract(repo, st),
-      task: renderPlan(st.plan),
+      contract,
+      task: `${renderPlan(st.plan)}\n\n${LATER_WINS}${rulingText()}`,
       runId: st.planId,
       routing: input.routing,
       providers: input.providers,
@@ -570,7 +639,7 @@ async function runPlanImpl(input: PlanInput): Promise<RunOutcome> {
         "review",
       );
     }
-    fixTask = reviewFixText(st.plan, r.blocking);
+    fixTask = `${reviewFixText(st.plan, r.blocking)}${rulingText()}`;
   }
 
   st.status = "verified";
