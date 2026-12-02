@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { RewireError } from "@rewire/core";
-import type { Provider } from "@rewire/providers";
+import { call, FauxProvider, type Provider, text } from "@rewire/providers";
 import { describe, expect, test } from "vitest";
 import { preflight } from "../../src/index.js";
 
@@ -13,10 +13,14 @@ import {
   GOOD_SUM,
   git,
   implementer,
+  lastIsTool,
   makeRepo,
   ROUTING,
+  responder,
   run,
   sandboxAvailable,
+  TEST_FILE,
+  TEST_SRC,
 } from "./helpers.js";
 
 describe.skipIf(!sandboxAvailable)(
@@ -69,6 +73,43 @@ describe.skipIf(!sandboxAvailable)(
         "rewire: frozen acceptance tests",
       ]);
       expect(git(first.repo, "show", `${outcome.branch}:src/sum.ts`)).toBe(GOOD_SUM);
+    });
+
+    test("a run that failed in the test writer resumes there with its contract and the answer", {
+      timeout: 600_000,
+    }, async () => {
+      // Tests that pass today: the red check fails twice, the run escalates before any freeze.
+      const PASSING = `import { expect, test } from "vitest";\ntest("AC-1: adds two numbers", () => {\n  expect(1 + 1).toBe(2);\n});\n`;
+      const badTw = new FauxProvider([
+        call("write", { path: TEST_FILE, content: PASSING }),
+        text("done"),
+        call("write", { path: TEST_FILE, content: PASSING }),
+        text("done"),
+      ]);
+      const first = await run({ tw: badTw, impl: implementer(() => []) });
+      expect(first.outcome.status).toBe("escalated");
+      expect(existsSync(join(dirname(first.outcome.reportPath), "manifest.json"))).toBe(false);
+      expect(first.outcome.escalation?.question).toMatch(/\/continue/);
+      const never: Provider = {
+        async chat() {
+          throw new Error("a run resumed at the test writer must not run the spec");
+        },
+      };
+      let noted = false;
+      const tw = responder((req) => {
+        if (firstUser(req).includes("import the real sum")) noted = true;
+        if (lastIsTool(req)) return text("done");
+        return call("write", { path: TEST_FILE, content: TEST_SRC });
+      });
+      const { outcome, events } = await run(
+        { spec: never, tw, impl: implementer(() => [["src/sum.ts", GOOD_SUM]]) },
+        { repo: first.repo, resume: { runId: first.outcome.runId, answer: "import the real sum" } },
+      );
+      expect(outcome.status).toBe("verified");
+      expect(noted).toBe(true);
+      expect(events.find((e) => e.type === "run_resumed")).toMatchObject({
+        from: first.outcome.runId,
+      });
     });
 
     test("a verified run is not resumed (#45)", { timeout: 600_000 }, async () => {
