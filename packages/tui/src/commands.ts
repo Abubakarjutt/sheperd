@@ -1,10 +1,14 @@
 import type { CheckpointKind } from "@rewire/core";
+import { RUN_ID_RE } from "@rewire/session";
 
 /** A parsed slash command. `error` is a usage problem to show; `unknown` names the command. */
 export type Command =
   | { kind: "run"; task: string }
   | { kind: "plan"; path: string }
-  | { kind: "continue"; answer: string }
+  | { kind: "continue"; answer: string; runId?: string }
+  | { kind: "runs" }
+  | { kind: "diff"; runId?: string }
+  | { kind: "merge"; runId?: string }
   | { kind: "report" }
   | { kind: "publish"; args: string[] }
   | { kind: "memory"; trust: boolean }
@@ -63,9 +67,26 @@ export const COMMAND_HELP: readonly CommandHelp[] = [
   },
   {
     name: "continue",
-    args: "<answer>",
+    args: "[run-id] <answer>",
     argsRequired: true,
-    description: "resume the last escalated run or stopped plan with your answer",
+    description: "resume an escalated run (default: the last one) or stopped plan with your answer",
+    inRun: false,
+  },
+  {
+    name: "runs",
+    description: "recent runs: status, stage and open question",
+    inRun: true,
+  },
+  {
+    name: "diff",
+    args: "[run-id]",
+    description: "a verified run's changes (stat and patch) against your branch",
+    inRun: true,
+  },
+  {
+    name: "merge",
+    args: "[run-id]",
+    description: "merge a verified run's branch into yours, after you confirm (clean tree only)",
     inRun: false,
   },
   {
@@ -205,10 +226,32 @@ export function parseCommand(line: string): Command | undefined {
       return rest === ""
         ? { kind: "error", message: "usage: /plan <file>" }
         : { kind: "plan", path: rest };
-    case "/continue":
-      return rest === ""
-        ? { kind: "error", message: "usage: /continue <your answer to the run's question>" }
-        : { kind: "continue", answer: rest };
+    case "/continue": {
+      if (rest === "") {
+        return {
+          kind: "error",
+          message: "usage: /continue [run-id] <your answer to the run's question>",
+        };
+      }
+      const first = args[0] as string;
+      if (RUN_ID_RE.test(first)) {
+        const answer = rest.slice(first.length).trim();
+        return answer === ""
+          ? { kind: "error", message: `usage: /continue ${first} <your answer>` }
+          : { kind: "continue", runId: first, answer };
+      }
+      return { kind: "continue", answer: rest };
+    }
+    case "/runs":
+      return { kind: "runs" };
+    case "/diff":
+    case "/merge": {
+      const kind = name === "/diff" ? "diff" : "merge";
+      if (args.length === 0) return { kind };
+      return args.length === 1 && RUN_ID_RE.test(args[0] as string)
+        ? { kind, runId: args[0] as string }
+        : { kind: "error", message: `usage: ${name} [run-id]` };
+    }
     case "/checkpoints":
       return checkpoints(args);
     case "/memory":
@@ -301,19 +344,35 @@ const NO = new Set([
   "abort",
 ]);
 
+/** Words that make a "yes …" line unsure: it asks for something besides the yes. */
+const HEDGE =
+  /\b(but|except|first|before|wait|instead|change|not|don't|dont|no|hold|however|only if)\b|\?/u;
+
 /**
  * A submitted line as the answer to a pending y/n question (a run proposal, filing a report):
- * "yes" for y, yes, go ahead, run it, continue …; "no" for n, no, cancel, skip …; undefined for
- * anything else. Whole lines only, so a word typed into the box never answers by one letter.
+ * "yes" for a line that is, or starts with, a yes word or phrase (y, yes, "Yes go ahead", "yes,
+ * please", "ok go", "go for it", "yes run it") and adds no condition; "no" for one that is, or
+ * starts with, a no word (n, no, cancel, "no, wait"); undefined when unsure (a question, "yes
+ * but …", anything else): the caller keeps the question open and asks again.
  */
 export function confirmWord(line: string): "yes" | "no" | undefined {
   const w = line
     .trim()
     .toLowerCase()
-    .replace(/[.!\s]+$/u, "")
     .replace(/[’]/gu, "'")
+    .replace(/[.!\s]+$/u, "")
     .replace(/\s+/gu, " ");
   if (YES.has(w)) return "yes";
   if (NO.has(w)) return "no";
+  const words = w.split(/[\s,;:.!]+/u).filter((x) => x !== "");
+  // The longest leading phrase of up to three words that is a yes or no word.
+  for (let n = Math.min(3, words.length); n >= 1; n--) {
+    const lead = words.slice(0, n).join(" ");
+    const rest = words.slice(n).join(" ");
+    if (NO.has(lead)) return "no";
+    if (YES.has(lead) || lead === "go for it") {
+      return HEDGE.test(rest) || /\?/u.test(w) ? undefined : "yes";
+    }
+  }
   return undefined;
 }

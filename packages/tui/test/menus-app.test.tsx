@@ -186,8 +186,8 @@ describe("/ command menu", () => {
     const { v } = mount({ run });
     v.stdin.write("/");
     const f = belowInput(await waitText(v, "/skills"));
-    for (const name of ["/checkpoints", "/model", "/skip", "/help"]) expect(f).toContain(name);
-    for (const name of ["/run", "/clear", "/resume", "/doctor", "/exit"]) {
+    for (const name of ["/checkpoints", "/model", "/runs", "/diff"]) expect(f).toContain(name);
+    for (const name of ["/run ", "/clear", "/resume", "/doctor", "/exit", "/merge"]) {
       expect(f).not.toContain(name);
     }
     finish({});
