@@ -61,7 +61,13 @@ export {
   worktreeCodeIndex,
 } from "./code.js";
 export { evaluateBashCommand } from "./commands.js";
-export { OUTLINE_FIRST_HEAD_LINES, OUTLINE_FIRST_MIN_LINES, READ_LINE_CAP } from "./read.js";
+export {
+  OUTLINE_FIRST_HEAD_LINES,
+  OUTLINE_FIRST_MIN_LINES,
+  READ_BYTE_CAP,
+  READ_LINE_CAP,
+  READ_LINE_CHAR_CAP,
+} from "./read.js";
 export {
   createWebTools,
   WEB_NOTICE,

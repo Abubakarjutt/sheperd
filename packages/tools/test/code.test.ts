@@ -299,7 +299,9 @@ describe("outline-first read", () => {
     const a = await t("read").execute({ path: "src/big.ts", offset: 1 });
     expect(a.content).toBe(all.slice(0, 440).join("\n"));
     const b = await t("read").execute({ path: "src/big.ts", offset: 430, limit: 3 });
-    expect(b.content).toBe(`${all.slice(429, 432).join("\n")}\n[truncated: 8 more lines]`);
+    expect(b.content).toBe(
+      `${all.slice(429, 432).join("\n")}\n[truncated: 8 more lines; showing lines 430-432 of 440; next: offset=433]`,
+    );
     const c = await t("read").execute({ path: "src/big.ts", limit: 2000 });
     expect(c.content).toBe(all.slice(0, 440).join("\n"));
   });

@@ -13,7 +13,7 @@ import type { AgentTool } from "@rewire/loop";
 import { DEFAULT_POLICY, type Policy } from "@rewire/policy";
 import { createWorktree, profileFor, SandboxClient, type StageName } from "@rewire/sandbox";
 import { expect, test } from "vitest";
-import { createTools } from "../src/index.js";
+import { createTools, READ_BYTE_CAP, READ_LINE_CHAR_CAP } from "../src/index.js";
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" });
@@ -75,6 +75,24 @@ test("edit fails on ambiguous oldString", async () => {
   expect(r.isError).toBe(true);
   expect(r.content).toMatch(/matches 2 times/);
   expect(readFileSync(join(root, "f.txt"), "utf8")).toBe("a a");
+});
+
+test("edit matches a CRLF file with LF text and keeps its CRLF endings (#7)", async () => {
+  const { root, t } = await setup();
+  writeFileSync(join(root, "w.ts"), "const a = 1;\r\nconst b = 2;\r\nconst c = 3;\r\n");
+  const r = await t("edit").execute({
+    path: "w.ts",
+    oldString: "const a = 1;\nconst b = 2;",
+    newString: "const a = 10;\nconst b = 20;\nconst bb = 21;",
+  });
+  expect(r.isError, r.content).toBe(false);
+  expect(readFileSync(join(root, "w.ts"), "utf8")).toBe(
+    "const a = 10;\r\nconst b = 20;\r\nconst bb = 21;\r\nconst c = 3;\r\n",
+  );
+  // An LF file is matched exactly as before.
+  writeFileSync(join(root, "l.ts"), "x\ny\n");
+  await t("edit").execute({ path: "l.ts", oldString: "x\ny", newString: "x\nz" });
+  expect(readFileSync(join(root, "l.ts"), "utf8")).toBe("x\nz\n");
 });
 
 test("edit not found, replaceAll, and unique replace", async () => {
@@ -206,12 +224,42 @@ test("read: offsets, cap, and truncation notice", async () => {
   expect(r.isError).toBe(false);
   expect(r.content).toContain("line2000");
   expect(r.content).not.toContain("line2001");
-  expect(r.content).toContain("[truncated: 500 more lines]");
+  expect(r.content).toContain(
+    "[truncated: 500 more lines; showing lines 1-2000 of 2500; next: offset=2001]",
+  );
   const s = await t("read").execute({ path: "big.txt", offset: 10, limit: 2 });
   expect(s.content).toContain("line10");
   expect(s.content).toContain("line11");
   expect(s.content).not.toContain("line12");
   expect(s.content).not.toContain("line9\n");
+});
+
+test("read pages by bytes under the loop's result cap, on whole lines, with an exact next offset (#6)", async () => {
+  // 2000 lines of ~200 bytes: 400 KB, far over the 64 KiB a tool result may carry.
+  const lines = Array.from({ length: 2000 }, (_, i) => `L${i + 1}:${"x".repeat(195)}`);
+  const { t } = await setup("implementer", { files: { "wide.txt": `${lines.join("\n")}\n` } });
+  const r = await t("read").execute({ path: "wide.txt" });
+  expect(Buffer.byteLength(r.content)).toBeLessThan(READ_BYTE_CAP + 200);
+  const m = /next: offset=(\d+)\]$/.exec(r.content);
+  expect(m).not.toBeNull();
+  const next = Number(m?.[1]);
+  const shown = r.content.split("\n").slice(0, -1);
+  expect(shown.at(-1)).toBe(lines[next - 2]); // the last shown line is whole
+  const r2 = await t("read").execute({ path: "wide.txt", offset: next });
+  expect(r2.content.startsWith(`${lines[next - 1]}\n`)).toBe(true);
+});
+
+test("read cuts a minified line with a marker instead of flooding the result (#6)", async () => {
+  const { t } = await setup("implementer", {
+    files: { "min.js": `a;\n${"y".repeat(100_000)}\nb;\n` },
+  });
+  const r = await t("read").execute({ path: "min.js" });
+  expect(r.content).toContain(
+    `${"y".repeat(READ_LINE_CHAR_CAP)} [line cut: ${100_000 - READ_LINE_CHAR_CAP} more chars]`,
+  );
+  expect(r.content.endsWith("b;")).toBe(true);
+  const past = await t("read").execute({ path: "min.js", offset: 9 });
+  expect(past.content).toContain("past the end");
 });
 
 test("read of a read-denied path is an error", async () => {
