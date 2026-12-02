@@ -73,6 +73,7 @@ export const vitestHasRequireAssertions = (v: { major: number; minor: number } |
 export async function changedPaths(ctx: GateContext, g: GateExec): Promise<string[]> {
   checkRef(ctx.baseRef);
   const diff = await g.git(["diff", "--name-only", "-z", "--no-renames", ctx.baseRef, "--"]);
+  // Gitignored files count too (ignoring a setup file cannot hide a change to it).
   const others = await g.git(["ls-files", "--others", "-z"]);
   return [...new Set([...splitZ(diff), ...splitZ(others)])].sort();
 }

@@ -1000,6 +1000,22 @@ describe("audit gate", () => {
     expect(JSON.stringify(r.details)).toContain("lodash");
   });
 
+  test("an advisory the project already had at baseRef does not fail an unrelated manifest edit", async () => {
+    const { root, ctx } = makeRepo({
+      "package.json": NPM_PKG({ lodash: "^4.0.0" }),
+      "package-lock.json": NPM_LOCK({ lodash: "4.0.0" }),
+    });
+    // A script edit changes the manifest; lodash's advisory is old.
+    const pj = JSON.parse(NPM_PKG({ lodash: "^4.0.0" }));
+    write(root, "package.json", JSON.stringify({ ...pj, scripts: { x: "true" } }));
+    const { client, calls } = registryStub(NPM_HIGH, 1);
+    const r = await auditGate.run({ ...ctx, registryClient: client });
+    expect(calls).toHaveLength(2);
+    expect(r.status).toBe("pass");
+    expect(r.summary).toContain("no new advisories");
+    expect(JSON.stringify(r.details)).toContain("preexistingAdvisories");
+  });
+
   test("a critical pnpm finding fails, with pnpmfile loading disabled", async () => {
     const { root, ctx } = makeRepo({
       "package.json": NPM_PKG(),
