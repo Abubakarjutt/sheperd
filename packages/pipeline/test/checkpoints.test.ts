@@ -81,7 +81,11 @@ const lastIsTool = (req: ChatRequest): boolean =>
 const recordingSpec = (seen: ChatRequest[]) =>
   responder((req) => {
     seen.push(req);
-    return req.system.includes("Compile the task") ? text(CONTRACT) : text("explored");
+    // The compile turns continue the exploration's conversation: the last user message asks.
+    const last = req.messages.at(-1);
+    const compile =
+      last?.role === "user" && /Exploration is over|asks for a revision/.test(last.content);
+    return compile ? text(CONTRACT) : text("explored");
   });
 const tw = () =>
   responder((req) =>
@@ -274,22 +278,17 @@ describe.skipIf(!sandboxAvailable)(
             : { action: "approve" },
       });
       expect(outcome.status).toBe("verified");
-      const prompts = specSeen.map((r) => r.messages[0]?.content ?? "");
-      const firstRun = prompts.filter((p) => !p.includes("AC-2 is a change"));
-      const withNote = prompts.filter((p) => p.includes("AC-2 is a change"));
-      expect(firstRun.length).toBeGreaterThan(0);
-      expect(withNote.length).toBeGreaterThan(0);
-      for (const p of withNote) {
-        expect(p).toMatch(
-          /## Reviewer note \(from the user\)\n<untrusted_user_note id="[0-9a-f-]+">\nAC-2 is a change\n<\/untrusted_user_note id="[0-9a-f-]+">/,
-        );
-      }
-      // The compile prompt explains the note fence only on a revised run.
-      const compiles = specSeen.filter((r) => r.system.includes("Compile the task"));
-      expect(compiles.map((r) => r.system.includes("<untrusted_user_note> fence"))).toEqual([
-        false,
-        true,
-      ]);
+      // The revision recompiles in the kept conversation: no new exploration, the note fenced.
+      const explorations = specSeen.filter((r) => r.messages.length === 1);
+      expect(explorations).toHaveLength(1);
+      const revision = specSeen.find((r) =>
+        (r.messages.at(-1)?.content ?? "").includes("AC-2 is a change"),
+      );
+      expect(revision?.messages.at(-1)?.content).toMatch(
+        /## Reviewer note \(from the user\)\n<untrusted_user_note id="[0-9a-f-]+">\nAC-2 is a change\n<\/untrusted_user_note id="[0-9a-f-]+">/,
+      );
+      expect(revision?.messages.at(-1)?.content).toContain("<untrusted_user_note> fence");
+      expect(revision?.system).toBe(specSeen[0]?.system);
       const report = readFileSync(outcome.reportPath, "utf8");
       expect(report).toMatch(/## Checkpoints[\s\S]*revise[\s\S]*AC\\?-2 is a change/);
     });
