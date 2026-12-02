@@ -1,15 +1,60 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { RewireError } from "@rewire/core";
 import { providerError, streamCallbackFailed } from "./errors.js";
-import type { ChatRequest, ChatResponse, Provider, StopReason, ToolCall } from "./types.js";
+import type { ChatRequest, ChatResponse, Provider, StopReason, ToolCall, Usage } from "./types.js";
 
-type Block =
+type CacheControl = { cache_control?: { type: "ephemeral" } };
+type Block = (
   | { type: "text"; text: string }
   | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
-  | { type: "tool_result"; tool_use_id: string; content: string };
+  | { type: "tool_result"; tool_use_id: string; content: string }
+) &
+  CacheControl;
 type AMessage = { role: "user" | "assistant"; content: string | Block[] };
+type SystemBlock = { type: "text"; text: string } & CacheControl;
 
-export function toAnthropicParams(req: ChatRequest) {
+const EPHEMERAL = { type: "ephemeral" } as const;
+
+/** Breakpoints on the last user messages; with the system's, 3 of the API's 4. */
+const MESSAGE_BREAKPOINTS = 2;
+
+/**
+ * Prompt caching: `cache_control` breakpoints on the system prompt (which caches the tools before
+ * it too) and on the last block of the last two user messages: the newest caches the whole
+ * prompt for the next call, the one before it is where this call finds the previous call's
+ * cache (each breakpoint looks back at most 20 blocks). An agent turn only appends, so each call
+ * re-reads only what is new. Prompts under the model's minimum cacheable length are simply not
+ * cached. Mutates `params`.
+ */
+function addCacheBreakpoints(params: {
+  system: string | SystemBlock[];
+  messages: AMessage[];
+}): void {
+  if (typeof params.system === "string" && params.system !== "") {
+    params.system = [{ type: "text", text: params.system, cache_control: EPHEMERAL }];
+  }
+  let left = MESSAGE_BREAKPOINTS;
+  for (let i = params.messages.length - 1; i >= 0 && left > 0; i--) {
+    const m = params.messages[i] as AMessage;
+    if (m.role !== "user") continue;
+    if (typeof m.content === "string") {
+      if (m.content === "") continue;
+      m.content = [{ type: "text", text: m.content, cache_control: EPHEMERAL }];
+    } else {
+      const last = m.content[m.content.length - 1];
+      if (last === undefined) continue;
+      m.content[m.content.length - 1] = { ...last, cache_control: EPHEMERAL };
+    }
+    left--;
+  }
+}
+
+export type AnthropicParamOptions = {
+  /** Add prompt-caching breakpoints (`addCacheBreakpoints`). Default false. */
+  cache?: boolean;
+};
+
+export function toAnthropicParams(req: ChatRequest, opts: AnthropicParamOptions = {}) {
   const messages: AMessage[] = [];
   for (const m of req.messages) {
     if (m.role === "tool") {
@@ -41,7 +86,7 @@ export function toAnthropicParams(req: ChatRequest) {
   }
   const params: {
     model: string;
-    system: string;
+    system: string | SystemBlock[];
     max_tokens: number;
     messages: AMessage[];
     tools?: { name: string; description: string; input_schema: Record<string, unknown> }[];
@@ -56,6 +101,7 @@ export function toAnthropicParams(req: ChatRequest) {
     // The tools stay: a request whose history has tool_use blocks must define tools.
     if (req.toolChoice === "none") params.tool_choice = { type: "none" };
   }
+  if (opts.cache === true) addCacheBreakpoints(params);
   return params;
 }
 
@@ -76,8 +122,29 @@ export function mapAnthropicStopReason(r: string | null | undefined): StopReason
 type AResponse = {
   content: ReadonlyArray<{ type: string; [k: string]: unknown }>;
   stop_reason: string | null;
-  usage?: { input_tokens?: number | null; output_tokens?: number | null };
+  usage?: {
+    input_tokens?: number | null;
+    output_tokens?: number | null;
+    cache_read_input_tokens?: number | null;
+    cache_creation_input_tokens?: number | null;
+  };
 };
+
+/**
+ * Anthropic's `input_tokens` counts only the tokens after the last cache breakpoint; the prompt
+ * is that plus the tokens read from and written to the cache. `inputTokens` is the whole prompt
+ * (what the context budget's estimator compares with), the cache parts are reported beside it.
+ */
+function anthropicUsage(u: AResponse["usage"]): Usage {
+  const read = u?.cache_read_input_tokens ?? 0;
+  const write = u?.cache_creation_input_tokens ?? 0;
+  return {
+    inputTokens: (u?.input_tokens ?? 0) + read + write,
+    outputTokens: u?.output_tokens ?? 0,
+    ...(u?.cache_read_input_tokens != null ? { cachedInputTokens: read } : {}),
+    ...(u?.cache_creation_input_tokens != null ? { cacheWriteTokens: write } : {}),
+  };
+}
 
 export function fromAnthropicResponse(resp: AResponse): ChatResponse {
   let text = "";
@@ -103,10 +170,7 @@ export function fromAnthropicResponse(resp: AResponse): ChatResponse {
   return {
     message: { text, toolCalls },
     stopReason: mapAnthropicStopReason(resp.stop_reason),
-    usage: {
-      inputTokens: resp.usage?.input_tokens ?? 0,
-      outputTokens: resp.usage?.output_tokens ?? 0,
-    },
+    usage: anthropicUsage(resp.usage),
   };
 }
 
@@ -123,13 +187,24 @@ export type AnthropicProviderOptions = {
   name?: string;
   /** Values redacted literally from error messages, beside `apiKey`. */
   secrets?: readonly string[];
+  /** Prompt-caching breakpoints on every request (`toAnthropicParams` `cache`). Default true. */
+  promptCache?: boolean;
 };
+
+/**
+ * The SDK refuses a non-streamed request whose `max_tokens` could take over 10 minutes
+ * (60 min x max_tokens / 128000 > 10 min): larger requests are streamed internally.
+ */
+export const ANTHROPIC_NONSTREAMING_MAX_TOKENS = 21_333;
+
+const ignoreDelta = (): void => {};
 
 export class AnthropicProvider implements Provider {
   private readonly client: AnthropicMessagesClient;
   private readonly apiKey: string;
   private readonly name: string;
   private readonly secrets: readonly string[];
+  private readonly promptCache: boolean;
   constructor(
     apiKey: string,
     client?: AnthropicMessagesClient,
@@ -139,18 +214,20 @@ export class AnthropicProvider implements Provider {
     this.client = client ?? new Anthropic({ apiKey });
     this.name = opts.name ?? "anthropic";
     this.secrets = opts.secrets ?? [];
+    this.promptCache = opts.promptCache ?? true;
   }
   async chat(req: ChatRequest): Promise<ChatResponse> {
     let resp: unknown;
+    const params = toAnthropicParams(req, { cache: this.promptCache });
     try {
-      if (req.onDelta) {
+      if (req.onDelta || params.max_tokens > ANTHROPIC_NONSTREAMING_MAX_TOKENS) {
         // The SDK's MessageStream accumulates content blocks (tool_use input from
         // input_json_delta included) into the same Message shape `messages.create` returns.
         const stream = this.client.messages.stream(
-          toAnthropicParams(req) as unknown as Anthropic.MessageStreamParams,
+          params as unknown as Anthropic.MessageStreamParams,
           req.signal ? { signal: req.signal } : undefined,
         );
-        const onDelta = req.onDelta;
+        const onDelta = req.onDelta ?? ignoreDelta;
         const onFirstChunk = req.onFirstChunk;
         let callbackError: RewireError | undefined;
         let stopped = false;
@@ -195,7 +272,7 @@ export class AnthropicProvider implements Provider {
         if (!stopped) throw new Error("stream ended before message_stop");
       } else
         resp = await this.client.messages.create(
-          toAnthropicParams(req) as unknown as Anthropic.MessageCreateParamsNonStreaming,
+          params as unknown as Anthropic.MessageCreateParamsNonStreaming,
           req.signal ? { signal: req.signal } : undefined,
         );
     } catch (err) {

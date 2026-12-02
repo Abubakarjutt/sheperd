@@ -169,7 +169,18 @@ export type ChatMessage = {
   toolCallId?: string;
 };
 export type AssistantMessage = { text: string; toolCalls: ToolCall[] };
-export type Usage = { inputTokens: number; outputTokens: number };
+export type Usage = {
+  /** Every prompt token of the call, cached or not. */
+  inputTokens: number;
+  outputTokens: number;
+  /**
+   * Of `inputTokens`, how many the provider read from its prompt cache, when it says
+   * (Anthropic `cache_read_input_tokens`, OpenAI `prompt_tokens_details.cached_tokens`).
+   */
+  cachedInputTokens?: number;
+  /** Of `inputTokens`, how many were written to the prompt cache (Anthropic). */
+  cacheWriteTokens?: number;
+};
 export type StopReason = "end" | "tool_use" | "length" | "error";
 
 export type ChatRequest = {

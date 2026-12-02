@@ -89,6 +89,13 @@ export function mapOpenAIFinishReason(r: string | null | undefined): StopReason 
   }
 }
 
+/** `prompt_tokens` counts the whole prompt; `cached_tokens` the part read from the prompt cache. */
+type OUsage = {
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  prompt_tokens_details?: { cached_tokens?: number | null } | null;
+};
+
 type OResponse = {
   choices: ReadonlyArray<{
     finish_reason?: string | null;
@@ -101,7 +108,7 @@ type OResponse = {
       }> | null;
     };
   }>;
-  usage?: { prompt_tokens?: number | null; completion_tokens?: number | null } | null;
+  usage?: OUsage | null;
 };
 
 /**
@@ -137,6 +144,7 @@ export function syntheticToolCallId(index: number, name: string, rawArguments: s
 }
 
 export function fromOpenAIResponse(resp: OResponse, provider = "openai"): ChatResponse {
+  const cached = resp.usage?.prompt_tokens_details?.cached_tokens;
   const choice = resp.choices[0];
   if (!choice)
     throw new RewireError("provider_bad_response", `${provider} response has no choices`);
@@ -164,6 +172,7 @@ export function fromOpenAIResponse(resp: OResponse, provider = "openai"): ChatRe
     usage: {
       inputTokens: resp.usage?.prompt_tokens ?? 0,
       outputTokens: resp.usage?.completion_tokens ?? 0,
+      ...(typeof cached === "number" ? { cachedInputTokens: cached } : {}),
     },
   };
 }
@@ -182,7 +191,7 @@ type OChunk = {
       }> | null;
     } | null;
   }> | null;
-  usage?: { prompt_tokens?: number | null; completion_tokens?: number | null } | null;
+  usage?: OUsage | null;
 };
 
 /** Streaming params: the non-streamed params plus `stream` and a final usage chunk. */

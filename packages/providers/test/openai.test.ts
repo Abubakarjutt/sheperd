@@ -10,6 +10,17 @@ import type { ChatRequest } from "../src/types.js";
 import { type FetchReply, openaiChunks, openaiSSE, scriptedFetch } from "./sse.js";
 
 describe("openai mapping", () => {
+  test("usage reports the cached part of the prompt when the server says", () => {
+    const r = fromOpenAIResponse({
+      choices: [{ finish_reason: "stop", message: { content: "x" } }],
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 2,
+        prompt_tokens_details: { cached_tokens: 64 },
+      },
+    });
+    expect(r.usage).toEqual({ inputTokens: 100, outputTokens: 2, cachedInputTokens: 64 });
+  });
   test("toolChoice none: tool_choice none with the tools, or no tools for Ollama", () => {
     const req: ChatRequest = {
       model: "m",
