@@ -103,8 +103,11 @@ const ROUTING: RoleRouting = {
 
 function fauxProviders(): (ref: ModelRef) => Provider {
   const byModel: Record<string, Provider> = {
+    // The compile turn continues the exploration's conversation: its last user message asks.
     spec: responder((req) =>
-      req.system.includes("Compile the task") ? text(JSON.stringify(CONTRACT)) : text("explored"),
+      /Exploration is over|asks for a revision/.test(req.messages.at(-1)?.content ?? "")
+        ? text(JSON.stringify(CONTRACT))
+        : text("explored"),
     ),
     tw: responder((req) =>
       lastIsTool(req) ? text("done") : call("write", { path: TEST_FILE, content: TEST_SRC }),
