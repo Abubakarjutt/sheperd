@@ -27,6 +27,30 @@ function describeError(err: z.ZodError): string {
   return pretty ? pretty(err) : JSON.stringify(err.issues);
 }
 
+/** How much larger the output cap of the retry after a `length` stop is. */
+export const LENGTH_RETRY_FACTOR = 4;
+/** The retry after a `length` stop gets at least this many output tokens. */
+export const LENGTH_RETRY_MIN_TOKENS = 4096;
+/** ...and at most this many (a cap, not a target: a model stops when it is done). */
+export const LENGTH_RETRY_MAX_TOKENS = 65_536;
+
+/** The output cap for the retry of a reply cut off at `maxTokens`. */
+export function lengthRetryTokens(maxTokens: number): number {
+  return Math.max(
+    maxTokens,
+    Math.min(
+      LENGTH_RETRY_MAX_TOKENS,
+      Math.max(LENGTH_RETRY_MIN_TOKENS, maxTokens * LENGTH_RETRY_FACTOR),
+    ),
+  );
+}
+
+/**
+ * One JSON object conforming to `schema`, asked of the model with up to one retry: a reply that
+ * does not parse or validate is sent back with the problem; a reply cut off at the output cap is
+ * asked again unchanged with `lengthRetryTokens` (4x, at least 4096). Then
+ * `structured_output_invalid`.
+ */
 export async function structured<T>(
   provider: Provider,
   ref: ModelRef,
@@ -37,10 +61,18 @@ export async function structured<T>(
   const system = `${req.system}\n\nReply with a single JSON object only, no prose and no code fences. It must conform to this JSON schema:\n${jsonSchema}`;
   const messages: ChatMessage[] = [...req.messages];
   let lastProblem = "";
+  let maxTokens = req.maxTokens;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const resp = await provider.chat({ ...req, model: ref.model, system, messages });
+    const resp = await provider.chat({ ...req, model: ref.model, system, messages, maxTokens });
     const reply = resp.message.text;
-    if (resp.stopReason === "error" || resp.stopReason === "length") {
+    if (resp.stopReason === "length") {
+      // Cut off at the output cap, usually by a reasoning model's thinking: the same budget
+      // would be cut off again, so the one retry sends the same prompt with a larger one.
+      lastProblem = `provider stopped with "length" at ${maxTokens} output tokens`;
+      maxTokens = lengthRetryTokens(maxTokens);
+      continue;
+    }
+    if (resp.stopReason === "error") {
       lastProblem = `provider stopped with "${resp.stopReason}"`;
     } else {
       const json = extractFirstJsonObject(reply);

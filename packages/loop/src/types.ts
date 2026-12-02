@@ -51,7 +51,7 @@ export type RunAgentOptions = {
   tools: AgentTool[];
   hooks?: LoopHooks;
   maxTurns: number;
-  /** Default 8192. */
+  /** The output cap of each call; default `DEFAULT_MAX_TOKENS` (8192). */
   maxTokens?: number;
   emit: (e: RunEvent) => void;
   runId: string;

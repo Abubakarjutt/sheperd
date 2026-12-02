@@ -23,6 +23,18 @@ const MIN_READABLE = 8000;
 const MIN_RATE_SAMPLE = 1000;
 /** Turns in a row with only malformed tool calls before the stage fails (`provider_bad_tool_args`). */
 export const MAX_INVALID_ARG_TURNS = 3;
+/** A request's output cap when the stage sets none. */
+export const DEFAULT_MAX_TOKENS = 8192;
+/**
+ * Replies in a row cut off at the output cap with no tool call that the loop answers with
+ * `lengthNudge` and continues; the next one ends the run as a final reply did before.
+ */
+export const MAX_LENGTH_CONTINUES = 3;
+
+/** What the loop tells a model whose reply hit the output cap before it acted or finished. */
+export function lengthNudge(maxTokens: number): string {
+  return `Your reply hit the output limit (${maxTokens} tokens) before you finished or called a tool, so nothing was done. Continue in smaller steps: think less before acting, make one tool call at a time, and write large files in smaller pieces (create the file with part of it, then add the rest with further edits).`;
+}
 
 function truncate(content: string): string {
   const buf = Buffer.from(content, "utf8");
@@ -136,6 +148,8 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
   let turns = 0;
   let lastText = "";
   let invalidTurns = 0;
+  let lengthStops = 0;
+  const maxTokens = opts.maxTokens ?? DEFAULT_MAX_TOKENS;
 
   const finish = (endedBy: RunAgentResult["endedBy"], error?: RewireError): RunAgentResult => ({
     messages,
@@ -225,7 +239,7 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
         system: opts.system,
         messages: sent,
         tools: specs,
-        maxTokens: opts.maxTokens ?? 8192,
+        maxTokens,
         ...(signal ? { signal } : {}),
         ...(opts.onText ? { onDelta: opts.onText } : {}),
       });
@@ -348,6 +362,17 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
       messages.push({ role: "user", content: NO_CALL_NUDGE });
       continue;
     }
+
+    // A reply cut off at the output cap with no tool call is not the model finishing: usually a
+    // reasoning model spent the whole cap thinking, or tried to write a whole file in one reply.
+    // A stage with its own finishTurn hook decides about truncation itself (the implementer).
+    if (res.stopReason === "length" && !hooks?.finishTurn) {
+      if (lengthStops < MAX_LENGTH_CONTINUES) {
+        lengthStops++;
+        messages.push({ role: "user", content: lengthNudge(maxTokens) });
+        continue;
+      }
+    } else lengthStops = 0;
 
     if (hooks?.finishTurn) {
       let decision: Awaited<ReturnType<NonNullable<typeof hooks.finishTurn>>>;

@@ -2,7 +2,13 @@ import { RewireError, RunEvent } from "@rewire/core";
 import type { ChatRequest, ChatResponse, Provider } from "@rewire/providers";
 import { call, FauxProvider, text } from "@rewire/providers";
 import { describe, expect, test, vi } from "vitest";
-import { type AgentTool, type LoopHooks, runAgent } from "../src/index.js";
+import {
+  type AgentTool,
+  type LoopHooks,
+  lengthNudge,
+  MAX_LENGTH_CONTINUES,
+  runAgent,
+} from "../src/index.js";
 
 const mkTool = (name: string, content = "ok", required: string[] = []) => {
   const execute = vi.fn(async (args: Record<string, unknown>) => ({
@@ -158,6 +164,40 @@ describe("runAgent", () => {
     expect(res.endedBy).toBe("error");
     expect(res.error?.code).toBe("provider_bad_tool_args");
     expect(faux.requests).toHaveLength(3);
+  });
+
+  test("a reply cut off at the output cap with no tool call is told so and continues", async () => {
+    const faux = new FauxProvider([
+      { text: "", stopReason: "length" },
+      call("echo", { value: "a" }),
+      text("done"),
+    ]);
+    const echo = mkTool("echo");
+    const res = await runAgent(base(faux, [echo.tool], { maxTokens: 8192 }));
+    expect(res.endedBy).toBe("model");
+    expect(res.lastText).toBe("done");
+    expect(echo.execute).toHaveBeenCalledTimes(1);
+    expect(faux.requests[1]?.messages.at(-1)).toEqual({
+      role: "user",
+      content: lengthNudge(8192),
+    });
+    expect(lengthNudge(8192)).toMatch(/output limit \(8192 tokens\).*smaller/);
+  });
+
+  test("length continuations are bounded: the 4th cut-off reply in a row ends the run", async () => {
+    const cut = { text: "thinking...", stopReason: "length" as const };
+    const faux = new FauxProvider([cut, cut, cut, cut, text("never")]);
+    const res = await runAgent(base(faux, []));
+    expect(res.endedBy).toBe("model");
+    expect(faux.requests).toHaveLength(1 + MAX_LENGTH_CONTINUES);
+  });
+
+  test("a stage with a finishTurn hook still decides about a cut-off reply itself", async () => {
+    const faux = new FauxProvider([{ text: "x", stopReason: "length" }]);
+    const finishTurn = vi.fn(async () => ({ action: "end" as const }));
+    const res = await runAgent(base(faux, [], { hooks: { finishTurn } }));
+    expect(finishTurn).toHaveBeenCalledTimes(1);
+    expect(res.endedBy).toBe("model");
   });
 
   test("beforeToolCall block returns error result without executing", async () => {
