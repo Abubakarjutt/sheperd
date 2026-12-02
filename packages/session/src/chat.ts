@@ -77,6 +77,7 @@ import {
   atTurnBoundary,
   type CompactionEntry,
   type CompactionFailure,
+  RUN_NOTE_TAG,
   type SessionStore,
   type StoredMessage,
 } from "./store.js";
@@ -485,6 +486,18 @@ export type ChatSessionOptions = {
    * and the prompt and tools are those of a chat without them.
    */
   codeIndex?: CodeIndex | false;
+  /**
+   * The read-only `run_status` tool's text (the run in progress and the recent runs, e.g.
+   * `LiveRuns.status`), so the chat never infers run state from `git log`. Unset: no such tool.
+   */
+  runStatus?: () => Promise<string>;
+};
+
+const RUN_STATUS_SPEC: ToolSpec = {
+  name: "run_status",
+  description:
+    "Read-only: the gated run in progress (stage, what it waits for) and the recent runs with their status and open question. Use it whenever run state matters; never infer it from git history.",
+  inputSchema: { type: "object", properties: {} },
 };
 
 let promptCache: string | undefined;
@@ -588,6 +601,8 @@ export class ChatSession {
   private readonly opts: ChatSessionOptions;
   private readonly skill: AgentTool;
   private messages: ChatMessage[] = [];
+  /** Run notes not yet carried to the model by a successful turn (see `addNote`). */
+  private notes: string[] = [];
   /**
    * Store-only fields of each entry of `messages` (its stable id `m<n>`, and `isError` on a
    * failed tool result), kept beside them so they never reach a provider request (`messages`
@@ -686,8 +701,11 @@ export class ChatSession {
       messages: loaded,
       compactions,
       lastFailure,
+      pendingNotes,
     } = await this.opts.store.loadSession(this.sid);
     this.lastFailure = lastFailure;
+    // Notes stored after the last turn (and any added before this load) are still to be told.
+    this.notes = [...(pendingNotes ?? []), ...this.notes];
     this.messages = loaded.map(({ id: _id, isError: _e, ...m }) => m);
     this.meta = loaded.map((m) => ({
       id: m.id,
@@ -697,6 +715,29 @@ export class ChatSession {
     this.compaction = compactions.at(-1);
     for (const c of compactions) this.addArchive(c.record);
     this.resumed = true;
+  }
+
+  /**
+   * Tell the model `text` (how a run ended, what became of a proposal) with the next message:
+   * it goes before that message, fenced as `untrusted_run_result` data (never the user's
+   * words), and is dropped only once a turn carrying it succeeds. Stored at once (a new session
+   * gets its file now), so a restart or `/resume` still tells it. Queued behind any turn.
+   */
+  addNote(text: string): Promise<void> {
+    const run = this.queue.then(async () => {
+      if (this.life.signal.aborted) throw disposedError();
+      await this.open();
+      this.sid ??= await this.opts.store.create(this.opts.repo);
+      await this.opts.store.appendNote(this.sid, text);
+      this.notes.push(text);
+    });
+    this.queue = run.catch(() => {});
+    return run;
+  }
+
+  /** The notes the next message will carry (see {@link addNote}). */
+  pendingNotes(): string[] {
+    return [...this.notes];
   }
 
   /** The stored session id; undefined until the first completed turn of a new session. */
@@ -1318,6 +1359,31 @@ export class ChatSession {
         () => ({ messages: this.historyWithIds(), archive: [...this.archived.values()] }),
         this.recallCache,
       ),
+      ...this.runStatusTool(),
+    ];
+  }
+
+  /** `run_status` when the caller gave a status source: read-only, its text fenced as data. */
+  private runStatusTool(): AgentTool[] {
+    const status = this.opts.runStatus;
+    if (!status) return [];
+    return [
+      {
+        spec: RUN_STATUS_SPEC,
+        execute: async () => {
+          try {
+            return {
+              content: fenceUntrusted("untrusted_run_status", redact(await status())),
+              isError: false,
+            };
+          } catch (e) {
+            return {
+              content: `run status unavailable: ${redact(e instanceof Error ? e.message : String(e))}`,
+              isError: true,
+            };
+          }
+        },
+      },
     ];
   }
 
@@ -1667,7 +1733,7 @@ export class ChatSession {
     }
   }
 
-  private async turn(text: string, signal: AbortSignal | undefined): Promise<ChatTurn> {
+  private async turn(typed: string, signal: AbortSignal | undefined): Promise<ChatTurn> {
     const life = this.life.signal;
     const check = (): void => {
       if (life.aborted) throw disposedError();
@@ -1676,6 +1742,12 @@ export class ChatSession {
     check();
     await this.open();
     check();
+    // Pending run notes go before the user's words, fenced as data; dropped only on success.
+    const carried = [...this.notes];
+    const text =
+      carried.length === 0
+        ? typed
+        : `${fenceUntrusted(RUN_NOTE_TAG, carried.join("\n\n"))}\n\n${typed}`;
     const client = await this.client();
     check();
     // The turn is live until it is aborted or the session is disposed; an abandoned turn's
@@ -2008,6 +2080,7 @@ export class ChatSession {
     );
     this.messages = [...this.messages, ...added];
     this.meta = [...this.meta, ...ids.map((id, i) => ({ id, ...flags[i] }))];
+    this.notes.splice(0, carried.length);
     if (deps !== undefined && (!this.refreshedOnce || reload)) {
       // The loaded window is known only after real traffic (Ollama /api/ps), and may change
       // when the model reloads.
