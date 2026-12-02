@@ -51,6 +51,15 @@ export type RunAgentOptions = {
   tools: AgentTool[];
   hooks?: LoopHooks;
   maxTurns: number;
+  /**
+   * Warn the model as turns run out, and make the last turn a summary. With 3 or fewer calls
+   * left (counting the next), the request ends with a note of how many remain; the last call
+   * says it is the last and sends `toolChoice: "none"`, so the model writes a final summary
+   * (`lastText`) instead of starting work it cannot finish. Tool calls it sends anyway are
+   * answered "not executed" and the run ends `max_turns` as before. The notes are never stored
+   * in `messages`. Unset: no notes, the last turn has tools, exactly as before.
+   */
+  wrapUp?: boolean;
   /** The output cap of each call; default `DEFAULT_MAX_TOKENS` (8192). */
   maxTokens?: number;
   emit: (e: RunEvent) => void;

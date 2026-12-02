@@ -45,6 +45,7 @@ export function toAnthropicParams(req: ChatRequest) {
     max_tokens: number;
     messages: AMessage[];
     tools?: { name: string; description: string; input_schema: Record<string, unknown> }[];
+    tool_choice?: { type: "none" };
   } = { model: req.model, system: req.system, max_tokens: req.maxTokens, messages };
   if (req.tools && req.tools.length > 0) {
     params.tools = req.tools.map((t) => ({
@@ -52,6 +53,8 @@ export function toAnthropicParams(req: ChatRequest) {
       description: t.description,
       input_schema: t.inputSchema,
     }));
+    // The tools stay: a request whose history has tool_use blocks must define tools.
+    if (req.toolChoice === "none") params.tool_choice = { type: "none" };
   }
   return params;
 }

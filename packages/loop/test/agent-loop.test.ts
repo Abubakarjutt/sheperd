@@ -8,6 +8,7 @@ import {
   lengthNudge,
   MAX_LENGTH_CONTINUES,
   runAgent,
+  wrapUpNote,
 } from "../src/index.js";
 
 const mkTool = (name: string, content = "ok", required: string[] = []) => {
@@ -198,6 +199,51 @@ describe("runAgent", () => {
     const res = await runAgent(base(faux, [], { hooks: { finishTurn } }));
     expect(finishTurn).toHaveBeenCalledTimes(1);
     expect(res.endedBy).toBe("model");
+  });
+
+  test("wrapUp: remaining turns are announced, and the last turn sends toolChoice none", async () => {
+    const steps = Array.from({ length: 4 }, () => call("echo", { value: "a" }));
+    const faux = new FauxProvider([...steps, text("summary: did 4 echoes")]);
+    const echo = mkTool("echo");
+    const res = await runAgent(base(faux, [echo.tool], { maxTurns: 5, wrapUp: true }));
+    expect(res.endedBy).toBe("max_turns");
+    expect(res.lastText).toBe("summary: did 4 echoes");
+    const lastUserOf = (i: number) => faux.requests[i]?.messages.at(-1);
+    expect(lastUserOf(0)?.role).toBe("user");
+    expect(lastUserOf(0)?.content).toBe("go");
+    expect(lastUserOf(1)?.role).toBe("tool");
+    expect(lastUserOf(2)?.content).toBe(wrapUpNote(3));
+    expect(lastUserOf(3)?.content).toBe(wrapUpNote(2));
+    expect(lastUserOf(4)?.content).toBe(wrapUpNote(1));
+    expect(faux.requests.map((r) => r.toolChoice)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "none",
+    ]);
+    // The notes are never stored.
+    expect(res.messages.some((m) => m.content.startsWith("Note:"))).toBe(false);
+    expect(res.messages.some((m) => m.content === wrapUpNote(1))).toBe(false);
+  });
+
+  test("wrapUp: a tool call on the last turn is answered, not run, and the run ends", async () => {
+    const faux = new FauxProvider([call("echo", { value: "a" }), call("echo", { value: "b" })]);
+    const echo = mkTool("echo");
+    const res = await runAgent(base(faux, [echo.tool], { maxTurns: 2, wrapUp: true }));
+    expect(res.endedBy).toBe("max_turns");
+    expect(echo.execute).toHaveBeenCalledTimes(1);
+    expect(res.messages.at(-1)).toMatchObject({
+      role: "tool",
+      content: expect.stringContaining("out of turns"),
+    });
+  });
+
+  test("without wrapUp the requests carry no notes and no toolChoice", async () => {
+    const faux = new FauxProvider([call("echo", { value: "a" }), call("echo", { value: "b" })]);
+    await runAgent(base(faux, [mkTool("echo").tool], { maxTurns: 2 }));
+    expect(faux.requests.every((r) => r.toolChoice === undefined)).toBe(true);
+    expect(faux.requests[1]?.messages.at(-1)?.role).toBe("tool");
   });
 
   test("beforeToolCall block returns error result without executing", async () => {

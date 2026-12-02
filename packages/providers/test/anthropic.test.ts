@@ -10,6 +10,18 @@ import type { ChatRequest } from "../src/types.js";
 import { anthropicEvents, anthropicSSE, type FetchReply, scriptedFetch } from "./sse.js";
 
 describe("anthropic mapping", () => {
+  test("toolChoice none keeps the tools and sends tool_choice none", () => {
+    const p = toAnthropicParams({
+      model: "m",
+      system: "s",
+      maxTokens: 5,
+      messages: [{ role: "user", content: "hi" }],
+      tools: [{ name: "t", description: "d", inputSchema: { type: "object" } }],
+      toolChoice: "none",
+    });
+    expect(p.tools).toHaveLength(1);
+    expect(p.tool_choice).toEqual({ type: "none" });
+  });
   test("request: system field, tool_use blocks, merged tool_results", () => {
     const p = toAnthropicParams({
       model: "m",

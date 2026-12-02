@@ -10,6 +10,23 @@ import type { ChatRequest } from "../src/types.js";
 import { type FetchReply, openaiChunks, openaiSSE, scriptedFetch } from "./sse.js";
 
 describe("openai mapping", () => {
+  test("toolChoice none: tool_choice none with the tools, or no tools for Ollama", () => {
+    const req: ChatRequest = {
+      model: "m",
+      system: "s",
+      maxTokens: 5,
+      messages: [],
+      tools: [{ name: "t", description: "d", inputSchema: { type: "object" } }],
+      toolChoice: "none",
+    };
+    const p = toOpenAIParams(req);
+    expect(p.tool_choice).toBe("none");
+    expect(p.tools).toHaveLength(1);
+    const o = toOpenAIParams(req, { maxTokensField: "max_tokens", dropToolsForNone: true });
+    expect(o).not.toHaveProperty("tools");
+    expect(o).not.toHaveProperty("tool_choice");
+    expect(toOpenAIParams({ ...req, toolChoice: undefined })).not.toHaveProperty("tool_choice");
+  });
   test("request: system message, tool_calls, tool role", () => {
     const p = toOpenAIParams({
       model: "m",

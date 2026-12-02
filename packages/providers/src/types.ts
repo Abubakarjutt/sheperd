@@ -177,6 +177,12 @@ export type ChatRequest = {
   system: string;
   messages: ChatMessage[];
   tools?: ToolSpec[];
+  /**
+   * `"none"`: the model must answer in text, not call a tool. The tools are still described
+   * where a provider needs them to read tool calls in the history (Anthropic, OpenAI send
+   * `tool_choice: none`); Ollama gets no tools. Unset: the model chooses.
+   */
+  toolChoice?: "none";
   maxTokens: number;
   signal?: AbortSignal;
   /**

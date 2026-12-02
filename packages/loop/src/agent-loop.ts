@@ -31,6 +31,17 @@ export const DEFAULT_MAX_TOKENS = 8192;
  */
 export const MAX_LENGTH_CONTINUES = 3;
 
+/** With `wrapUp`, the model is told how many calls are left once this many or fewer remain. */
+export const WRAP_UP_TURNS = 3;
+
+/** The `wrapUp` note for a request with `left` calls left, this one included. */
+export function wrapUpNote(left: number): string {
+  if (left <= 1) {
+    return "This is your last turn in this run: tools are off now. Reply with a short final summary: what you did, what is still missing or failing, and what the next step needs to know.";
+  }
+  return `Note: ${left} turns are left in this run, this one included; the last one has no tools. Prioritise finishing what matters most, in few large steps.`;
+}
+
 /** What the loop tells a model whose reply hit the output cap before it acted or finished. */
 export function lengthNudge(maxTokens: number): string {
   return `Your reply hit the output limit (${maxTokens} tokens) before you finished or called a tool, so nothing was done. Continue in smaller steps: think less before acting, make one tool call at a time, and write large files in smaller pieces (create the file with part of it, then add the rest with further edits).`;
@@ -230,6 +241,14 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
       }
     }
 
+    // Turns running out (option `wrapUp`): a note after everything else, never stored, so the
+    // stored history (and the prompt prefix a server caches) stays as it was.
+    const left = opts.maxTurns - turns;
+    const lastTurn = opts.wrapUp === true && left === 1;
+    if (opts.wrapUp === true && left <= WRAP_UP_TURNS) {
+      sent = [...sent, { role: "user", content: wrapUpNote(left) }];
+    }
+
     let res: ChatResponse;
     turns++;
     const started = Date.now();
@@ -239,6 +258,7 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
         system: opts.system,
         messages: sent,
         tools: specs,
+        ...(lastTurn && specs.length > 0 ? { toolChoice: "none" as const } : {}),
         maxTokens,
         ...(signal ? { signal } : {}),
         ...(opts.onText ? { onDelta: opts.onText } : {}),
@@ -291,6 +311,19 @@ async function runAgentImpl(opts: RunAgentOptions): Promise<RunAgentResult> {
     };
     if (toolCalls.length > 0) assistant.toolCalls = toolCalls.map((c) => storedCall(c, tools));
     messages.push(assistant);
+
+    if (lastTurn) {
+      // The summary turn: nothing more runs. Calls sent anyway get results so the history stays
+      // valid for a caller that continues from it.
+      for (const call of toolCalls) {
+        messages.push({
+          role: "tool",
+          content: `Tool call "${call.name}" was not executed: the run is out of turns.`,
+          toolCallId: call.id,
+        });
+      }
+      return finish("max_turns");
+    }
 
     if (toolCalls.length > 0) {
       for (const call of toolCalls) {

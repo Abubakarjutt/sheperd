@@ -24,6 +24,11 @@ export type OpenAIParamOptions = {
    * (https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx).
    */
   maxTokensField?: "max_completion_tokens" | "max_tokens";
+  /**
+   * `toolChoice: "none"` sends no tools instead of `tool_choice: "none"` (Ollama, whose
+   * OpenAI-compatible docs do not list `tool_choice`).
+   */
+  dropToolsForNone?: boolean;
 };
 
 export function toOpenAIParams(req: ChatRequest, opts: OpenAIParamOptions = {}) {
@@ -57,14 +62,16 @@ export function toOpenAIParams(req: ChatRequest, opts: OpenAIParamOptions = {}) 
       type: "function";
       function: { name: string; description: string; parameters: Record<string, unknown> };
     }[];
+    tool_choice?: "none";
   } = { model: req.model, messages };
   if (opts.maxTokensField === "max_tokens") params.max_tokens = req.maxTokens;
   else params.max_completion_tokens = req.maxTokens;
-  if (req.tools && req.tools.length > 0) {
+  if (req.tools && req.tools.length > 0 && !(req.toolChoice === "none" && opts.dropToolsForNone)) {
     params.tools = req.tools.map((t) => ({
       type: "function" as const,
       function: { name: t.name, description: t.description, parameters: t.inputSchema },
     }));
+    if (req.toolChoice === "none") params.tool_choice = "none";
   }
   return params;
 }

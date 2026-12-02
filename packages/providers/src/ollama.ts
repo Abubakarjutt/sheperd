@@ -474,6 +474,7 @@ export class OllamaProvider implements Provider {
         const stream = await this.client.chat.completions.create(
           toOpenAIStreamParams(req, {
             maxTokensField: "max_tokens",
+            dropToolsForNone: true,
           }) as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
           { signal, timeout: limit.ms + SDK_TIMEOUT_SLACK_MS },
         );
@@ -492,6 +493,7 @@ export class OllamaProvider implements Provider {
           // https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx
           toOpenAIParams(req, {
             maxTokensField: "max_tokens",
+            dropToolsForNone: true,
           }) as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
           { signal, timeout: limit.ms + SDK_TIMEOUT_SLACK_MS },
         );
