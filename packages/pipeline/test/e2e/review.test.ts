@@ -18,6 +18,7 @@ import {
   makeRepo,
   manifestOf,
   markReviewer,
+  passAll,
   responder,
   run,
   SECRET,
@@ -84,6 +85,7 @@ describe.skipIf(!sandboxAvailable)(
     test("replan resets to the frozen commit: implementer leftovers are gone, frozen tests identical", async () => {
       const seen: Array<{ junk: boolean; log: boolean }> = [];
       let repoDir = "";
+      const wrong = "export function sum(a: number, b: number): number {\n  return a - b;\n}\n";
       const impl = implementer((req) => {
         if (firstUser(req).includes("Previous approach failed")) {
           const wt = worktreeOf(repoDir);
@@ -93,17 +95,28 @@ describe.skipIf(!sandboxAvailable)(
           });
           return [["src/sum.ts", GOOD_SUM]];
         }
+        // Round 1 is the best so far; round 2 is no better, so the replan resets (a replan at
+        // the best round would keep its work).
+        if (!firstUser(req).includes("Required fixes")) return [["src/sum.ts", wrong]];
         return [
-          [
-            "src/sum.ts",
-            "export function sum(a: number, b: number): number {\n  return a - b;\n}\n",
-          ],
+          ["src/sum.ts", wrong],
           ["src/junk.ts", "export const junk = 1;\n"],
           ["debug.log", "ignored leftover\n"],
         ];
       });
       repoDir = makeRepo();
-      const { outcome, repo } = await run({ impl }, { repo: repoDir, policy: BUDGET_0 });
+      // Three rounds: only the gates the rounds differ on run for real.
+      const gates = passAll();
+      for (const real of ["frozen-tests", "tsc", "tests"]) delete gates[real];
+      const { outcome, repo } = await run(
+        { impl },
+        {
+          repo: repoDir,
+          policy: { ...DEFAULT_POLICY, maxFixRounds: 5, noProgressRounds: 1 },
+          // One turn per round: the write, then the gates (no fast-gate runs in between).
+          seams: { implementerMaxTurns: 1, gates },
+        },
+      );
       expect(seen).toEqual([{ junk: false, log: false }]);
       expect(outcome.status).toBe("verified");
       const frozen = manifestOf(outcome).files.find((f) => f.path === TEST_FILE);

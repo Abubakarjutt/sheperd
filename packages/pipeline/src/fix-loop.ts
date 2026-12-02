@@ -43,7 +43,12 @@ export type EscalationReport = {
 export type Decision =
   | { kind: "done" }
   | { kind: "fix"; feedback: string }
-  | { kind: "replan"; history: string }
+  /**
+   * Try a different approach, with a budget of `maxFixRounds` rounds of its own. `reset`: start
+   * again from the frozen-tests commit. False when the current round is the best one so far, so
+   * its work is kept (resetting would delete the best result). `feedback`: this round's failures.
+   */
+  | { kind: "replan"; history: string; reset: boolean; feedback: string }
   | {
       kind: "escalate";
       reason: EscalationReport["reason"];
@@ -53,16 +58,76 @@ export type Decision =
 
 // Severity scale: 0 nit, 1 minor, 2 significant, 3 critical.
 const SEVERITY_WEIGHT = [1, 3, 5, 8] as const;
+/** A failing gate costs this much, plus one per further failing item in it (a test, a diagnostic). */
 const GATE_WEIGHT = 10;
 const FEEDBACK_CAP_BYTES = 16 * 1024;
 const GATE_SUMMARY_CAP = 1000;
+/** Lines of one gate's summary and details in the feedback, as the implementer sees them. */
+const GATE_LINES = 40;
 const FIELD_CAP = 1500;
 const TOP_KEYS = 3;
+const KEY_CAP = 300;
 
 const failing = (s: RoundState): GateResult[] => s.gateFailures.filter((g) => g.status !== "pass");
 
+/** A diagnostic line: `file(1,2): error TS…`, `file:1:2 …`, or one that says error. */
+const DIAG_LINE = /\(\d+,\d+\)|:\d+(?::\d+)?\b|\berror\b/i;
+/** "12 test(s) failed" and similar counts in a gate's summary (its lists are capped). */
+const COUNT_IN_SUMMARY = /(\d+) (?:test\(s\) failed|test file\(s\) failed|security finding)/g;
+
+const asRecord = (v: unknown): Record<string, unknown> | undefined =>
+  v !== null && typeof v === "object" && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : undefined;
+
+function itemKey(gate: string, field: string, item: unknown): string {
+  const r = asRecord(item);
+  let id: string;
+  if (field === "failingTests" && r) id = `${String(r.file ?? "")}::${String(r.test ?? "")}`;
+  else if (typeof item === "string") id = item;
+  else if (r && typeof r.file === "string") {
+    const line = r.line ?? r.lineStart ?? asRecord(r.start)?.line;
+    const rule = r.rule ?? r.check_id ?? r.RuleID ?? r.reason ?? "";
+    id = `${r.file}${line !== undefined ? `:${String(line)}` : ""} ${String(rule)}`;
+  } else if (r && typeof r.path === "string") id = `${r.path} ${String(r.reason ?? "")}`;
+  else {
+    try {
+      id = JSON.stringify(item) ?? "";
+    } catch {
+      id = "";
+    }
+  }
+  return `${gate}:${field}:${id}`.slice(0, KEY_CAP);
+}
+
+/**
+ * The failing items inside one gate, from its details: failing tests by name, diagnostics by
+ * line, findings by file and rule. A gate that lists none is one item: its own name.
+ */
+export function gateItems(g: GateResult): { keys: string[]; count: number } {
+  const keys = new Set<string>();
+  const d = asRecord(g.details);
+  if (d) {
+    for (const [field, v] of Object.entries(d)) {
+      if (!Array.isArray(v) || field === "warnings") continue;
+      for (const item of v) {
+        if ((field === "diagnostics" || field === "output") && typeof item === "string") {
+          if (!DIAG_LINE.test(item)) continue;
+        }
+        keys.add(itemKey(g.gate, field, item));
+      }
+    }
+  }
+  let fromSummary = 0;
+  for (const m of g.summary.matchAll(COUNT_IN_SUMMARY)) fromSummary += Number(m[1]);
+  const count = Math.max(keys.size, fromSummary, 1);
+  if (keys.size === 0) return { keys: [`gate:${g.gate}`], count };
+  return { keys: [...keys], count };
+}
+
 export function score(s: RoundState): number {
-  let total = GATE_WEIGHT * failing(s).length;
+  let total = 0;
+  for (const g of failing(s)) total += GATE_WEIGHT + gateItems(g).count - 1;
   for (const f of s.blocking) {
     if (!Number.isInteger(f.severity) || f.severity < 0 || f.severity > 3) {
       throw new RewireError(
@@ -74,6 +139,20 @@ export function score(s: RoundState): number {
   }
   return total;
 }
+
+type Rank = [number, number];
+/**
+ * How good a round is, lower is better: a round whose gates all pass (it reached review) beats
+ * every round with a failing gate, whatever its findings; then the score decides.
+ */
+const rank = (s: RoundState): Rank => [failing(s).length > 0 ? 1 : 0, score(s)];
+const better = (a: Rank, b: Rank): boolean => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+
+/**
+ * Review-incomplete reasons the implementer can act on: a diff too big to review whole, content
+ * the reviewers could not see, a forced security finding. Errors of the review itself are not.
+ */
+const FIXABLE_REVIEW = /diff was truncated|content omitted from review|forced security finding/;
 
 // Code-point-safe clip (never splits a surrogate pair).
 const clip = (s: string, n: number): string => {
@@ -94,9 +173,8 @@ const clipBytes = (s: string, bytes: number): string => {
 };
 const NAME_CAP = 100;
 
-const gateKey = (g: GateResult): string => `gate:${g.gate}`;
 const roundKeys = (s: RoundState): Set<string> =>
-  new Set([...failing(s).map(gateKey), ...s.blocking.map((f) => f.id)]);
+  new Set([...failing(s).flatMap((g) => gateItems(g).keys), ...s.blocking.map((f) => f.id)]);
 
 const bySeverity = (a: Finding, b: Finding): number =>
   b.severity - a.severity ||
@@ -112,21 +190,45 @@ function findingBlock(f: Finding): string {
   ].join("\n");
 }
 
+/** A failing gate's summary and its details (file:line:rule lines), capped like the implementer's view. */
+function gateBody(g: GateResult): string {
+  let details = "";
+  if (g.details !== null && g.details !== undefined) {
+    try {
+      details = typeof g.details === "string" ? g.details : JSON.stringify(g.details, null, 2);
+    } catch {
+      details = "";
+    }
+  }
+  const lines = `${clip(g.summary, GATE_SUMMARY_CAP)}\n${details}`.split("\n").slice(0, GATE_LINES);
+  return redact(lines.join("\n").trimEnd());
+}
+
 function buildFeedback(s: RoundState): string {
   const parts: string[] = [];
   const gates = failing(s).map((g) => ({
     prefix: `Gate ${redact(clip(g.gate, NAME_CAP))}: `,
-    summary: redact(clip(g.summary, GATE_SUMMARY_CAP)),
+    summary: gateBody(g),
   }));
   const gateBytes = (): number =>
     gates.reduce((n, g) => n + Buffer.byteLength(g.prefix) + Buffer.byteLength(g.summary) + 1, 0);
   if (gates.length > 0 && gateBytes() > FEEDBACK_CAP_BYTES) {
-    // Shrink every summary proportionally; gates are never dropped.
+    // Shrink every gate proportionally; gates are never dropped.
     const fixed = gates.reduce((n, g) => n + Buffer.byteLength(g.prefix) + 1, 0);
     const per = Math.max(0, Math.floor((FEEDBACK_CAP_BYTES - fixed) / gates.length));
     for (const g of gates) g.summary = clipBytes(g.summary, per);
   }
   for (const g of gates) parts.push(`${g.prefix}${g.summary}`);
+  const reasons = s.reviewEscalation ?? [];
+  if (reasons.length > 0) {
+    parts.push(
+      `The review was incomplete, so the change cannot be accepted yet:\n${reasons
+        .map((r) => `- ${redact(clip(r, FIELD_CAP))}`)
+        .join(
+          "\n",
+        )}\nMake the change reviewable: leave out files the task does not need (generated output, large data) and remove what a security rule flags.`,
+    );
+  }
   let used = Buffer.byteLength(parts.join("\n"));
   const sorted = [...s.blocking].sort(bySeverity);
   const omittedLine = (n: number): string => `… ${n} more findings omitted`;
@@ -148,18 +250,23 @@ function buildFeedback(s: RoundState): string {
 
 function summarize(s: RoundState): string {
   const keys = [
-    ...failing(s).map(gateKey),
+    ...failing(s).flatMap((g) => gateItems(g).keys),
     ...[...s.blocking].sort(bySeverity).map((f) => f.id.slice(0, 12)),
-  ].slice(0, TOP_KEYS);
+  ]
+    .slice(0, TOP_KEYS)
+    .map((k) => redact(clip(k, NAME_CAP)));
   return `round ${s.round}: score ${score(s)}; top: ${keys.join(", ") || "none"}`;
 }
 
 export class FixLoopController {
   replanned = false;
-  private best: number | undefined;
+  private best: Rank | undefined;
   private stagnant = 0;
   private keyHistory: Array<Set<string>> = [];
   private summaries: string[] = [];
+  /** The round of the replan: the budget counts from it (a replan has a budget of its own). */
+  private budgetFrom = 0;
+  private reviewFixUsed = false;
 
   constructor(private readonly policy: Policy) {}
 
@@ -168,6 +275,11 @@ export class FixLoopController {
     const reasons = s.reviewEscalation ?? [];
     if (sc === 0) {
       if (reasons.length === 0) return { kind: "done" };
+      // One fix round for reasons the implementer can act on; after that the human decides.
+      if (!this.reviewFixUsed && reasons.some((r) => FIXABLE_REVIEW.test(r))) {
+        this.reviewFixUsed = true;
+        return { kind: "fix", feedback: buildFeedback(s) };
+      }
       return {
         kind: "escalate",
         reason: "review_incomplete",
@@ -179,36 +291,42 @@ export class FixLoopController {
     const keys = roundKeys(s);
     const oscillating = this.oscillates(keys);
 
-    if (this.best === undefined || sc < this.best) {
-      this.best = sc;
+    const r = rank(s);
+    const isBest = this.best === undefined || better(r, this.best);
+    if (isBest) {
+      this.best = r;
       this.stagnant = 0;
     } else {
       this.stagnant++;
     }
     const noProgress = this.stagnant >= this.policy.noProgressRounds;
-    const overBudget = s.round > this.policy.maxFixRounds;
+    const overBudget = s.round - this.budgetFrom > this.policy.maxFixRounds;
 
     this.keyHistory.push(keys);
     this.summaries.push(summarize(s));
 
-    const trigger: EscalationReport["reason"] | undefined = oscillating
-      ? "oscillation"
-      : noProgress
-        ? "no_progress"
-        : overBudget
-          ? "budget"
-          : undefined;
+    // A round that is the best so far is improving: a recurring item alone does not stop it.
+    const trigger: EscalationReport["reason"] | undefined =
+      oscillating && !isBest
+        ? "oscillation"
+        : noProgress
+          ? "no_progress"
+          : overBudget
+            ? "budget"
+            : undefined;
 
     if (trigger === undefined) return { kind: "fix", feedback: buildFeedback(s) };
 
     if (!this.replanned) {
       this.replanned = true;
       const history = this.summaries.join("\n");
-      this.best = undefined;
+      this.best = isBest ? r : undefined;
       this.stagnant = 0;
       this.keyHistory = [];
       this.summaries = [];
-      return { kind: "replan", history };
+      this.budgetFrom = s.round;
+      // Never delete the best work so far: only a round worse than an earlier one starts over.
+      return { kind: "replan", history, reset: !isBest, feedback: buildFeedback(s) };
     }
     return {
       kind: "escalate",
