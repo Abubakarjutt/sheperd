@@ -278,6 +278,8 @@ describe.skipIf(!sandboxAvailable)(
         new FauxProvider([
           text("x"),
           text(contractJson({ openQuestions: ["Which number type?"] })),
+          // No human: the stage tries to decide it, and keeps the question (no default).
+          text(contractJson({ openQuestions: ["Which number type?"] })),
         ]);
       const task = `add sum(a,b) using key ${SECRET}`;
       const first = await run({ spec: asking(), impl: implementer(() => []) }, { task });
