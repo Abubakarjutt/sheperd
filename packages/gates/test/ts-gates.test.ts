@@ -956,7 +956,9 @@ test("AC-2: doubles", () => { expect(2).toBe(2); });
     const cfg = JSON.parse(readFileSync(cfgCopy, "utf8"));
     expect(cfg.rootDir).toBe(root);
     expect(cfg.testEnvironment).toBe("node");
-    expect(cfg.roots).toEqual(["<rootDir>/test"]);
+    // The test dirs, plus the private dir of the harness's no-assertion probe.
+    expect(cfg.roots[0]).toBe("<rootDir>/test");
+    expect(cfg.roots).toHaveLength(2);
     expect(cfg.cacheDirectory).toContain("jest-cache");
     expect(argv).toContain("--ci");
     expect(cfg.testMatch.join(" ")).toContain("ac.test.ts");
@@ -1174,9 +1176,13 @@ const args = process.argv.slice(2);
 const out = args.find((a) => a.startsWith("--outputFile=")).split("=")[1];
 const cfg = JSON.parse(readFileSync(args.find((a) => a.startsWith("--config=")).slice(9), "utf8"));
 const a = (t) => ({ title: t, fullName: t, status: "passed" });
-writeFileSync(out, JSON.stringify({ testResults: [{ name: cfg.rootDir + "/test/ac.test.ts", status: "passed", assertionResults: [a("AC-1: adds"), a("AC-2: doubles")] }] }));
+// The harness's no-assertion probe fails, as a real jest with hasAssertions makes it.
+const probe = cfg.testMatch.find((m) => m.includes("rewire-assertion-probe")).replace(/\\\\(.)/g, "$1");
+const p = { title: "rewire assertion probe: makes no assertion", status: "failed", failureMessages: ["Expected at least one assertion to be called but received none."] };
+writeFileSync(out, JSON.stringify({ testResults: [{ name: cfg.rootDir + "/test/ac.test.ts", status: "passed", assertionResults: [a("AC-1: adds"), a("AC-2: doubles")] }, { name: probe, status: "failed", assertionResults: [p] }] }));
 process.stdout.write("\\n Test Files  1 passed (1)\\n      Tests  3 passed (3)\\n");
-process.stderr.write("Tests:       2 passed, 2 total\\n");
+process.stderr.write("Tests:       1 failed, 2 passed, 3 total\\n");
+process.exitCode = 1;
 `,
     );
     const pack: TsPack = {
