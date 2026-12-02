@@ -202,7 +202,7 @@ const BASELINE_TYPES: string[] = [
   "gate_result",
   "gate_result",
   "gate_result",
-  // the review panel: security, spec-compliance, correctness, quality
+  "gate_result",
   "stage_start",
   "stage_start",
   "stage_start",

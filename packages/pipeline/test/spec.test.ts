@@ -537,6 +537,7 @@ test("a compile over the model's window falls back to a digest sized to it", asy
   };
   const provider = new FauxProvider([
     call("read", { path: "big" }),
+    call("read", { path: "big", offset: 50 }),
     text("done"),
     text(contractJson()),
   ]);
@@ -548,11 +549,13 @@ test("a compile over the model's window falls back to a digest sized to it", asy
     ask: async () => null,
     emit: () => {},
     runId: "r1",
-    client: readClient("é".repeat(150_000)),
+    // Two full 48 KB pages of normal lines (`read` cuts any line at 2000 chars, so one huge
+    // line would come back small): more than a 32k window's digest holds.
+    client: readClient(`${"é".repeat(1000)}\n`.repeat(150)),
     policy: DEFAULT_POLICY,
     context,
   });
-  const compile = provider.requests[2];
+  const compile = provider.requests[3];
   expect(compile?.tools ?? []).toEqual([]);
   const content = compile?.messages[0]?.content ?? "";
   const { open, close } = fenceOf(content);
