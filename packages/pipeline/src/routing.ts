@@ -114,7 +114,10 @@ export function resolveRouting(
       : "same-family";
   return {
     spec: overrides.spec ?? author,
-    "test-writer": overrides["test-writer"] ?? author,
+    // Tests and code from one model share its blind spots: the test-writer takes the reviewer's
+    // model when that is another family than the implementer's, else the author model.
+    "test-writer":
+      overrides["test-writer"] ?? (modelFamily(reviewer) !== implFam ? reviewer : author),
     implementer,
     reviewer,
     verifier,

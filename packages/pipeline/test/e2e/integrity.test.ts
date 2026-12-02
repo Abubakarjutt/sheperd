@@ -19,6 +19,7 @@ import {
   sandboxAvailable,
   TEST_FILE,
   TEST_SRC,
+  upholdAll,
   WORKSPACE_MODULES,
   worktreeOf,
 } from "./helpers.js";
@@ -29,6 +30,45 @@ describe.skipIf(!sandboxAvailable)(
   // under load from other suites wall-clock dominates, so the budget is generous.
   { timeout: 240_000 },
   () => {
+    test("#1: an upheld fake_verification finding on a frozen test escalates with a clear question", async () => {
+      const vacuous = 'expect(typeof mod.sum).toBe("function");';
+      const rev = responder((req) =>
+        text(
+          JSON.stringify({
+            findings:
+              req.system.includes("## Your focus: spec compliance") &&
+              (req.messages[0]?.content ?? "").includes('role="frozen-test"')
+                ? [
+                    {
+                      category: "fake_verification",
+                      severity: 3,
+                      file: TEST_FILE,
+                      lineStart: 4,
+                      lineEnd: 4,
+                      evidence: vacuous,
+                      failureScenario: "AC-1 is only checked for being a function",
+                      confidence: 0.9,
+                      suggestedFix: "assert the sum",
+                    },
+                  ]
+                : [],
+          }),
+        ),
+      );
+      const { outcome } = await run({
+        impl: implementer(() => [["src/sum.ts", GOOD_SUM]]),
+        rev,
+        ver: upholdAll(),
+      });
+      expect(outcome.status).toBe("escalated");
+      expect(outcome.escalation?.reason).toBe("review_incomplete");
+      expect(outcome.escalation?.details?.join("\n")).toContain(
+        `frozen test does not verify the contract: ${TEST_FILE}:4-4`,
+      );
+      expect(outcome.escalation?.question).toMatch(/Are these tests too weak/);
+      expect(outcome.escalation?.unresolved).toHaveLength(1);
+    });
+
     test("escalation text and manifest.json are redacted", async () => {
       const tw = new FauxProvider([
         call("write", {

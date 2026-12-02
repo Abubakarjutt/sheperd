@@ -40,6 +40,21 @@ const wide = { ...DEFAULT_POLICY, maxFixRounds: 50 };
 test("zero score is done", () =>
   expect(new FixLoopController(DEFAULT_POLICY).record(st(1)).kind).toBe("done"));
 
+test("#5: advisory findings never block or score, but ride along after blocking feedback", () => {
+  const soft = finding("soft", 1, { category: "bloat", failureScenario: "duplicates fmt()" });
+  const alone = { ...st(1), advisory: [soft] };
+  expect(score(alone)).toBe(0);
+  expect(new FixLoopController(DEFAULT_POLICY).record(alone).kind).toBe("done");
+  const d = new FixLoopController(DEFAULT_POLICY).record({
+    ...st(1, [gate("tsc")]),
+    advisory: [soft],
+  });
+  expect(d.kind).toBe("fix");
+  if (d.kind !== "fix") return;
+  expect(d.feedback.indexOf("Gate tsc")).toBeLessThan(d.feedback.indexOf("Advisory"));
+  expect(d.feedback).toContain("duplicates fmt()");
+});
+
 test("decreasing score keeps fixing", () => {
   const c = new FixLoopController(DEFAULT_POLICY);
   expect(c.record(st(1, [gate("a"), gate("b"), gate("c")])).kind).toBe("fix");

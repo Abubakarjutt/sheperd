@@ -46,6 +46,11 @@ describe.skipIf(!sandboxAvailable)(
       expect(outcome.escalation?.details?.join("\n")).toContain("verifier error:");
       const report = readFileSync(outcome.reportPath, "utf8");
       expect(report).toContain("verifier error:");
+      // #3: each kept finding says it was never verified, and why.
+      expect(report).toContain("verdict: upheld by harness");
+      expect(report).toMatch(
+        /not verified \(verifier error: verifier_down: boom\); counted as upheld/,
+      );
       // the finding's scenario is in the report, inert and redacted
       expect(report).toContain("failure scenario: [x](http://evil)");
       expect(report).not.toContain(SECRET);

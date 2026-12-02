@@ -18,6 +18,12 @@ export type RoundState = {
   blocking: Finding[];
   /** Reasons the review was incomplete (truncated diff, omitted files, forced findings, verifier error). */
   reviewEscalation?: string[];
+  /**
+   * Upheld advisory findings (bloat, convention drift, maintainability, entropy). Low weight:
+   * they never count toward the score (so never decide done, progress or oscillation) and only
+   * ride along, after everything that blocks, in the feedback of a round that needs fixing anyway.
+   */
+  advisory?: Finding[];
 };
 
 export type EscalationReport = {
@@ -141,6 +147,26 @@ function buildFeedback(s: RoundState): string {
     shown++;
   }
   if (shown < sorted.length) parts.push(omittedLine(sorted.length - shown));
+  // Advisory findings last, only in the room left: they never crowd out a blocking one.
+  const advisory = [...(s.advisory ?? [])].sort(bySeverity);
+  if (advisory.length > 0 && shown === sorted.length) {
+    const title = "Advisory (fix only if cheap and in code you are already changing):";
+    if (used + Buffer.byteLength(title) + 1 + reserve <= FEEDBACK_CAP_BYTES) {
+      parts.push(title);
+      used += Buffer.byteLength(title) + 1;
+      let n = 0;
+      for (const f of advisory) {
+        const block = findingBlock(f);
+        const size = Buffer.byteLength(block) + 1;
+        if (used + size + reserve > FEEDBACK_CAP_BYTES) break;
+        parts.push(block);
+        used += size;
+        n++;
+      }
+      if (n < advisory.length)
+        parts.push(`… ${advisory.length - n} more advisory findings omitted`);
+    }
+  }
   const out = parts.join("\n");
   // Gate lines are individually capped, but an absurd number of gates could still overflow.
   return Buffer.byteLength(out) > FEEDBACK_CAP_BYTES ? clipBytes(out, FEEDBACK_CAP_BYTES) : out;
