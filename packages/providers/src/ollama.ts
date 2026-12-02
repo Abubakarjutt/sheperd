@@ -7,7 +7,6 @@ import {
   collectOpenAIStream,
   fromOpenAIResponse,
   StreamTruncatedError,
-  toOpenAIParams,
   toOpenAIStreamParams,
 } from "./openai.js";
 import type { ChatRequest, ChatResponse, Provider, ProviderSettings } from "./types.js";
@@ -371,6 +370,22 @@ const SDK_TIMEOUT_SLACK_MS = 5_000;
  */
 const OLLAMA_DISPATCHER = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
 
+/** The text sink of a streamed call nobody watches (every pipeline call). */
+const ignoreDelta = (): void => {};
+
+/**
+ * `ollama_timeout`, with which timer fired: `first` (no output within the reply timeout: the
+ * prompt was not read in time), `idle` (output stopped mid-reply) or `total` (unused since every
+ * call streams; kept for callers that match it). Its code is still `ollama_timeout`.
+ */
+export class OllamaTimeoutError extends RewireError {
+  readonly kind: "total" | "first" | "idle";
+  constructor(kind: "total" | "first" | "idle", message: string, hint: string) {
+    super("ollama_timeout", message, hint);
+    this.kind = kind;
+  }
+}
+
 /** Yields what `it` yields, calling `touch` before each item. */
 async function* touching<T>(it: AsyncIterable<T>, touch: () => void): AsyncGenerator<T> {
   for await (const x of it) {
@@ -442,10 +457,10 @@ export class OllamaProvider implements Provider {
     });
   }
   /**
-   * Non-streamed: one total timeout, the reply timeout. Streamed (`onDelta`): the reply timeout
-   * bounds only the wait for the first chunk (prompt reading); after that the request fails only
-   * when no chunk arrives for the idle timeout, so a model that keeps writing is never cut off.
-   * The caller's `signal` aborts either way.
+   * Every call is streamed (with or without `onDelta`): the reply timeout bounds only the wait
+   * for the first chunk (prompt reading); after that the request fails only when no chunk
+   * arrives for the idle timeout, so a model that keeps writing is never cut off. `onFirstChunk`
+   * fires on every call. The caller's `signal` aborts either way.
    */
   async chat(req: ChatRequest): Promise<ChatResponse> {
     const limit: OllamaTimeout =
@@ -469,35 +484,29 @@ export class OllamaProvider implements Provider {
     // Set once a streamed reply has started: a transport failure after that is a dropped request.
     let streaming = false;
     try {
-      if (req.onDelta) {
-        arm(limit.ms, "first");
-        const stream = await this.client.chat.completions.create(
-          toOpenAIStreamParams(req, {
-            maxTokensField: "max_tokens",
-            dropToolsForNone: true,
-          }) as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
-          { signal, timeout: limit.ms + SDK_TIMEOUT_SLACK_MS },
-        );
-        streaming = true;
-        const idle = () => arm(this.idleTimeoutMs, "idle");
-        resp = await collectOpenAIStream(
-          touching(stream, idle),
-          req.onDelta,
-          signal,
-          req.onFirstChunk,
-        );
-      } else {
-        arm(limit.ms, "total");
-        resp = await this.client.chat.completions.create(
-          // Ollama's OpenAI-compat layer lists `max_tokens` (not `max_completion_tokens`) as supported:
-          // https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx
-          toOpenAIParams(req, {
-            maxTokensField: "max_tokens",
-            dropToolsForNone: true,
-          }) as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
-          { signal, timeout: limit.ms + SDK_TIMEOUT_SLACK_MS },
-        );
-      }
+      // Always streamed, also without `onDelta` (every pipeline call): a non-streamed reply has
+      // one total timeout covering prompt reading and the whole reply, which a reasoning model
+      // writing tens of thousands of tokens passes while still working. Streamed, the reply
+      // timeout bounds only the wait for the first chunk and then only silence fails the call.
+      // The response is rebuilt exactly as the non-streamed one (`collectOpenAIStream`).
+      arm(limit.ms, "first");
+      const stream = await this.client.chat.completions.create(
+        // Ollama's OpenAI-compat layer lists `max_tokens` (not `max_completion_tokens`) as supported:
+        // https://github.com/ollama/ollama/blob/main/docs/api/openai-compatibility.mdx
+        toOpenAIStreamParams(req, {
+          maxTokensField: "max_tokens",
+          dropToolsForNone: true,
+        }) as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
+        { signal, timeout: limit.ms + SDK_TIMEOUT_SLACK_MS },
+      );
+      streaming = true;
+      const idle = () => arm(this.idleTimeoutMs, "idle");
+      resp = await collectOpenAIStream(
+        touching(stream, idle),
+        req.onDelta ?? ignoreDelta,
+        signal,
+        req.onFirstChunk,
+      );
     } catch (err) {
       if (req.signal?.aborted) throw providerError("ollama", err, { signal: req.signal });
       if (fired !== undefined) throw this.timedOut(fired, limit, perCall);
@@ -546,11 +555,11 @@ export class OllamaProvider implements Provider {
     kind: "total" | "first" | "idle",
     limit: OllamaTimeout,
     perCall: boolean,
-  ): RewireError {
+  ): OllamaTimeoutError {
     const at = `Ollama chat request to ${this.baseUrl}`;
     if (kind === "idle") {
-      return new RewireError(
-        "ollama_timeout",
+      return new OllamaTimeoutError(
+        kind,
         `${at} stopped streaming: no output for ${duration(this.idleTimeoutMs)} after the reply started`,
         "The model stalled mid-reply (or the machine is overloaded): retry. This idle limit is fixed; the reply timeout only bounds the wait for the first output",
       );
@@ -562,8 +571,8 @@ export class OllamaProvider implements Provider {
       kind === "first"
         ? `${at} timed out: no output within ${duration(limit.ms)} (${what})`
         : `${at} timed out after ${duration(limit.ms)} (${what})`;
-    return new RewireError(
-      "ollama_timeout",
+    return new OllamaTimeoutError(
+      kind,
       message,
       `The model may still be loading, or reads the prompt slowly on this machine: retry, or ${raiseHint(this.timeout)}`,
     );

@@ -1,7 +1,12 @@
 import { RewireError } from "@rewire/core";
-import type { ChatRequest, ChatResponse, Provider } from "@rewire/providers";
+import {
+  type ChatRequest,
+  type ChatResponse,
+  OllamaTimeoutError,
+  type Provider,
+} from "@rewire/providers";
 import { describe, expect, test, vi } from "vitest";
-import { type RetryEvent, retrying, transient } from "../src/index.js";
+import { type RetryEvent, retrying, tooSlow, transient } from "../src/index.js";
 
 const ok: ChatResponse = {
   message: { text: "fine", toolCalls: [] },
@@ -72,6 +77,36 @@ describe("retrying (#43)", () => {
     const p = flaky([new RewireError("ollama_timeout", "a"), last]);
     await expect(retrying(p, { delays: [1], sleep: noSleep }).chat(req)).rejects.toBe(last);
     expect(p.calls).toBe(2);
+  });
+
+  test("a timeout before any output is retried once, not on the whole schedule", async () => {
+    const first = () => new OllamaTimeoutError("first", "no output within 900s", "h");
+    const p = flaky([first(), first(), first(), first()]);
+    const events: RetryEvent[] = [];
+    await expect(
+      retrying(p, { delays: [1, 1, 1], sleep: noSleep, onRetry: (e) => events.push(e) }).chat(req),
+    ).rejects.toMatchObject({ code: "ollama_timeout", kind: "first" });
+    expect(p.calls).toBe(2);
+    expect(events).toHaveLength(1);
+    // A plain ollama_timeout (no kind) counts as one too.
+    const plain = flaky([1, 2, 3].map(() => new RewireError("ollama_timeout", "t")));
+    await expect(
+      retrying(plain, { delays: [1, 1, 1], sleep: noSleep }).chat(req),
+    ).rejects.toMatchObject({
+      code: "ollama_timeout",
+    });
+    expect(plain.calls).toBe(2);
+  });
+
+  test("a reply that stalled mid-way (idle) keeps the full retry schedule", async () => {
+    const idle = () => new OllamaTimeoutError("idle", "no output for 120s", "h");
+    const p = flaky([idle(), idle(), idle()]);
+    const r = await retrying(p, { delays: [1, 1, 1], sleep: noSleep }).chat(req);
+    expect(r).toBe(ok);
+    expect(p.calls).toBe(4);
+    expect(tooSlow(idle())).toBe(false);
+    expect(tooSlow(new OllamaTimeoutError("first", "m", "h"))).toBe(true);
+    expect(tooSlow(new RewireError("ollama_request_dropped", "d"))).toBe(false);
   });
 
   test("a non-transient failure is thrown at once", async () => {

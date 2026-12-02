@@ -195,14 +195,16 @@ export type ChatRequest = {
    * each text delta, in order; the resolved ChatResponse is the same as without it. When unset,
    * the request is exactly the non-streamed one.
    * OpenAI and Anthropic streams have no wall-clock bound once headers arrive: callers that
-   * stream must pass a `signal`. Ollama's reply timeout bounds the wait for the first chunk,
-   * then an idle timeout (OLLAMA_IDLE_TIMEOUT_MS without a chunk) applies.
+   * stream must pass a `signal`. Ollama streams every call (with or without this): its reply
+   * timeout bounds the wait for the first chunk, then an idle timeout (OLLAMA_IDLE_TIMEOUT_MS
+   * without a chunk) applies.
    */
   onDelta?: (text: string) => void;
   /**
    * Called exactly once, when the first stream chunk of any kind arrives (reasoning/thinking and
-   * tool-call deltas included), so callers can time prompt reading apart from generation. Only
-   * fires on a streamed call (`onDelta` set); never changes the request sent.
+   * tool-call deltas included), so callers can time prompt reading apart from generation. Fires
+   * on a streamed call: any call with `onDelta`, and every Ollama call (which always streams).
+   * Never changes the request sent.
    */
   onFirstChunk?: () => void;
 };
