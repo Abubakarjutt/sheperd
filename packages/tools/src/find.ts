@@ -27,15 +27,12 @@ export function findTool(
     spec: {
       name: "find",
       description:
-        "List files matching a glob (e.g. **/*.ts), relative to the worktree root. Hidden files are listed; gitignored files only with includeIgnored: true.",
+        "List files matching a glob (e.g. **/*.ts), relative to the worktree root. includeIgnored adds gitignored files.",
       inputSchema: {
         type: "object",
         properties: {
           glob: { type: "string" },
-          includeIgnored: {
-            type: "boolean",
-            description: "also list gitignored files (build output, generated code)",
-          },
+          includeIgnored: { type: "boolean" },
         },
         required: ["glob"],
       },

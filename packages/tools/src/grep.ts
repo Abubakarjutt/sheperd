@@ -31,17 +31,14 @@ export function grepTool(
     spec: {
       name: "grep",
       description:
-        "Search file contents with ripgrep (regex). path is relative to the worktree root; glob filters files. Hidden files are searched; gitignored files only with includeIgnored: true.",
+        "Search file contents with ripgrep (regex). path is relative to the worktree root; glob filters files. includeIgnored adds gitignored files.",
       inputSchema: {
         type: "object",
         properties: {
           pattern: { type: "string" },
           path: { type: "string" },
           glob: { type: "string" },
-          includeIgnored: {
-            type: "boolean",
-            description: "also search gitignored files (build output, generated code)",
-          },
+          includeIgnored: { type: "boolean" },
         },
         required: ["pattern"],
       },

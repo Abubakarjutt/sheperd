@@ -122,7 +122,7 @@ export function readTool(client: SandboxClient, ctx: ToolContext, code?: CodeAcc
   return {
     spec: {
       name: "read",
-      description: `Read a text file (path relative to the worktree root). Output is capped at ${READ_LINE_CAP} lines and about ${READ_BYTE_CAP / 1024} KB; a cut page ends with the offset to continue from. Use offset (1-based line) and limit to page.${more}`,
+      description: `Read a text file (path relative to the worktree root). Output is capped at ${READ_LINE_CAP} lines / ${READ_BYTE_CAP / 1024} KB; use offset (1-based line) and limit to page.${more}`,
       inputSchema: {
         type: "object",
         properties: {
