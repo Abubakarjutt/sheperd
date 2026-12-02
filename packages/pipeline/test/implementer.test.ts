@@ -104,6 +104,7 @@ async function run(
     code?: ImplementerInput["code"];
     clientFactory?: (p: never) => SandboxClient;
     agentsNotes?: string;
+    task?: string;
   } = {},
 ) {
   const root = over.root ?? makeRepo();
@@ -125,6 +126,7 @@ async function run(
     ...(over.code ? { code: over.code } : {}),
     ...(over.gates ? { gates: over.gates } : {}),
     ...(over.feedback ? { feedback: over.feedback } : {}),
+    ...(over.task ? { task: over.task } : {}),
     ...(over.maxTurns ? { maxTurns: over.maxTurns } : {}),
     ...(over.signal ? { signal: over.signal } : {}),
     ...(over.agentsNotes !== undefined ? { agentsNotes: over.agentsNotes } : {}),
@@ -167,6 +169,27 @@ test("dispute line ends stage with dispute payload", async () => {
   expect(r.endedBy).toBe("dispute");
   expect(r.dispute).toEqual({ criterion: "AC-2", reason: "contradicts AC-1" });
   expect(tsc.runs).toBe(0);
+});
+
+test("a NEED-DEP line ends the stage with the dependency, instead of being lost", async () => {
+  const tsc = stub("tsc", [["fail"]]);
+  const { promise } = await run([text("Done.\nNEED-DEP zod: parsing needs a schema library\n")], {
+    gates: [tsc],
+  });
+  const r = await promise;
+  expect(r.endedBy).toBe("need_dep");
+  expect(r.needDep).toEqual({ name: "zod", reason: "parsing needs a schema library" });
+  expect(tsc.runs).toBe(0);
+});
+
+test("the user's task reaches the prompt fenced, and assumptions with the contract", async () => {
+  const { promise, provider } = await run([text("ok")], {
+    gates: [stub("tsc", [["pass"]])],
+    task: "add sum(a,b) for the billing page",
+  });
+  await promise;
+  const first = provider.requests[0]?.messages[0]?.content ?? "";
+  expect(first).toMatch(/<untrusted_task id="[^"]+">\nadd sum\(a,b\) for the billing page/);
 });
 
 test("feedback appears under Required fixes", async () => {

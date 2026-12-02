@@ -498,6 +498,8 @@ async function runIn(ctx: GateContext): Promise<GateOutput> {
 
     // C1: coverage comes only from frozen files.
     const uncovered = contract.criteria
+      // A criterion verified by the type checker or a reviewer has no test to cover it.
+      .filter((c) => (c.verification ?? "test") === "test")
       .map((c) => c.id)
       .filter((id) => !passingFrozen.some((t) => t.title.startsWith(`${id}:`)));
     const criterionIds = new Set(contract.criteria.map((c) => c.id));
